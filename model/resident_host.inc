@@ -64,20 +64,18 @@ static int resident_decode(qx_model *m,unsigned token,uint32_t *next) {
         ++m->stats.resident_misses;
         if (reply.kind==QG_NEED_TOKEN || reply.kind==QG_NEED_PLE) {
             int embedding=reply.kind==QG_NEED_TOKEN;
-            qx_weights *file=embedding?m->trunk:m->ple;
-            const qx_tensor *t=embedding?qx_weights_find(file,"token_embd.weight"):qx_weights_at(file,0);
-            unsigned stride=embedding?2*QG_H:136;
-            if (!t || t->row_bytes!=stride || (embedding && (reply.count!=1 || reply.value[0]!=token))) return -1;
             if (!embedding) {
                 bytes=136*reply.count;
-                TRY(read_ple(m,t,reply.value,reply.count,payload(m)));
+                TRY(read_ple(m,m->ple_table,reply.value,reply.count,payload(m)));
                 continue;
             }
-            for (unsigned i=0;i<reply.count;++i) {
-                if (reply.value[i]>=t->dims[1]) return -1;
-                TRY(compact_read(m,file,t,(uint64_t)reply.value[i]*stride,0,(uint8_t *)payload(m)+bytes,stride));
-                bytes+=stride;
-            }
+            const qx_tensor *t=m->embedding;
+            if (reply.count!=1 || reply.value[0]!=token) return -1;
+#ifndef QX_OPPO_PRODUCTION
+            if (!t || t->row_bytes!=2*QG_H || token>=t->dims[1]) return -1;
+#endif
+            bytes=2*QG_H;
+            TRY(compact_read(m,m->trunk,t,(uint64_t)token*bytes,0,payload(m),bytes));
         } else if (reply.kind==QG_NEED_EXPERTS) {
             TRY(refill_layer(m,&reply));
         } else if (reply.kind==QG_NEED_BANK) {

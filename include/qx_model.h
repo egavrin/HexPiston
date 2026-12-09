@@ -6,6 +6,10 @@
 extern "C" {
 #endif
 
+#ifdef QX_OPPO_PRODUCTION
+enum { QX_OPPO_MTP_WIDTH=2 };
+#endif
+
 /* GGUF type IDs occupy 0..31. Index 32 reports expanded FP16 input. */
 enum { QX_DENSE_FORMATS=33 };
 typedef struct {
@@ -29,30 +33,37 @@ typedef struct {
     double compact_read_seconds;
     uint64_t compact_uploads, compact_upload_bytes, compact_evictions, compact_experts, compact_head_windows;
 } qx_model_stats;
-/* The caller owns both shards and the exclusive DSP session. Layer range is inclusive. */
+/* The caller owns both shards and the exclusive DSP session. Layer range is inclusive.
+   Production requires context 4096, layers 0..39, and a verified QX_EXPERT_PACK path.
+   Diagnostic builds accept context 1..4096 and any valid layer range. */
 int qx_model_open(qx_model **out, qx_weights *trunk, qx_weights *ple, qx_hmx *hmx,
                   unsigned context, unsigned first_layer, unsigned last_layer);
 /* Enable before prefill. The verified step consumes the known anchor and returns up to
-   width+1 canonical IDs. Width is the number of draft predictions (2..4). */
+   width+1 canonical IDs. Width is 2 in production and 2..4 in diagnostic builds. */
 int qx_model_mtp_enable(qx_model *model);
 int qx_model_mtp_step(qx_model *model,uint32_t anchor,unsigned width,unsigned remaining,
                       int stop_at_eos,uint32_t out[5],unsigned *emitted);
 /* Process 1–32 consecutive tokens. Optional hyper inputs and outputs are [count,8192].
-   Optional logits cover the last token only, and require last_layer == 39. After an
-   error close the model and open a fresh one. A new model resets the DSP session. */
+   Optional logits cover the last token only, and require last_layer == 39. Production
+   requires all three optional arguments to be NULL. After an error close the model
+   and open a fresh one. A new model resets the DSP session. */
 int qx_model_forward(qx_model *model, const uint32_t *ids, unsigned count,
                      const float *hyper_input, float *hyper_output, float *last_logits);
-/* Select the finite maximum logit on the cDSP in compact mode. Optional output has one full logit row. */
+/* Select the finite maximum logit on the cDSP in compact mode. Production requires
+   trace_logits to be NULL. Diagnostic builds can return one full logit row. */
 int qx_model_predict(qx_model *model,const uint32_t *ids,unsigned count,float *trace_logits,uint32_t *next);
-/* Layer-major compact prefill for up to 2048 tokens. A physical panel has 1..32 rows.
+/* Layer-major compact prefill for up to 2048 tokens. Production requires panel 32
+   and NULL logits. Diagnostic builds accept panel sizes 1..32 and optional logits.
    With next==NULL, advance all caches and omit the head. Otherwise return the final greedy token. */
 int qx_model_prefill_slab(qx_model *model,const uint32_t *ids,unsigned count,unsigned panel,float *logits,uint32_t *next);
+#ifndef QX_OPPO_PRODUCTION
 /* Optional layer fixture capture. The directory must exist and outlive the model. */
 void qx_model_trace(qx_model *model, const char *directory);
 /* Capture each layer's last-token residual and routing IDs, plus the final projection input and logits. */
 void qx_model_prefill_trace(qx_model *model, const char *directory);
 /* Enable cumulative dense profiling and read the current counters. */
 int qx_model_dense_profile(qx_model *model,qx_dense_profile *profile);
+#endif
 qx_model_stats qx_model_get_stats(const qx_model *model);
 /* Successful cDSP heap requests. Includes graph-owned cache, activations, and transient scratch. */
 int qx_model_dsp_memory(qx_model *model, uint64_t *retained_bytes, uint64_t *peak_bytes);

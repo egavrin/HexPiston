@@ -117,22 +117,32 @@ static int publish_fixed(qx_model *m,fixed_catalog *c,unsigned w,unsigned capaci
     return 0;
 }
 static int prepare_fixed(qx_model *m) {
-    if (!m->fixed_enabled || m->fixed_prepared) return 0;
+    if (!windows_enabled(m) || m->fixed_prepared) return 0;
     fixed_catalog *c=calloc(1,sizeof(*c));if (!c) return -2;
     unsigned count=m->count,layer=m->layer;qx_model_stats saved=m->stats;
+#ifndef QX_OPPO_PRODUCTION
     const char *trace=m->trace,*prefill=m->prefill_trace;
-    m->trace=m->prefill_trace=NULL;m->catalog=c;
+    m->trace=m->prefill_trace=NULL;
+#endif
+    m->catalog=c;
     int rc=enumerate_fixed(m);
-    m->stats=saved;m->catalog=NULL;m->trace=trace;m->prefill_trace=prefill;
-    const char *stage=getenv("QX_MTP_MAP_STAGING"),*map=getenv("QX_ROUTED_MAP");
-    m->mtp_map_staging=m->mtp && stage && !strcmp(stage,"1") && (!map || strcmp(map,"0"));
-    unsigned used[QG_WINDOWS]={0},windows=rc?0:pack_windows(c,used,m->mtp_map_staging);
+    m->stats=saved;m->catalog=NULL;
+#ifdef QX_OPPO_PRODUCTION
+    m->mtp_map_staging=m->mtp!=0;
+    int packed_head=1,packed_dense=1;
+    unsigned type=0;
+#else
+    m->trace=trace;m->prefill_trace=prefill;
+    m->mtp_map_staging=m->mtp && m->stage_requested;
     const char *layout=getenv("QX_Q5_HEAD_LAYOUT");
-    uint8_t *scratch=(!layout || strcmp(layout,"0"))?malloc(QX_Q5_HEAD_WINDOW*QX_Q5_HEAD_ROW_BYTES):NULL;
+    int packed_head=!layout || strcmp(layout,"0");
     const char *dense=getenv("QX_DENSE_LAYOUT");
     unsigned type=dense && !strcmp(dense,"q8_0")?8:dense && !strcmp(dense,"iq4_xs")?23:0;
-    uint8_t *dense_scratch=dense && (type || !strcmp(dense,"1"))?
-        malloc(qx_dense_bytes(QX_DENSE_V1,8,QX_DENSE_PANEL,8192)):NULL;
+    int packed_dense=dense && (type || !strcmp(dense,"1"));
+#endif
+    unsigned used[QG_WINDOWS]={0},windows=rc?0:pack_windows(c,used,m->mtp_map_staging);
+    uint8_t *scratch=packed_head?malloc(QX_Q5_HEAD_WINDOW*QX_Q5_HEAD_ROW_BYTES):NULL;
+    uint8_t *dense_scratch=packed_dense?malloc(qx_dense_bytes(QX_DENSE_V1,8,QX_DENSE_PANEL,8192)):NULL;
     for (unsigned w=0;!rc && w<windows && !m->stats.fixed_window_stops;++w) rc=publish_fixed(m,c,w,used[w],scratch,dense_scratch,type);
     if (m->mtp_map_staging) {
         uint64_t displaced[2]={0};

@@ -24,12 +24,13 @@ typedef struct {
 static _Atomic unsigned next_epoch=1;
 struct qx_model {
     qx_weights *trunk, *ple;
+    const qx_tensor *embedding,*ple_table;
     qx_hmx *hmx;
     uint8_t *packet;
     unsigned context, first, last, layer, count, position;
-    int failed, compact, mapped, recording;
+    int failed, mapped, recording;
     unsigned plan_count, epoch, mtp, draft_pos, verifying;
-    unsigned fixed_enabled, fixed_prepared;
+    unsigned fixed_prepared;
     fixed_catalog *catalog;
     qx_hmx_bank *windows[QG_WINDOWS], *route_stage;
     int stage_disabled,mtp_map_staging;
@@ -42,7 +43,10 @@ struct qx_model {
     host_bank bank[QG_BANKS];
     uint64_t bank_bytes[2], copy_bytes[QG_COPY_GROUPS];
     unsigned map_attempts[QG_COPY_GROUPS];
+#ifndef QX_OPPO_PRODUCTION
+    int compact,fixed_enabled,routed_map,routed_batch,stage_requested;
     const char *trace, *prefill_trace;
+#endif
     qx_model_stats stats;
 };
 
@@ -82,6 +86,20 @@ static int rpc(qx_model *m,unsigned op,qg_request p,size_t bytes,void *out,size_
 }
 #define TRY(expr) do { int rc_=(expr); if (rc_) return rc_; } while (0)
 
+#ifdef QX_OPPO_PRODUCTION
+static int compact_enabled(const qx_model *m) { (void)m; return 1; }
+static int windows_enabled(const qx_model *m) { (void)m; return 1; }
+static int trace_enabled(const qx_model *m) { (void)m; return 0; }
+static int tracing(const qx_model *m) { (void)m; return 0; }
+static int save(qx_model *m,const char *label,const void *data,size_t bytes) { return 0; }
+static int capture(qx_model *m,const char *name,unsigned kind,unsigned src,unsigned offset,unsigned width,size_t count) { return 0; }
+static int last_vector(qx_model *m,const char *name,unsigned src,unsigned width) { return 0; }
+static int cache_trace(qx_model *m) { return 0; }
+#else
+static int compact_enabled(const qx_model *m) { return m->compact; }
+static int windows_enabled(const qx_model *m) { return m->fixed_enabled; }
+static int trace_enabled(const qx_model *m) { return m->trace!=NULL; }
+static int tracing(const qx_model *m) { return m->trace || m->prefill_trace; }
 void qx_model_trace(qx_model *m,const char *directory) { if (m) m->trace=directory; }
 void qx_model_prefill_trace(qx_model *m,const char *directory) { if (m) m->prefill_trace=directory; }
 static int save(qx_model *m,const char *label,const void *data,size_t bytes) {
@@ -105,9 +123,6 @@ static int capture(qx_model *m,const char *name,unsigned kind,unsigned src,unsig
     if (!rc) rc=save(m,name,data,bytes);
     free(data); return rc;
 }
-static int vector(qx_model *m,const char *name,unsigned src,unsigned offset,unsigned width) {
-    return capture(m,name,QG_VECTOR,src,offset,width,m->count*width);
-}
 static int last_vector(qx_model *m,const char *name,unsigned src,unsigned width) {
     if (!m->prefill_trace) return 0;
     float *rows=payload(m);
@@ -129,6 +144,10 @@ static int cache_trace(qx_model *m) {
         TRY(capture(m,"compressed_states.indexer.f32",QG_COMPRESSED,0,0,0,(total/4)*128));
     }
     return 0;
+}
+#endif
+static int vector(qx_model *m,const char *name,unsigned src,unsigned offset,unsigned width) {
+    return capture(m,name,QG_VECTOR,src,offset,width,m->count*width);
 }
 
 static const qx_tensor *tensor(qx_model *m,const char *suffix,int global) {
@@ -163,7 +182,7 @@ static int compact_read(qx_model *m,qx_weights *file,const qx_tensor *t,uint64_t
     if (!rc) {
         m->stats.compact_read_seconds+=now()-start;
         m->stats.compact_read_bytes+=bytes;
-        if (t?(file==m->trunk && t->rank!=3 && strcmp(t->name,"token_embd.weight")):expert==QG_EXPERTS)
+        if (t?(file==m->trunk && t->rank!=3 && t!=m->embedding):expert==QG_EXPERTS)
             m->stats.fixed_read_bytes+=bytes;
     }
     return rc;
@@ -238,7 +257,7 @@ static int map_weight(qx_model *m,unsigned slot,qg_bank_spec spec,unsigned raw_b
 }
 
 static int stage_fits(qx_model *m,unsigned bytes) {
-    return m->mapped && m->fixed_enabled && m->stats.fixed_windows && m->stats.fixed_windows<QG_WINDOWS &&
+    return m->mapped && windows_enabled(m) && m->stats.fixed_windows && m->stats.fixed_windows<QG_WINDOWS &&
         m->stats.fixed_window_extent+4096+QG_ROUTED_STAGE<=UINT64_C(1792)*1024*1024 && bytes<=QG_ROUTED_STAGE;
 }
 static int begin_stage(qx_model *m,void **base) {
@@ -299,7 +318,7 @@ static int upload(qx_model *m,qg_bank_spec spec,unsigned raw_bytes,unsigned *slo
         for (i=first;m->bank[i].bytes;++i) {}
     }
     int mapped=0;
-    if (m->mapped && !m->fixed_enabled && !(spec.kind==QG_BANK_PARAM && spec.rows!=spec.cols))
+    if (m->mapped && !windows_enabled(m) && !(spec.kind==QG_BANK_PARAM && spec.rows!=spec.cols))
         TRY(map_weight(m,i,spec,raw_bytes,&mapped));
     unsigned group=qg_copy_group(&spec);
     if (!mapped) {
@@ -364,10 +383,17 @@ typedef struct {
     unsigned bytes[3],total;
 } expert_record;
 static int describe_expert(qx_model *m,unsigned expert,expert_record *r) {
-    int shared=expert==QG_EXPERTS,packed=m->pack && m->layer<40;
-    qx_pack_record record;
-    if (packed) TRY(qx_pack_get(m->pack,m->layer,expert,&record));
     *r=(expert_record){.spec={.key=qg_expert_key(m->layer,expert),.kind=QG_BANK_EXPERT}};
+    const unsigned limit=QX_HMX_SLOT_BYTES-sizeof(qg_request)-sizeof(r->spec);
+    if (m->pack && m->layer<40) {
+        qx_pack_record record;
+        TRY(qx_pack_get(m->pack,m->layer,expert,&record));
+        if (record.bytes>limit) return -1;
+        r->total=record.bytes;
+        for (unsigned i=0;i<3;++i) r->spec.type[i]=record.projection[i].type;
+        return 0;
+    }
+    int shared=expert==QG_EXPERTS;
     static const char *names[]={"gate","up","down"};
     for (unsigned i=0;i<3;++i) {
         char name[64];
@@ -375,17 +401,12 @@ static int describe_expert(qx_model *m,unsigned expert,expert_record *r) {
         const qx_tensor *t=tensor(m,name,0);
         unsigned rows=i==2?QG_H:512,cols=i==2?512:QG_H;
         if (!t || t->rank!=(shared?2u:3u) || t->dims[0]!=cols || t->dims[1]!=rows ||
-            t->dims[2]!=(shared?1u:QG_EXPERTS) || t->row_bytes>(QX_HMX_SLOT_BYTES-sizeof(qg_request)-sizeof(r->spec)-r->total)/rows)
+            t->dims[2]!=(shared?1u:QG_EXPERTS) || t->row_bytes>(limit-r->total)/rows)
             return -1;
         r->bytes[i]=t->row_bytes*rows;r->tensor[i]=t;r->spec.type[i]=t->type;
-        if (packed) {
-            const qx_pack_projection *p=&record.projection[i];
-            if (p->offset!=r->total || p->bytes!=r->bytes[i] || p->type!=t->type ||
-                p->row_bytes!=t->row_bytes || p->rows!=rows || p->cols!=cols) return -1;
-        }
         r->total+=r->bytes[i];
     }
-    return packed && record.bytes!=r->total?-1:0;
+    return 0;
 }
 static int ensure_expert(qx_model *m,unsigned expert,unsigned *result) {
     unsigned slot=find_bank(m,qg_expert_key(m->layer,expert));
@@ -415,7 +436,7 @@ static int projection(qx_model *m,const char *name,int global,unsigned src,unsig
                       unsigned rows,unsigned cols,float *logits) {
     const qx_tensor *t=tensor(m,name,global);
     if (!t || t->rank!=2 || t->dims[0]!=cols || t->dims[1]!=rows) return -1;
-    if (m->compact) return compact_matrix(m,t,src,dst,rows,cols,logits,global && rows==QG_VOCAB);
+    if (compact_enabled(m)) return compact_matrix(m,t,src,dst,rows,cols,logits,global && rows==QG_VOCAB);
     unsigned cap=(QX_HMX_SLOT_BYTES-sizeof(qg_request))/(2*cols);
     /* Keep tile boundaries aligned to a complete HMX row group. */
     cap-=cap%32;
@@ -430,7 +451,7 @@ static int projection(qx_model *m,const char *name,int global,unsigned src,unsig
 
 typedef struct { const char *name; unsigned rows,cols; } part;
 static int parameters(qx_model *m,unsigned op,const part *parts,unsigned count,int global,void *out,size_t no) {
-    if (m->compact) {
+    if (compact_enabled(m)) {
         const qx_tensor *first=tensor(m,parts[0].name,global);
         if (!first || first->ordinal>=911) return -1;
         unsigned key=first->ordinal*256,slot=find_bank(m,key);
@@ -451,7 +472,7 @@ static int parameters(qx_model *m,unsigned op,const part *parts,unsigned count,i
             }
             TRY(upload(m,spec,bytes,&slot));
         }
-        return rpc(m,QG_COMPACT_PARAM,(qg_request){.id=slot,.src=op,.start=key,.layer=m->layer,.flag=m->trace!=NULL},0,out,no);
+        return rpc(m,QG_COMPACT_PARAM,(qg_request){.id=slot,.src=op,.start=key,.layer=m->layer,.flag=trace_enabled(m)},0,out,no);
     }
     size_t offset=0;
     for (unsigned i=0; i<count; ++i) {
@@ -461,7 +482,7 @@ static int parameters(qx_model *m,unsigned op,const part *parts,unsigned count,i
         TRY(read_rows(m,m->trunk,t,0,0,v->rows,v->cols,(float *)payload(m)+offset,0));
         offset+=(size_t)v->rows*v->cols;
     }
-    return rpc(m,op,(qg_request){.layer=m->layer,.flag=m->trace!=NULL},offset*4,out,no);
+    return rpc(m,op,(qg_request){.layer=m->layer,.flag=trace_enabled(m)},offset*4,out,no);
 }
 static int mixer(qx_model *m,const char *kind,int final) {
     char norm[64],down[64],up[64];
@@ -470,7 +491,7 @@ static int mixer(qx_model *m,const char *kind,int final) {
     snprintf(up,sizeof(up),"%s_up.weight",kind);
     int global=final && !strcmp(kind,"output_hc");
     part weights={norm,1,QG_X};
-    int trace_first=m->trace && m->layer==0 && !strcmp(kind,"hc_attn");
+    int trace_first=trace_enabled(m) && m->layer==0 && !strcmp(kind,"hc_attn");
     TRY(parameters(m,QG_HC_NORM,&weights,1,global,NULL,0));
     if (trace_first) TRY(vector(m,"hc_norm.f32",NORMAL,0,QG_X));
     TRY(projection(m,down,global,NORMAL,DOWN,final ? 256 : 260,QG_X,NULL));
@@ -509,15 +530,17 @@ static int per_layer_embedding(qx_model *m) {
         uint32_t ids[QG_CHUNK*16];
         TRY(rpc(m,QG_PLE_ROWS,(qg_request){0},0,ids,m->count*16*4));
         TRY(save(m,"ple.ple_embedding.ngram_embedding.input.u32",ids,m->count*16*4));
-        const qx_tensor *table=qx_weights_at(m->ple,0);
+        const qx_tensor *table=m->ple_table;
+#ifndef QX_OPPO_PRODUCTION
         if (!table || table->rank!=2 || table->type!=8 || table->row_bytes!=136) return -1;
-        if (m->compact) {
+#endif
+        if (compact_enabled(m)) {
             for (unsigned i=0;i<m->count;++i)
                 TRY(read_ple(m,table,ids+i*16,16,(uint8_t *)payload(m)+i*16*136));
         } else for (unsigned i=0;i<m->count*16;++i)
             TRY(read_rows(m,m->ple,table,0,ids[i],1,128,(float *)payload(m)+i*128,0));
         m->stats.ple_rows+=16*m->count;
-        TRY(rpc(m,QG_PLE_EMBED,(qg_request){.flag=m->compact},m->count*(m->compact ? 16*136 : QG_H*4),NULL,0));
+        TRY(rpc(m,QG_PLE_EMBED,(qg_request){.flag=compact_enabled(m)},m->count*(compact_enabled(m) ? 16*136 : QG_H*4),NULL,0));
     }
     TRY(projection(m,"ple_key.weight",0,MIXED,MIX_UP,QG_X,QG_H,NULL));
     TRY(projection(m,"ple_value.weight",0,MIXED,VALUE,QG_H,QG_H,NULL));
@@ -537,7 +560,7 @@ static int mixture(qx_model *m) {
     needed[256]=1;
     const char *names[]={"gate","up","down"};
     for (unsigned e=0; e<257; ++e) if (needed[e]) {
-        if (m->compact) {
+        if (compact_enabled(m)) {
             TRY(compact_expert(m,e));
             ++m->stats.expert_sets;
             continue;
@@ -558,35 +581,62 @@ static int mixture(qx_model *m) {
 int qx_model_open(qx_model **out,qx_weights *trunk,qx_weights *ple,qx_hmx *hmx,unsigned context,unsigned first,unsigned last) {
     if (!out) return -1;
     *out=NULL;
+#ifdef QX_OPPO_PRODUCTION
+    if (!hmx || !trunk || !ple || context!=QG_CONTEXT || first || last!=39) return -1;
+#else
     if (!hmx || !trunk || !ple || context==0 || context>QG_CONTEXT || first>last || last>=40) return -1;
+#endif
     if (qx_weights_count(trunk)!=911 || qx_weights_count(ple)!=1) return -1;
+    const qx_tensor *embedding=qx_weights_find(trunk,"token_embd.weight"),*ple_table=qx_weights_at(ple,0);
+    const char *path=getenv("QX_EXPERT_PACK");
+#ifdef QX_OPPO_PRODUCTION
+    if (!path || !*path) { fprintf(stderr,"set QX_EXPERT_PACK to the verified expert pack path\n"); return -1; }
+    if (!embedding || embedding->rank!=2 || embedding->type!=30 || embedding->dims[0]!=QG_H ||
+        embedding->dims[1]!=QG_VOCAB || embedding->row_bytes!=2*QG_H ||
+        !ple_table || ple_table->rank!=2 || ple_table->type!=8 || ple_table->dims[0]!=128 ||
+        ple_table->dims[1]!=160003584 || ple_table->row_bytes!=136) return -1;
+#endif
     qx_model *m=calloc(1,sizeof(*m));
     if (!m) return -2;
     m->packet=malloc(QX_HMX_SLOT_BYTES);
     if (!m->packet) { free(m); return -2; }
     m->trunk=trunk; m->ple=ple; m->hmx=hmx; m->context=context; m->first=first; m->last=last;
+    m->embedding=embedding; m->ple_table=ple_table;
+#ifdef QX_OPPO_PRODUCTION
+    m->mapped=1;
+    const char *cache_mib="1024";
+#else
     const char *mode=getenv("QX_COMPACT");
     m->compact=!mode || strcmp(mode,"0");
     const char *map_mode=getenv("QX_MAP_WEIGHTS");
     m->mapped=m->compact && (!map_mode || strcmp(map_mode,"0"));
     const char *windows=getenv("QX_FIXED_WINDOWS");
     m->fixed_enabled=m->mapped && !first && last==39 && (!windows || strcmp(windows,"0"));
-    const char *path=getenv("QX_EXPERT_PACK");
-    if (m->compact && path && *path) {
+    const char *routed_map=getenv("QX_ROUTED_MAP"),*batch=getenv("QX_ROUTED_BATCH"),*stage=getenv("QX_MTP_MAP_STAGING");
+    m->routed_map=!routed_map || strcmp(routed_map,"0");
+    m->routed_batch=!batch || strcmp(batch,"0");
+    m->stage_requested=stage && !strcmp(stage,"1") && m->routed_map;
+    const char *cache_mib=getenv("QX_EXPERT_CACHE_MIB");
+#endif
+    if (compact_enabled(m) && path && *path) {
         char error[256]={0};
         if (qx_pack_open(path,trunk,&m->pack,error,sizeof(error))) {
             fprintf(stderr,"expert pack open failed: %s\n",error);
             free(m->packet); free(m); return -1;
         }
     }
-    fprintf(stderr,"compact_expert_source=%s\n",!m->compact ? "disabled" : m->pack ? "pack" : "gguf");
-    int rc=routed_cache_configure(&m->cache,getenv("QX_EXPERT_CACHE_MIB"));
+    fprintf(stderr,"compact_expert_source=%s\n",!compact_enabled(m) ? "disabled" : m->pack ? "pack" : "gguf");
+    int rc=routed_cache_configure(&m->cache,cache_mib);
     if (rc) {
+#ifdef QX_OPPO_PRODUCTION
+        fprintf(stderr,"cannot allocate the 1024 MiB expert cache (rc=%d)\n",rc);
+#else
         fprintf(stderr,"QX_EXPERT_CACHE_MIB requires 0..1536 MiB of available host memory (rc=%d)\n",rc);
+#endif
         qx_pack_close(m->pack);free(m->packet);free(m);return rc;
     }
     rc=qx_hmx_reset(hmx);
-    if (!rc) rc=rpc(m,QG_INIT,(qg_request){.rows=context,.layer=first,.id=last,.flag=m->compact},0,NULL,0);
+    if (!rc) rc=rpc(m,QG_INIT,(qg_request){.rows=context,.layer=first,.id=last,.flag=compact_enabled(m)},0,NULL,0);
     if (rc) { free(m->cache.arena); qx_pack_close(m->pack); free(m->packet); free(m); return rc; }
     *out=m; return 0;
 }
@@ -609,9 +659,11 @@ int qx_model_dsp_vtcm(qx_model *m,uint64_t *peak) {
     if (!m || !peak) return -1;
     return rpc(m,QG_MEMORY,(qg_request){0},0,peak,sizeof(*peak));
 }
+#ifndef QX_OPPO_PRODUCTION
 int qx_model_dense_profile(qx_model *m,qx_dense_profile *profile) {
     return m && profile ? rpc(m,QG_DENSE_PROFILE,(qg_request){0},0,profile,sizeof(*profile)) : -1;
 }
+#endif
 qx_model_stats qx_model_get_stats(const qx_model *m) { return m ? m->stats : (qx_model_stats){0}; }
 
 static int layer_prefix(qx_model *m) {
@@ -632,7 +684,9 @@ static int output_head(qx_model *m,float *logits) {
     TRY(mixer(m,"output_hc",1));
     TRY(last_vector(m,"last_mixed.f32",MIXED,QG_H));
     TRY(projection(m,"output.weight",1,MIXED,RESULT,QG_VOCAB,QG_H,logits));
+#ifndef QX_OPPO_PRODUCTION
     if (m->prefill_trace && logits) TRY(save(m,"logits.f32",logits,QG_VOCAB*4));
+#endif
     if (m->next) TRY(rpc(m,QG_ARGMAX,(qg_request){0},0,m->next,(m->verifying?m->count:1)*sizeof(*m->next)));
     return 0;
 }
@@ -646,15 +700,19 @@ static int forward(qx_model *m,const uint32_t *ids,const float *hyper,float *out
     float *inputs=(float *)(words+count);
     if (hyper) memcpy(inputs,hyper,(size_t)4*count*QG_X);
     else {
-        const qx_tensor *t=tensor(m,"token_embd.weight",1);
+        const qx_tensor *t=m->embedding;
+#ifndef QX_OPPO_PRODUCTION
         if (!t || t->rank!=2 || t->dims[1]!=QG_VOCAB) return -1;
-        if (m->compact) {
+#endif
+        if (compact_enabled(m)) {
+#ifndef QX_OPPO_PRODUCTION
             if (t->type!=30 || t->dims[0]!=QG_H || t->row_bytes!=2*QG_H) return -1;
+#endif
             for (unsigned i=0;i<count;++i)
                 TRY(compact_read(m,m->trunk,t,(uint64_t)ids[i]*t->row_bytes,0,(uint8_t *)inputs+i*t->row_bytes,t->row_bytes));
         } else for (unsigned i=0;i<count;++i) TRY(read_rows(m,m->trunk,t,0,ids[i],1,QG_H,inputs+i*QG_H,0));
     }
-    unsigned input_mode=hyper?1:m->compact?2:0;
+    unsigned input_mode=hyper?1:compact_enabled(m)?2:0;
     TRY(rpc(m,QG_BEGIN,(qg_request){.rows=count,.flag=input_mode},count*(4+k*(input_mode==2?2:4)),NULL,0));
     for (m->layer=m->first; m->layer<=m->last; ++m->layer) {
         TRY(layer_prefix(m));
@@ -670,6 +728,9 @@ static int forward(qx_model *m,const uint32_t *ids,const float *hyper,float *out
     return rpc(m,QG_END,(qg_request){0},0,NULL,0);
 }
 int qx_model_forward(qx_model *m,const uint32_t *ids,unsigned count,const float *hyper,float *output,float *logits) {
+#ifdef QX_OPPO_PRODUCTION
+    if (hyper || output || logits) return -1;
+#endif
     if (!m || m->failed || !ids || !count || count>QG_CHUNK || count>m->context-m->position || (logits && m->last!=39)) return -1;
     for (unsigned i=0; i<count; ++i) if (ids[i]>=QG_VOCAB) return -1;
     m->count=count;
@@ -699,8 +760,11 @@ static int finish_recording(qx_model *m,int rc) {
             } while (!atomic_compare_exchange_weak(&next_epoch,&epoch,epoch+1));
             size_t bytes=m->plan_count*sizeof(*m->plan);
             memcpy(payload(m),m->plan,bytes);
-            const char *batch=getenv("QX_ROUTED_BATCH");
-            rc=rpc(m,QG_INSTALL_PLAN,(qg_request){.rows=m->plan_count,.id=epoch,.flag=!batch || strcmp(batch,"0")!=0},bytes,NULL,0);
+            unsigned batch=1;
+#ifndef QX_OPPO_PRODUCTION
+            batch=m->routed_batch;
+#endif
+            rc=rpc(m,QG_INSTALL_PLAN,(qg_request){.rows=m->plan_count,.id=epoch,.flag=batch},bytes,NULL,0);
             if (!rc) m->epoch=epoch; else m->failed=1;
         }
     }
@@ -708,9 +772,12 @@ static int finish_recording(qx_model *m,int rc) {
 }
 
 int qx_model_predict(qx_model *m,const uint32_t *ids,unsigned count,float *trace_logits,uint32_t *next) {
-    if (!m || m->failed || !m->compact || !ids || !next || !count || m->last!=39 ||
+#ifdef QX_OPPO_PRODUCTION
+    if (trace_logits) return -1;
+#endif
+    if (!m || m->failed || !compact_enabled(m) || !ids || !next || !count || m->last!=39 ||
         count>QG_CHUNK || count>m->context-m->position) return -1;
-    if (m->epoch && count==1 && !trace_logits && !m->trace && !m->prefill_trace) {
+    if (m->epoch && count==1 && !trace_logits && !tracing(m)) {
         if (*ids>=QG_VOCAB) return -1;
         if (m->mtp) m->mtp_ids[m->position]=*ids;
         uint64_t hits=m->cache.hits,misses=m->cache.misses,hit_bytes=m->cache.hit_bytes,read_bytes=m->cache.read_bytes;

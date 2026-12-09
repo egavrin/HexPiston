@@ -21,6 +21,8 @@ cc="$bin/aarch64-linux-android31-clang"
 "$cc" -O2 -Wall -Wextra "${includes[@]}" -c hx/host.c -o "$build/host.o"
 "$cc" -O2 "${includes[@]}" -c "$build/gen/qx_rpc_stub.c" -o "$build/stub.o"
 "$bin/llvm-ar" rcs "$build/libqx_hmx.a" "$build/host.o" "$build/stub.o"
-"$cc" -O2 -Wall -Wextra "${includes[@]}" tests/hx/check.c tests/hx/faults.c "$build/libqx_hmx.a" \
-    -Wl,--wrap=fastrpc_mmap,--wrap=fastrpc_munmap,--wrap=rpcmem_free \
-    -L"$QX_TOOLS_ROOT" -lcdsprpc -lm -o "$build/qx-hmx-check"
+if [[ ${1:-} != --production ]]; then
+    "$cc" -O2 -Wall -Wextra "${includes[@]}" tests/hx/check.c tests/hx/faults.c "$build/libqx_hmx.a" \
+        -Wl,--wrap=fastrpc_mmap,--wrap=fastrpc_munmap,--wrap=rpcmem_free \
+        -L"$QX_TOOLS_ROOT" -lcdsprpc -lm -o "$build/qx-hmx-check"
+fi

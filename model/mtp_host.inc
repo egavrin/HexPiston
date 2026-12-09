@@ -1,12 +1,15 @@
 int qx_model_mtp_enable(qx_model *m) {
-    if (!m || m->failed || m->mtp || m->position || !m->compact || m->first || m->last!=39) return -1;
+    if (!m || m->failed || m->mtp || m->position || !compact_enabled(m) || m->first || m->last!=39) return -1;
     int rc=rpc(m,QG_MTP_ENABLE,(qg_request){0},0,NULL,0);
     if (rc) m->failed=1; else m->mtp=1;
     return rc;
 }
 static int draft_cell(qx_model *m,uint32_t token,unsigned cell,int chain,uint32_t *pick) {
-    const qx_tensor *emb=tensor(m,"token_embd.weight",1);
-    if (!emb || emb->type!=30 || emb->row_bytes!=2*QG_H || token>=emb->dims[1]) return -1;
+    const qx_tensor *emb=m->embedding;
+#ifndef QX_OPPO_PRODUCTION
+    if (!emb || emb->type!=30 || emb->row_bytes!=2*QG_H) return -1;
+#endif
+    if (token>=emb->dims[1]) return -1;
     TRY(compact_read(m,m->trunk,emb,(uint64_t)token*emb->row_bytes,0,payload(m),emb->row_bytes));
     m->layer=40;m->count=1;
     TRY(rpc(m,QG_MTP_CELL,(qg_request){.id=token,.start=cell,.flag=chain},emb->row_bytes,NULL,0));
@@ -67,9 +70,13 @@ static int mtp_round(qx_model *m,uint32_t anchor,unsigned drafts,int stop,uint32
 }
 int qx_model_mtp_step(qx_model *m,uint32_t anchor,unsigned width,unsigned remaining,int stop_at_eos,
                       uint32_t out[5],unsigned *emitted) {
+#ifdef QX_OPPO_PRODUCTION
+    if (width!=QX_OPPO_MTP_WIDTH) return -1;
+#else
+    if (width<2 || width>4) return -1;
+#endif
     if (!m || m->failed || !m->mtp || !m->position || m->position>=m->context ||
-        width<2 || width>4 || !remaining || anchor>=QG_VOCAB || !out || !emitted ||
-        m->trace || m->prefill_trace) return -1;
+        !remaining || anchor>=QG_VOCAB || !out || !emitted || tracing(m)) return -1;
     *emitted=0;
     unsigned n=m->context-m->position;
     if (n>remaining) n=remaining;

@@ -155,8 +155,10 @@ static int refill_layer(qx_model *m,const qg_reply *reply) {
     ++m->stats.routed_batches;m->stats.routed_reads+=reply->count;
     if (total>m->stats.routed_peak_batch) m->stats.routed_peak_batch=total;
     unsigned wire=total+reply->count*(4+sizeof(qg_bank_spec));
-    const char *map=getenv("QX_ROUTED_MAP");
-    int can_map=stage_fits(m,wire) && (!map || strcmp(map,"0"));
+    int can_map=stage_fits(m,wire);
+#ifndef QX_OPPO_PRODUCTION
+    can_map=can_map && m->routed_map;
+#endif
     int ran_ready=0;
     if (can_map && !m->stage_disabled) {
         void *base=NULL;
