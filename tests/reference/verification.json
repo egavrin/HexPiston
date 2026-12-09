@@ -1,0 +1,59 @@
+{
+  "checked_utc": "2026-12-09T11:30:43.180261+00:00",
+  "source_sha256": {
+    "reference/decode.py": "dde1030b785a3f60a1c82506c47704889f8e1a0175cafd6a813544dc940617fa",
+    "reference/eager.py": "6091da28c5f45ba787e5efad6ee3ae114d9ae9bb546d068a320b4c8b90910dce",
+    "reference/generate.py": "75ec7ecf07f10252cc1bc8eac06fb5cf4e2b713a681d1f0e8a731556ef45d035",
+    "reference/shards.py": "762cfcaa4879fd3535bd3894848319746be8a6ee63b0fcf9093f1e8d79922dbc",
+    "reference/config.json": "14f1a7430d1af641c545ad54bff3c0541994dc5a8061cd58245ff6f484a0b1ba",
+    "reference/generation_config.json": "fd7aeda4b1c5c23c80381ab32a06bde66a1da9a0266a3ae75eff7395c83a09fc",
+    "reference/codebooks.json": "4e5e3d5bcc3c82bb00464ad788b928d44fc7b83292f1bd1fbe44cb7d7d6f9e86",
+    "tests/reference/check_fixtures.py": "e5a57200b1f784e3dcb5f3c65ac1daa2439b66aa8485ad945aeeaef4a310de3c",
+    "tests/reference/onnx-golden.json": "40857c1f96a4311994eb3069c306d4a1959966fc64898b0a093a35e78e609406"
+  },
+  "workstation": {
+    "python": "3.12.13",
+    "numpy": "2.5.5",
+    "torch": "2.15.0",
+    "requests": "2.34.2",
+    "transformers": "99072df78023800debf516bf7f37b92ba39ebfeb"
+  },
+  "trunk_sha256": "d7d93422aa6c6dc9b98aec2e641f4d623c01345e51a7252056694c794e09af11",
+  "ple_source": "Pinned HTTP ranges. The reader checked 206, linked SHA-256, range bounds, total size and response length.",
+  "fixture_manifest_sha256": {
+    "fixtures/blocks/manifest.json": "9495cb816090fbcd80658dc20b4aae813cd14a8a175afbdaad1f66d151fdf6dc",
+    "fixtures/english/manifest.json": "3ad7366db230053ca50545a832553f9cabd5207917439878621f14f0e61ebdda",
+    "fixtures/eos/manifest.json": "b97aff01c38da70a4403f1a5c81b22e6d8cf8e38680ef933a672877f5e9b844d",
+    "fixtures/expert-1/manifest.json": "f9c49e96472649c8dc52bac4c51dd2c58ea66333da26974e7312b60e766f7343",
+    "fixtures/expert-3/manifest.json": "745ea006d20f5f0940dd63396b8f3f0de1fa464533c6d88587daf81e6d19252d",
+    "fixtures/expert-weights/manifest.json": "3e266ca4f76b2408c37fc9138ab65373daed1183d7959079099d917178d7b324",
+    "fixtures/incremental/manifest.json": "00fb5e207b50e3ff0eed65b6bb66f39d38edcbb6a8d9871e2a1c981ac8f1efe5",
+    "fixtures/layers/manifest.json": "a642b392afb34ccc571f874b074c5ae28668cb7b7c79e86a2e995d80a8b24247",
+    "fixtures/unicode/manifest.json": "ebd35f33a5291881a31ee785f6f3bdb0ecb5c1109f0a239e402c6696aaeab424"
+  },
+  "check_command": [
+    "python3",
+    "tests/reference/check_fixtures.py",
+    "tests/reference/fixtures",
+    "--full"
+  ],
+  "expected": "All fixed block hashes, expert cases, cache comparisons, EOS row assertions, logit argmax and integrity assertions pass.",
+  "result": [
+    "PASS english 40-layer logits and greedy IDs [561, 709, 1220, 1831, 1330, 11140, 430, 1879]",
+    "PASS unicode 40-layer logits and greedy IDs [329, 53792, 288, 131, 240, 31872, 22796, 57731]",
+    "PASS cached decode vs prefill for layers 0,1,3 and 16 PLE row IDs after EOS",
+    "PASS 14 real formats, expert-0 with 1 and 3 tokens, finite nonzero arrays, checksums, SwiGLU, prefix agreement"
+  ],
+  "local_full_logit_replay": {
+    "prompt": "english",
+    "generated_steps": 2,
+    "vocab_size": 248320,
+    "comparison": "cmp of step0.logits.f32 and step1.logits.f32 from the verified local shard against the saved fixtures",
+    "exit_code": 0
+  },
+  "prefill_vs_single_token_max_abs_hidden": {
+    "layer0": 1.937151e-06,
+    "layer1": 1.9073486e-06,
+    "layer3": 1.8179417e-06
+  }
+}

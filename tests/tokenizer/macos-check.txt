@@ -1,0 +1,27 @@
+Host macOS ARM64
+arm64
+rustc 1.93.1 (01f6ddf75 2026-02-11)
+Qwen c93e56b88723044caa5fb44d752795e41f7a0cc8
+Source and fixture SHA-256
+d0988f2559f2f2bb56dd2236216f8152010da4af276160fd5f3bb81a82910378  tokenizer/src/lib.rs
+ea2a99df944f376ca2c95d4feb51709a22e7ff7bc27017a8425e41d3f64d9a34  tokenizer/Cargo.toml
+a3a0c58f52da21edcbd2a0d0531c369a6e254e8235ebb14fc30e92bb3b0f686b  tokenizer/Cargo.lock
+f165ff94b35b2fbaf59a31fe0f8be51cd87d206862b49597b7b82127fca9a678  include/qx_tokenizer.h
+8d453d9e27743d9852e6f46f1b47d08782019be679bcece1f15eef18c1b01e29  tests/tokenizer/check.cpp
+73405ba060a66571e46e3a965a6501c451711df95e2e01f0cd37817aa6154d02  tests/tokenizer/golden.inc
+527c5d6588a50459ff342944803523d8733e742f7324b3663b2a7ba4687940da  tests/tokenizer/reference.py
+0962a705e31bbe4a227efd28017240ad97378a5aeb16ea0fa0b818048dda7315  tokenizer/assets/tiktoken.model
+Command
+CARGO_TARGET_DIR=/tmp/qx-tokenizer.SubLt4/build cargo build --release --locked --manifest-path tokenizer/Cargo.toml
+c++ -std=c++17 -Iinclude tests/tokenizer/check.cpp /tmp/qx-tokenizer.SubLt4/build/release/libqx_tokenizer.a -ldl -lpthread -lm -o /tmp/qx-tokenizer.SubLt4/check
+/tmp/qx-tokenizer.SubLt4/check tokenizer/assets/tiktoken.model
+Expected: fixture IDs from Qwen4Tokenizer.tokenize_segment; decoded bytes equal original; both generation stop IDs recognized.
+Observed
+PASS empty ids
+PASS english ids 7734 264 12654 709 310 10562 1330 10300 11140 13
+PASS unicode ids 51844 26125 7921 11 160202 0 220 108726 96003 99986 59720 102 9008 237 121 373 235 88995 119 378 52033
+PASS whitespace ids 40 2688 220 16 17 18 13 317 197 1165 2224 18050 55 188 197
+PASS literal ids 27 91 316 4747 91 29 846 198 13314 741 29 79790 316 6018 91 29
+PASS control ids 248045 846 198 248068 220 248046
+PASS reserved ids 248319
+PASS invalid inputs, capacity, EOS and round-trip bytes

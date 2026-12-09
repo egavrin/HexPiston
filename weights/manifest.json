@@ -1,0 +1,18 @@
+{
+  "repository": "ISTA-DASLab/Qwen4-35B-A3B-GSQ-RCO-GGUF",
+  "revision": "5ad37d0645bfce69cab202c1077fad1243e25bed",
+  "files": [
+    {
+      "role": "trunk",
+      "path": "Qwen4-35B-A3B-GSQ-RCO-IQ2_S-00001-of-00002.gguf",
+      "bytes": 13386391840,
+      "sha256": "d7d93422aa6c6dc9b98aec2e641f4d623c01345e51a7252056694c794e09af11"
+    },
+    {
+      "role": "ple",
+      "path": "ngram/Qwen4-35B-A3B-ngram-Q8_0.gguf",
+      "bytes": 21760487616,
+      "sha256": "537fac733dd303202d4d13e517fd27eb0726b4e6452a45ae6540fa5db067ba0e"
+    }
+  ]
+}

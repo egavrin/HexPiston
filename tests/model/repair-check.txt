@@ -1,0 +1,17 @@
+Host: Apple arm64, clang C11/C++17. Inputs: one visible token; 2,054 visible tokens, 513 complete groups with distinct ascending scores, two-token tail.
+Before: pos=0 slot=0 expected=-1 got=0; pos=2053 slot=0 expected=2048 got=4.
+Command: cc -std=c11 -O2 -Wall -Wextra -Werror -Iinclude -Ihx -fsyntax-only model/graph_host.c model/graph_dsp.c model/expert_cli.c
+Command: c++ -std=c++17 -Wall -Wextra -Werror -Iinclude -Ihx -fsyntax-only model/main.cpp
+Command: cc -O2 -std=c11 -Iinclude -Ihx -ffunction-sections -Wl,-dead_strip tests/model/qsa-selection.c -lm -o tests/model/.qsa-check && tests/model/.qsa-check
+Expected: 2,048 positions from the highest-scoring 512 complete groups, remainder at slots 2048 and 2049, unused entries -1.
+Observed: PASS 1-token tail and 2,054-token cache: 512 ranked groups plus two tail positions
+All commands exited 0. No device or HMX kernel was used in this synthetic QSA fixture.
+SHA256:
+a08ace9a708a3dc2e40a9ca075d490d856e5a43e4144d7ce099c7a898ef0a4b1  include/qx_model.h
+0c1bb3e6b90b1c7e78417d1ae9285f93ba33302420f9285cab438242b28a4a3d  model/graph_wire.h
+463f4a4a0e2cbd432e8c1d8a3dfc659bd3e42de6a29dd5e00abbc940c2a5e1ab  model/graph_dsp.c
+eb071e9481648a703bbbeeb703c7a922eead285a57805b54c18b9db03b1fbdcf  model/graph_host.c
+7c245af6458dffbbfa7b4e10fa5c995786358081d54a99784bcf8aeba66b7154  model/main.cpp
+7e769e6490d955b8b3cf675c6969d0814fdfd5a6eb8ff295bd3248bbc56d95d2  model/expert_cli.c
+46cbde5a22d242a77dcd66354f80d3e4f9200c2cd5991191bbfeb13019870eeb  model/cli_close.h
+674c8012caebf4e8c667bf5702a145b1446b97066258e0caff709afd669bb149  tests/model/qsa-selection.c

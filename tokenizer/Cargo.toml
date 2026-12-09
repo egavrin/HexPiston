@@ -1,0 +1,13 @@
+[package]
+name = "qx-tokenizer"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[lib]
+crate-type = ["staticlib"]
+
+[dependencies]
+base64 = "0.22"
+sha2 = "0.10"
+tiktoken = { git = "https://github.com/openai/tiktoken.git", rev = "4e71bbe0c078468e00fefbf94b39849389f346e5" }

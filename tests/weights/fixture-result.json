@@ -1,0 +1,1 @@
+{"command": "python3 tests/weights/check.py", "source_sha256": "a7f99b561c88ab4e3876d7f241d9c0e7f1302481729963784a4d36bc6373c6bc", "expected": "all assertions pass", "observed": "PASS", "types": 14, "rejected_inputs": 12, "fixture_sha256": "14aff1e888ca27f94f55a208f7a1df93c5de3a627c9c65d628c8c16d44c0c0c5"}

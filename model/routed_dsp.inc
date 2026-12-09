@@ -1,0 +1,116 @@
+static unsigned layer_misses(graph *g,unsigned layer,qg_reply *reply) {
+    routed_batch *b=g->batch; token_row *r=g->rows;
+    b->checked=1;b->ready_called=b->ready_mask=b->filled=0;
+    uint32_t keys[QG_TOP]; unsigned n=0,ready=0;
+    for (unsigned k=0;k<=QG_TOP;++k) {
+        unsigned e=k==QG_TOP?QG_EXPERTS:r->experts[k];
+        unsigned key=qg_expert_key(layer,e);
+        if (resident_slot(g,key,QG_BANKS)!=QG_BANKS) ++ready;
+        else if (k<QG_TOP) keys[n++]=key;
+    }
+    if (n) {
+        if (suspend_decode(g,QG_NEED_EXPERTS,keys,n,reply)) return UINT32_MAX;
+        reply->value[QG_TOP]=ready;
+    }
+    return n;
+}
+static int merge_ready(graph *g,unsigned expert) {
+    routed_batch *b=g->batch;token_row *r=g->rows;
+    unsigned k=QG_TOP;
+    if (expert<QG_EXPERTS) {
+        for (k=0;k<QG_TOP && r->experts[k]!=expert;++k) {}
+        if (k==QG_TOP) return 0;
+    }
+    if (!(b->ready_mask&(1u<<k))) return 0;
+    float scale=k==QG_TOP?r->shared:r->route[k];
+    for (unsigned d=0;d<QG_H;++d) r->result[d]+=scale*b->ready[k][d];
+    b->ready_mask&=~(1u<<k);return 1;
+}
+static int compute_ready(qx_dsp_context *ctx,graph *g,unsigned layer,uint32_t *done) {
+    routed_batch *b=g->batch;token_row *r=g->rows;
+    if (b->ready_called || b->filled) return -1;
+    b->ready_called=1;*done=0;
+    size_t heap_peak=0;
+    for (unsigned d=0;d<QG_H;++d) b->input[d]=half_bits(r->mixed[d]);
+    for (unsigned k=0;k<=QG_TOP;++k) {
+        unsigned e=k==QG_TOP?QG_EXPERTS:r->experts[k];
+        unsigned slot=resident_slot(g,qg_expert_key(layer,e),QG_BANKS);
+        if (slot==QG_BANKS) continue;
+        compact_bank *bank=g->bank+slot;
+        int rc=qx_dsp_compact_expert(ctx,1,b->input,bank->data,bank->spec.type,b->ready[k]);
+        if (rc) { g->poisoned=1;return rc; }
+        size_t bytes=qx_dsp_expert_heap_bytes(ctx);
+        if (bytes>heap_peak) heap_peak=bytes;
+        bank->used=++g->bank_clock;b->ready_mask|=1u<<k;++*done;
+    }
+    record_peak(g,heap_peak);
+    unsigned ws=qx_dsp_workspace_bytes(ctx);if (ws>g->peak_vtcm) g->peak_vtcm=ws;
+    return 0;
+}
+static int drop_unselected(graph *g,unsigned layer,qg_layer_ack *ack) {
+    unsigned best=QG_BANKS;
+    for (unsigned i=QG_FIXED_SLOTS;i<QG_BANKS;++i) {
+        compact_bank *b=g->bank+i;
+        if (!b->data || b->lease.held || (best!=QG_BANKS && g->bank[best].used<=b->used)) continue;
+        unsigned k=0;
+        while (k<QG_TOP && b->spec.key!=qg_expert_key(layer,g->rows[0].experts[k])) ++k;
+        if (k==QG_TOP) best=i;
+    }
+    if (best==QG_BANKS || ack->dropped>=QG_ROUTED_SLOTS) return -2;
+    compact_bank *b=g->bank+best;unsigned i=ack->dropped++;
+    ack->drop[i].slot=best;ack->drop[i].key=b->spec.key;
+    g->bank_bytes[1]-=b->bytes;g->copy_bytes[QG_COPY_ROUTED]-=b->bytes;
+    return release_bank(b);
+}
+static int publish_layer(graph *g,qg_request p,unsigned layer,const uint8_t *data,size_t bytes,qg_layer_ack *ack) {
+    routed_batch *b=g->batch;
+    if (p.src!=b->filled || !p.rows || p.rows>g->wait.count-b->filled || bytes>(p.flag?QG_ROUTED_STAGE:QX_HMX_SLOT_BYTES-sizeof(p))) return -1;
+    const uint8_t *record[QG_TOP];uint32_t lengths[QG_TOP];
+    for (unsigned j=0;j<p.rows;++j) {
+        if (bytes<4+sizeof(qg_bank_spec)) return -1;
+        unsigned n;memcpy(&n,data,4);data+=4;bytes-=4;
+        qg_bank_spec s;memcpy(&s,data,sizeof(s));unsigned allocation;
+        if (n>bytes-sizeof(s) || s.kind!=QG_BANK_EXPERT || s.key!=g->wait.value[b->filled+j] ||
+            validate_record(g,s,QG_FIXED_SLOTS,n,&allocation) || allocation!=n ||
+            resident_slot(g,s.key,QG_BANKS)!=QG_BANKS) return -1;
+        record[j]=data;lengths[j]=n;data+=sizeof(s)+n;bytes-=sizeof(s)+n;
+    }
+    if (bytes) return -1;
+    memset(ack,0,sizeof(*ack));
+    for (unsigned j=0;j<p.rows;++j) {
+        unsigned slot=QG_FIXED_SLOTS;uint32_t accepted=0;
+        while (!accepted) {
+            while (slot<QG_BANKS && g->bank[slot].data) ++slot;
+            if (slot==QG_BANKS || g->copy_bytes[QG_COPY_ROUTED]+lengths[j]>QG_COPY_ROUTED_LIMIT) {
+                int rc=drop_unselected(g,layer,ack); if (rc) {g->poisoned=1;return rc;}
+                slot=QG_FIXED_SLOTS;continue;
+            }
+            int rc=upload(g,slot,record[j],sizeof(qg_bank_spec)+lengths[j],&accepted,0);
+            if (rc) {g->poisoned=1;return rc;}
+            if (!accepted) { rc=drop_unselected(g,layer,ack);if (rc) {g->poisoned=1;return rc;} }
+        }
+        ack->slot[j]=slot;
+    }
+    ack->count=p.rows;b->filled+=p.rows;return 0;
+}
+static int routed_command(qx_dsp_context *ctx,graph *g,unsigned op,qg_request p,
+                          const uint8_t *data,size_t bytes,void *out,size_t no) {
+    if (!g || !g->running || g->wait.kind!=QG_NEED_EXPERTS || !g->batch ||
+        p.id!=g->wait.ticket || p.start!=g->pos || p.layer!=g->epoch || g->pc!=g->wait.pc) return -1;
+    unsigned layer=g->plan[g->pc].p.layer;
+    if (op==QG_ROUTED_READY) {
+        if (bytes || no!=4) return -1;
+        uint64_t t0=QG_CLOCK_US();int rc=compute_ready(ctx,g,layer,out);
+        if (!rc) g->service_us[QG_TIME_MOE]+=QG_CLOCK_US()-t0;
+        return rc;
+    }
+    if (no!=sizeof(qg_layer_ack) || p.flag>1 || p.src!=g->batch->filled) return -1;
+    if (!p.flag) return publish_layer(g,p,layer,data,bytes,out);
+    if (bytes!=sizeof(qx_bank_span) || p.src || p.rows!=g->wait.count) return -1;
+    qx_bank_span span;memcpy(&span,data,sizeof(span));
+    int rc=acquire_stage(g,data,bytes);
+    if (rc) return rc;
+    if (!g->stage_lease.held) { memset(out,0,no);return 0; }
+    rc=publish_layer(g,p,layer,g->stage_lease.data,span.length,out);
+    return finish_stage(g,rc);
+}

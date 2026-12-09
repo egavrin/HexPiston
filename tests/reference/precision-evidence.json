@@ -1,0 +1,297 @@
+{
+  "source_sha256": "e8994aceaf8680de9d78410b05af22a5defb87251249fc9d1ef50d73907b8cba",
+  "data": {
+    "f32-english-diagnostic": {
+      "manifest_sha256": "35b6d81c02c5a19d2e07d50eb0e59a3baf9877bcaf1e2802666ba2946558c327",
+      "top5": {
+        "ids": [
+          561,
+          271,
+          198,
+          1690,
+          15767
+        ],
+        "logits": [
+          19.505306243896484,
+          19.47133445739746,
+          19.02165985107422,
+          17.134315490722656,
+          16.397777557373047
+        ],
+        "margin": 0.03397178649902344
+      }
+    },
+    "hmx-english": {
+      "manifest_sha256": "8da2bf9e85f2461745ed01983419690943829a3f16a3b325732b5e1e9489f1fe",
+      "top5": {
+        "ids": [
+          561,
+          271,
+          198,
+          1690,
+          15767
+        ],
+        "logits": [
+          19.5,
+          19.46875,
+          19.015625,
+          17.140625,
+          16.40625
+        ],
+        "margin": 0.03125
+      }
+    }
+  },
+  "layers": [
+    {
+      "layer": 0,
+      "changed_expert_sets": [],
+      "changed_router_order": [],
+      "last_residual_relative_l2": 0.00025608985329303907
+    },
+    {
+      "layer": 1,
+      "changed_expert_sets": [],
+      "changed_router_order": [],
+      "last_residual_relative_l2": 0.0002785779879006639
+    },
+    {
+      "layer": 2,
+      "changed_expert_sets": [],
+      "changed_router_order": [],
+      "last_residual_relative_l2": 0.0003424825147961929
+    },
+    {
+      "layer": 3,
+      "changed_expert_sets": [],
+      "changed_router_order": [],
+      "last_residual_relative_l2": 0.00042488427067485926
+    },
+    {
+      "layer": 4,
+      "changed_expert_sets": [],
+      "changed_router_order": [],
+      "last_residual_relative_l2": 0.0004712583172627906
+    },
+    {
+      "layer": 5,
+      "changed_expert_sets": [],
+      "changed_router_order": [],
+      "last_residual_relative_l2": 0.0004908929966305689
+    },
+    {
+      "layer": 6,
+      "changed_expert_sets": [],
+      "changed_router_order": [],
+      "last_residual_relative_l2": 0.0005106580788256254
+    },
+    {
+      "layer": 7,
+      "changed_expert_sets": [],
+      "changed_router_order": [],
+      "last_residual_relative_l2": 0.0005206861900753499
+    },
+    {
+      "layer": 8,
+      "changed_expert_sets": [],
+      "changed_router_order": [],
+      "last_residual_relative_l2": 0.0005323907147014251
+    },
+    {
+      "layer": 9,
+      "changed_expert_sets": [],
+      "changed_router_order": [],
+      "last_residual_relative_l2": 0.000548628813254648
+    },
+    {
+      "layer": 10,
+      "changed_expert_sets": [],
+      "changed_router_order": [],
+      "last_residual_relative_l2": 0.0005450591192394488
+    },
+    {
+      "layer": 11,
+      "changed_expert_sets": [],
+      "changed_router_order": [],
+      "last_residual_relative_l2": 0.0006013701842742037
+    },
+    {
+      "layer": 12,
+      "changed_expert_sets": [],
+      "changed_router_order": [],
+      "last_residual_relative_l2": 0.0006269013209372684
+    },
+    {
+      "layer": 13,
+      "changed_expert_sets": [],
+      "changed_router_order": [],
+      "last_residual_relative_l2": 0.0006828078030953812
+    },
+    {
+      "layer": 14,
+      "changed_expert_sets": [],
+      "changed_router_order": [],
+      "last_residual_relative_l2": 0.0006126723452391963
+    },
+    {
+      "layer": 15,
+      "changed_expert_sets": [],
+      "changed_router_order": [],
+      "last_residual_relative_l2": 0.000684651351968756
+    },
+    {
+      "layer": 16,
+      "changed_expert_sets": [],
+      "changed_router_order": [],
+      "last_residual_relative_l2": 0.0007006104035585103
+    },
+    {
+      "layer": 17,
+      "changed_expert_sets": [],
+      "changed_router_order": [],
+      "last_residual_relative_l2": 0.0007315455401719776
+    },
+    {
+      "layer": 18,
+      "changed_expert_sets": [],
+      "changed_router_order": [],
+      "last_residual_relative_l2": 0.000643637983822733
+    },
+    {
+      "layer": 19,
+      "changed_expert_sets": [],
+      "changed_router_order": [],
+      "last_residual_relative_l2": 0.0006633208395750691
+    },
+    {
+      "layer": 20,
+      "changed_expert_sets": [],
+      "changed_router_order": [],
+      "last_residual_relative_l2": 0.0006957309487914688
+    },
+    {
+      "layer": 21,
+      "changed_expert_sets": [],
+      "changed_router_order": [],
+      "last_residual_relative_l2": 0.0008002785544571826
+    },
+    {
+      "layer": 22,
+      "changed_expert_sets": [],
+      "changed_router_order": [],
+      "last_residual_relative_l2": 0.0007975910979277765
+    },
+    {
+      "layer": 23,
+      "changed_expert_sets": [],
+      "changed_router_order": [],
+      "last_residual_relative_l2": 0.000812493457008996
+    },
+    {
+      "layer": 24,
+      "changed_expert_sets": [],
+      "changed_router_order": [],
+      "last_residual_relative_l2": 0.0007763290125109771
+    },
+    {
+      "layer": 25,
+      "changed_expert_sets": [],
+      "changed_router_order": [],
+      "last_residual_relative_l2": 0.0006659485528201618
+    },
+    {
+      "layer": 26,
+      "changed_expert_sets": [],
+      "changed_router_order": [],
+      "last_residual_relative_l2": 0.0006377342665210792
+    },
+    {
+      "layer": 27,
+      "changed_expert_sets": [],
+      "changed_router_order": [],
+      "last_residual_relative_l2": 0.0006398044272441932
+    },
+    {
+      "layer": 28,
+      "changed_expert_sets": [],
+      "changed_router_order": [],
+      "last_residual_relative_l2": 0.0006391636471796144
+    },
+    {
+      "layer": 29,
+      "changed_expert_sets": [],
+      "changed_router_order": [],
+      "last_residual_relative_l2": 0.0006251827766336948
+    },
+    {
+      "layer": 30,
+      "changed_expert_sets": [],
+      "changed_router_order": [],
+      "last_residual_relative_l2": 0.0006309188793532814
+    },
+    {
+      "layer": 31,
+      "changed_expert_sets": [],
+      "changed_router_order": [],
+      "last_residual_relative_l2": 0.0006363260898927277
+    },
+    {
+      "layer": 32,
+      "changed_expert_sets": [],
+      "changed_router_order": [],
+      "last_residual_relative_l2": 0.000634686962433784
+    },
+    {
+      "layer": 33,
+      "changed_expert_sets": [],
+      "changed_router_order": [],
+      "last_residual_relative_l2": 0.0005931496783391866
+    },
+    {
+      "layer": 34,
+      "changed_expert_sets": [],
+      "changed_router_order": [],
+      "last_residual_relative_l2": 0.0005965060178460395
+    },
+    {
+      "layer": 35,
+      "changed_expert_sets": [],
+      "changed_router_order": [
+        6
+      ],
+      "last_residual_relative_l2": 0.0005949586369532413
+    },
+    {
+      "layer": 36,
+      "changed_expert_sets": [],
+      "changed_router_order": [],
+      "last_residual_relative_l2": 0.0006342535216432991
+    },
+    {
+      "layer": 37,
+      "changed_expert_sets": [],
+      "changed_router_order": [
+        7
+      ],
+      "last_residual_relative_l2": 0.0006449405714013666
+    },
+    {
+      "layer": 38,
+      "changed_expert_sets": [],
+      "changed_router_order": [],
+      "last_residual_relative_l2": 0.0006540684506060427
+    },
+    {
+      "layer": 39,
+      "changed_expert_sets": [],
+      "changed_router_order": [],
+      "last_residual_relative_l2": 0.0006837845355550681
+    }
+  ],
+  "final_mixed.f32": {
+    "relative_l2": 0.0006448311888453803
+  },
+  "step0.logits.f32": {
+    "relative_l2": 0.0007871814891137473
+  }
+}

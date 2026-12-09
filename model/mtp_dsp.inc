@@ -1,0 +1,82 @@
+static int mtp_save_anchor(graph *g,unsigned pos,const float *residual) {
+    if (pos>=g->limit) return -1;
+    unsigned page=pos/QG_CHUNK;
+    if (!g->mtp->anchor[page]) {
+        g->mtp->anchor[page]=malloc(QG_CHUNK*QG_X*sizeof(float));
+        if (!g->mtp->anchor[page]) return -2;
+        ++g->mtp->anchor_pages; record_peak(g,0);
+    }
+    memcpy(g->mtp->anchor[page]+(pos%QG_CHUNK)*QG_X,residual,QG_X*4); return 0;
+}
+static int mtp_command(graph *g,unsigned op,const qg_request *p,const uint8_t *raw,size_t bytes,size_t no) {
+    if (g->running || g->slab || no || (op!=QG_MTP_CELL && bytes)) return -1;
+    mtp_state *s=g->mtp;
+    if (op==QG_MTP_ENABLE) {
+        if (s || g->active || g->pos || g->first || g->last!=39) return -1;
+        s=g->mtp=calloc(1,sizeof(*s)); if (!s) return -2;
+        if (prepare_cache(g,40)) return -2;
+        if (!g->ple_history) return -1;
+        for (unsigned l=0;l<40;++l) if (l%4!=3) {
+            if (!g->delta[l]) return -1;
+            s->saved[l]=malloc(sizeof(delta_cache)); if (!s->saved[l]) return -2;
+        }
+        record_peak(g,0);return 0;
+    }
+    if (!s) return -1;
+    if (op==QG_MTP_CELL) {
+        unsigned cell=g->indexed[40];
+        if (g->active || s->verifying || cell>=g->limit || p->start!=cell || p->flag>1 ||
+            p->id>=QG_VOCAB || bytes!=2*QG_H ||
+            (p->flag ? (!s->marked || cell<g->pos) : cell>=g->pos)) return -1;
+        if (prepare_rows(g,4)) return -2;
+        if (qx_dsp_decode_f32(30,raw,QG_H,g->rows[0].mixed)) return -1;
+        if (!p->flag && !s->anchor[cell/QG_CHUNK]) return -1;
+        memcpy(g->rows[0].hyper,p->flag?s->chain:s->anchor[cell/QG_CHUNK]+(cell%QG_CHUNK)*QG_X,QG_X*4);
+        g->count=1;g->active=1;s->drafting=1;g->logit_rows=0;return 0;
+    }
+    if (op==QG_MTP_MERGE) {
+        if (s->drafting!=2 || g->count!=4) return -1;
+        for (unsigned c=0;c<4;++c) memcpy(g->rows[0].hyper+c*QG_H,g->rows[c].result,QG_H*4);
+        g->count=1;s->drafting=3;return 0;
+    }
+    if (op==QG_MTP_END) {
+        if (s->drafting!=4 || (s->marked && g->logit_rows!=QG_VOCAB)) return -1;
+        if (p->flag) {
+            /* The first draft cell consumes the committed anchor, even after rejection. */
+            if (p->flag!=1 || !s->marked || g->indexed[40]!=g->pos || s->draft_mark+1!=g->pos) return -1;
+            s->draft_mark=g->indexed[40];
+            memcpy(s->draft_tail,g->attn[40].tail,sizeof(s->draft_tail));
+        }
+        if (s->marked) memcpy(s->chain,g->rows[0].hyper,QG_X*4);
+        s->drafting=0;g->active=0;return 0;
+    }
+    if (g->active || s->drafting) return -1;
+    if (op==QG_MTP_MARK) {
+        if (s->marked || s->verifying || g->indexed[40]+1!=g->pos) return -1;
+        s->draft_mark=g->indexed[40];memcpy(s->draft_tail,g->attn[40].tail,sizeof(s->draft_tail));s->marked=1;return 0;
+    }
+    if (op==QG_MTP_REWIND) {
+        if (!s->marked) return -1;
+        g->indexed[40]=s->draft_mark;memcpy(g->attn[40].tail,s->draft_tail,sizeof(s->draft_tail));s->marked=0;return 0;
+    }
+    if (op==QG_VERIFY_MARK) {
+        if (s->marked || s->verifying || !p->rows || p->rows>5 || p->rows>g->limit-g->pos) return -1;
+        s->mark_pos=g->pos;memcpy(s->previous,g->previous,sizeof(s->previous));
+        for (unsigned l=0;l<40;++l) {
+            if (l%4==3) memcpy(s->tails[l],g->attn[l].tail,sizeof(s->tails[l]));
+            else memcpy(s->saved[l],g->delta[l],sizeof(delta_cache));
+        }
+        memcpy(s->ple,g->ple_history,sizeof(s->ple));s->verifying=p->rows;return 0;
+    }
+    if (!s->verifying || g->pos!=s->mark_pos+s->verifying) return -1;
+    if (op==QG_VERIFY_REWIND) {
+        g->pos=s->mark_pos;memcpy(g->previous,s->previous,sizeof(g->previous));
+        for (unsigned l=0;l<40;++l) {
+            g->indexed[l]=g->pos;
+            if (l%4==3) memcpy(g->attn[l].tail,s->tails[l],sizeof(s->tails[l]));
+            else memcpy(g->delta[l],s->saved[l],sizeof(delta_cache));
+        }
+        memcpy(g->ple_history,s->ple,sizeof(s->ple));
+    } else if (op!=QG_VERIFY_COMMIT) return -1;
+    s->verifying=0;return 0;
+}

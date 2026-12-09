@@ -1,0 +1,57 @@
+#ifndef QX_BENCH_WIRE_H
+#define QX_BENCH_WIRE_H
+#include <stdint.h>
+#include <stddef.h>
+#include "qx_hmx.h"
+/* Version 1 uses separate opcodes so an empty call has no payload. */
+enum { QB_EMPTY=160, QB_COPY, QB_DDR, QB_VTCM, QB_DECODE, QB_FP16, QB_PACKED, QB_HVX, QB_DDR_FLUSH,
+       QB_DIAG_MEMCPY, QB_DIAG_WORD, QB_DIAG_WORD_FLUSH, QB_MAP_READ, QB_MAP_OWNED, QB_DMA, QB_PROD_SERIAL, QB_PROD_WORKERS, QB_DENSE_DIRECT, QB_DENSE_HVX, QB_EXPERT_REFERENCE, QB_EXPERT_PIPELINE, QB_END };
+static inline int qb_valid_opcode(unsigned op) { return op>=QB_EMPTY && op<QB_END; }
+enum { QB_DMA_BYTES=2u<<20 };
+typedef struct { uint32_t tile,buffers,seed; } qb_dma_request;
+typedef struct {
+    uint64_t pipeline_us,wait_us,transfer_us,checksum;
+    uint32_t stage,status,grant,checked_words,engine_status,retained,release_status;
+} qb_dma_result;
+typedef struct { uint32_t type, m, n, k; } qb_shape;
+typedef struct { uint32_t types[3],m; } qb_expert_shape;
+typedef struct { uint32_t bytes, seed; } qb_memory;
+enum { QB_PAGE=4096, QB_PAR_DDR_BYTES=128u<<20, QB_PAR_COLUMNS=128 };
+typedef struct {
+    uint32_t version,workers,seed,flushed,kind,overlap,verify,reserved;
+} qb_parallel_request;
+typedef struct {
+    uint64_t wall_us,work_us,owner_hmx_us,checksum[8],start_us[8],end_us[8];
+    uint32_t status,stage,created,completed,thread_status[8],panels,checked_weights,join_rc;
+} qb_parallel_result;
+/* The longer QB_MAP_OWNED request uses a production bank slice from this session. */
+typedef struct { qx_bank_span span; uint32_t seed,version; } qb_pool_request;
+typedef struct { uint32_t acquire_status,release_status,words,checksum,observed; } qb_pool_result;
+typedef struct { int32_t fd; uint32_t bytes, seed; } qb_map_request;
+enum { QB_MAP_GET=1,QB_MAP_REGION,QB_MAP_ATTR,QB_MAP_EXTENT,QB_MAP_INVALIDATE,QB_MAP_CHECK,QB_MAP_DONE,QB_MAP_GUARD };
+typedef struct {
+    uint32_t stage,status,put_status,extent_stage,extent_status,region_bytes,tested_bytes,checked_words,observed;
+    int32_t pd;
+    uint32_t first_page_ok,page_marker_hash,cache_status;
+} qb_map_result;
+#define QB_MAP_V1_RESULT_BYTES offsetof(qb_map_result,first_page_ok)
+static inline uint32_t qb_map_word(uint32_t index,uint32_t seed) {
+    return index*2654435761u ^ seed;
+}
+/* Only the private probe writes this header after its exact-length FD mapping succeeds. */
+static inline uint32_t qb_owned_word(uint32_t index,const qb_map_request *q) {
+    switch (index) {
+    case 0: return 0x51424d31u;
+    case 1: return q->bytes;
+    case 2: return (uint32_t)q->fd;
+    case 3: return q->seed;
+    default: return qb_map_word(index,q->seed);
+    }
+}
+typedef struct {
+    uint32_t magic, seed, source_4096, destination_4096;
+    uint32_t first_bad_source_page, first_bad_destination_page, flush_status;
+} qb_copy_report;
+typedef struct { uint64_t loop_us; uint32_t value, status; } qb_result;
+typedef struct { uint64_t loop_us; uint32_t panels,grant_bytes,workers,reserved; } qb_expert_result;
+#endif

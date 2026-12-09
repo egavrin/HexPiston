@@ -1,0 +1,46 @@
+Expected: each committed anchor produces one draft KV cell. Each rewind restores its KV, index and tail.
+Expected: all six post-prefill IDs and target states match greedy execution, including the next ordinary step.
+Expected: a full context rejects another step. The EOS fixture returns one stop token per step.
+The forced branches use zero matrix products. The numerical case uses native products and the sparse PLE fixture.
+
+Command: bash tests/model/mtp/check.sh first:2 middle:4 all:3 eos:4 numerical:2
+Exit: 0
+f181912f161422368c1d38a88f63f44dcf038a22178e06e4e14f7937ce334546  model/mtp_host.inc
+70f7f3281e53ef5c6a105498f414179978e5a5b5ab6d7c743fddd87dc79a9ea9  model/mtp_dsp.inc
+309a2ce1470b7e499919ad14f3bd84cfc12e3fe98e656ef572065372df9772d5  model/graph_host.c
+5a06f713730ef877452844e9ad4c777d03a9c54386a56221f1a6cf62560fc1ae  model/graph_dsp.c
+495929361c3c950e68915ae0a5c084eaeba7eb8e8565f24de506a730a6e2bfc2  tests/model/mtp/fixture.c
+ce92ce87fb70da9b94b257e74babb451c3bf6218b83e013bc2df70f0e6b658b6  tests/model/mtp/observe.c
+fixture=first:2
+compact_expert_source=gguf
+compact_expert_source=gguf
+mtp_round base=3 draft=2 verified=3 accepted_draft=0 emitted=1 replay_rows=1
+mtp_round base=4 draft=2 verified=3 accepted_draft=0 emitted=1 replay_rows=1
+mtp_round base=5 draft=2 verified=3 accepted_draft=0 emitted=1 replay_rows=1
+mtp_round base=6 draft=1 verified=2 accepted_draft=0 emitted=1 replay_rows=1
+width=2 exact_ids_and_state=6 ordinary_after=0 context_overflow_rejected=1
+fixture=middle:4
+compact_expert_source=gguf
+compact_expert_source=gguf
+mtp_round base=3 draft=4 verified=5 accepted_draft=1 emitted=2 replay_rows=2
+mtp_round base=5 draft=2 verified=3 accepted_draft=1 emitted=2 replay_rows=2
+width=4 exact_ids_and_state=6 ordinary_after=0 context_overflow_rejected=1
+fixture=all:3
+compact_expert_source=gguf
+compact_expert_source=gguf
+mtp_round base=3 draft=3 verified=4 accepted_draft=3 emitted=4 replay_rows=0
+width=3 exact_ids_and_state=6 ordinary_after=0 context_overflow_rejected=1
+fixture=eos:4
+compact_expert_source=gguf
+compact_expert_source=gguf
+mtp_round base=3 draft=1 verified=2 accepted_draft=1 emitted=1 replay_rows=1
+mtp_round base=4 draft=1 verified=2 accepted_draft=1 emitted=1 replay_rows=1
+mtp_round base=5 draft=1 verified=2 accepted_draft=1 emitted=1 replay_rows=1
+mtp_round base=6 draft=1 verified=2 accepted_draft=1 emitted=1 replay_rows=1
+width=4 exact_ids_and_state=6 ordinary_after=248044 context_overflow_rejected=1
+fixture=numerical:2
+compact_expert_source=gguf
+compact_expert_source=gguf
+mtp_round base=3 draft=2 verified=3 accepted_draft=0 emitted=1 replay_rows=1
+mtp_round base=4 draft=2 verified=3 accepted_draft=2 emitted=3 replay_rows=0
+width=2 exact_ids_and_state=6 ordinary_after=213662 context_overflow_rejected=1

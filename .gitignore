@@ -1,0 +1,8 @@
+/build/
+/evidence/
+/reference/.work/
+/tokenizer/target/
+/tokenizer/assets/tiktoken.model
+/tests/reference/fixtures/
+__pycache__/
+*.pyc

@@ -1,0 +1,7 @@
+#include "AEEStdDef.idl"
+#include "remote.idl"
+interface qx_rpc : remote_handle64 {
+    long run(in unsigned long opcode, in sequence<octet> input, rout sequence<octet> output,
+             rout unsigned long long tiles, rout unsigned long long dsp_time_us);
+    long reset();
+};
