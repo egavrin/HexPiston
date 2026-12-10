@@ -6,16 +6,17 @@
 
 enum { QG_H = 2048, QG_X = 8192, QG_VOCAB = 248320, QG_CONTEXT = 4096,
        QG_CHUNK = 32, QG_SLAB_MAX=2048, QG_EXPERTS = 256, QG_TOP = 8, QG_EOS = 248044 };
+/* Keep the request numbers of supported operations stable. */
 enum qg_opcode {
-    QG_INIT = QX_HMX_GRAPH_BASE, QG_BEGIN, QG_MATRIX, QG_HC_NORM, QG_HC_DOWN,
-    QG_HC_MIX, QG_INJECT, QG_GDN, QG_QSA, QG_ROUTER, QG_EXPERT, QG_PLE_ROWS,
-    QG_PLE_EMBED, QG_PLE, QG_READ, QG_END, QG_DIAGNOSTIC, QG_EXPERT_ACTIVATION, QG_MEMORY,
+    QG_INIT = QX_HMX_GRAPH_BASE, QG_BEGIN, QG_RESERVED_MATRIX, QG_HC_NORM, QG_HC_DOWN,
+    QG_HC_MIX, QG_INJECT, QG_GDN, QG_QSA, QG_ROUTER, QG_RESERVED_EXPERT, QG_PLE_ROWS,
+    QG_PLE_EMBED, QG_PLE, QG_RESERVED_READ, QG_END, QG_RESERVED_DIAGNOSTIC, QG_EXPERT_ACTIVATION, QG_MEMORY,
     QG_COMPACT_UPLOAD, QG_COMPACT_MATRIX, QG_COMPACT_EXPERT, QG_COMPACT_DROP, QG_COMPACT_PARAM, QG_ARGMAX,
-    QG_COMPACT_MAP, QG_INSTALL_PLAN, QG_DECODE_START, QG_DECODE_RESUME,
+    QG_RESERVED_COMPACT_MAP, QG_INSTALL_PLAN, QG_DECODE_START, QG_DECODE_RESUME,
     QG_SLAB_OPEN, QG_SLAB_FILL, QG_SLAB_PANEL, QG_SLAB_SAVE, QG_SLAB_GROUPS, QG_SLAB_EXPERT,
     QG_SLAB_ADVANCE, QG_SLAB_OUTPUT, QG_SLAB_CLOSE,
     QG_MTP_ENABLE, QG_MTP_CELL, QG_MTP_NORM, QG_MTP_MERGE, QG_MTP_END, QG_MTP_MARK,
-    QG_MTP_REWIND, QG_VERIFY_MARK, QG_VERIFY_COMMIT, QG_VERIFY_REWIND, QG_FIXED_WINDOW, QG_ROUTED_READY, QG_ROUTED_PUBLISH, QG_DENSE_PROFILE
+    QG_MTP_REWIND, QG_VERIFY_MARK, QG_VERIFY_COMMIT, QG_VERIFY_REWIND, QG_FIXED_WINDOW, QG_ROUTED_READY, QG_ROUTED_PUBLISH
 };
 enum { QG_HEAD_ROWS=1024, QG_DENSE_KEYS=911*256, QG_FIXED_SLOTS=2048, QG_ROUTED_SLOTS=512,
        QG_BANKS=QG_FIXED_SLOTS+QG_ROUTED_SLOTS, QG_FIXED_LIMIT=1800u<<20, QG_ROUTED_LIMIT=512u<<20 };
@@ -43,12 +44,6 @@ static inline unsigned qg_copy_group(const qg_bank_spec *s) {
 static inline unsigned qg_copy_limit(unsigned group) {
     return group==QG_COPY_HEAD?QG_COPY_HEAD_LIMIT:group==QG_COPY_FIXED?QG_COPY_FIXED_LIMIT:QG_COPY_ROUTED_LIMIT;
 }
-/* Each class has a lifetime registration budget. Closing a weight map does not replenish it. */
-static inline unsigned qg_map_limit(unsigned group) {
-    return group==QG_COPY_FIXED?16:4;
-}
-enum qg_diagnostic { QG_VECTOR, QG_SCORES, QG_RECURRENT, QG_CONV, QG_LEXICAL_CONV,
-                     QG_SELECTION, QG_KEYS, QG_VALUES, QG_COMPRESSED };
 enum qg_register { HYPER, NORMAL, DOWN, MIX_UP, MIXED, QKV, BETA_ALPHA, KEY, VALUE,
                    INDEX_Q, INDEX_K, CORE, RESULT, REGISTER_COUNT };
 /* All fields and payloads are native little-endian. Payload starts at byte 32. */
@@ -67,6 +62,5 @@ typedef struct {
     uint32_t dropped,count,slot[QG_TOP];
     struct { uint32_t slot,key; } drop[QG_ROUTED_SLOTS];
 } qg_layer_ack;
-/* QG_BEGIN carries token IDs, then FP32 embedding rows or FP32 hyper-stream rows.
-   QG_MATRIX returns one final-token logit tile when flag is 1. */
+/* QG_BEGIN carries token IDs followed by raw BF16 embedding rows. */
 #endif

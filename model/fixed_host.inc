@@ -6,12 +6,12 @@ static int enumerate_fixed(qx_model *m) {
         TRY(route_panel(m,NULL));
         unsigned slot;TRY(ensure_expert(m,QG_EXPERTS,&slot));
     }
-    TRY(output_head(m,NULL));
+    TRY(output_head(m));
     m->catalog->target_count=m->catalog->count;
     if (m->mtp) {
         const part norms[]={{"nextn.enorm.weight",1,QG_H},{"nextn.hnorm.weight",1,QG_X}};
         TRY(parameters(m,QG_MTP_NORM,norms,2,0,NULL,0));
-        TRY(projection(m,"nextn.eh_proj.weight",0,QKV,RESULT,QG_H,2*QG_H,NULL));
+        TRY(projection(m,"nextn.eh_proj.weight",0,QKV,RESULT,QG_H,2*QG_H));
         TRY(mixer(m,"hc_attn",0));TRY(sparse_attention(m));TRY(mixer(m,"hc_ffn",0));
         TRY(route_panel(m,NULL));
         unsigned slot;TRY(ensure_expert(m,QG_EXPERTS,&slot));
@@ -45,7 +45,7 @@ static int fixed_window_stop(qx_model *m,unsigned w) {
     ++m->stats.fixed_window_stops;
     return qx_hmx_bank_close(&m->windows[w]);
 }
-static int publish_fixed(qx_model *m,fixed_catalog *c,unsigned w,unsigned capacity,uint8_t *head_scratch,uint8_t *dense_scratch,unsigned dense_type) {
+static int publish_fixed(qx_model *m,fixed_catalog *c,unsigned w,unsigned capacity,uint8_t *head_scratch,uint8_t *dense_scratch) {
     qx_hmx_bank **bank=m->windows+w;unsigned first=m->stats.fixed_records,n=0;
     ++m->stats.weight_map_attempts;
     if (qx_hmx_bank_open(m->hmx,capacity,bank)) return fixed_window_stop(m,w);
@@ -74,7 +74,7 @@ static int publish_fixed(qx_model *m,fixed_catalog *c,unsigned w,unsigned capaci
             off+=src->bytes;
         }
         unsigned version=0,type=r->spec.type[0];
-        if (dense_scratch && r->parts==1 && r->spec.kind==QG_BANK_MATRIX && (!dense_type || type==dense_type) &&
+        if (dense_scratch && r->parts==1 && r->spec.kind==QG_BANK_MATRIX &&
             qx_dense_bytes(QX_DENSE_V1,type,r->spec.rows,r->spec.cols)==r->bytes) {
             uint8_t *raw=(uint8_t *)base+r->offset;
             if (qx_dense_finite(type,raw,r->bytes)) {
@@ -117,23 +117,17 @@ static int publish_fixed(qx_model *m,fixed_catalog *c,unsigned w,unsigned capaci
     return 0;
 }
 static int prepare_fixed(qx_model *m) {
-    if (!m->fixed_enabled || m->fixed_prepared) return 0;
+    if (m->fixed_prepared) return 0;
     fixed_catalog *c=calloc(1,sizeof(*c));if (!c) return -2;
     unsigned count=m->count,layer=m->layer;qx_model_stats saved=m->stats;
-    const char *trace=m->trace,*prefill=m->prefill_trace;
-    m->trace=m->prefill_trace=NULL;m->catalog=c;
+    m->catalog=c;
     int rc=enumerate_fixed(m);
-    m->stats=saved;m->catalog=NULL;m->trace=trace;m->prefill_trace=prefill;
-    const char *stage=getenv("QX_MTP_MAP_STAGING"),*map=getenv("QX_ROUTED_MAP");
-    m->mtp_map_staging=m->mtp && stage && !strcmp(stage,"1") && (!map || strcmp(map,"0"));
+    m->stats=saved;m->catalog=NULL;
+    m->mtp_map_staging=m->mtp!=0;
     unsigned used[QG_WINDOWS]={0},windows=rc?0:pack_windows(c,used,m->mtp_map_staging);
-    const char *layout=getenv("QX_Q5_HEAD_LAYOUT");
-    uint8_t *scratch=(!layout || strcmp(layout,"0"))?malloc(QX_Q5_HEAD_WINDOW*QX_Q5_HEAD_ROW_BYTES):NULL;
-    const char *dense=getenv("QX_DENSE_LAYOUT");
-    unsigned type=dense && !strcmp(dense,"q8_0")?8:dense && !strcmp(dense,"iq4_xs")?23:0;
-    uint8_t *dense_scratch=dense && (type || !strcmp(dense,"1"))?
-        malloc(qx_dense_bytes(QX_DENSE_V1,8,QX_DENSE_PANEL,8192)):NULL;
-    for (unsigned w=0;!rc && w<windows && !m->stats.fixed_window_stops;++w) rc=publish_fixed(m,c,w,used[w],scratch,dense_scratch,type);
+    uint8_t *scratch=malloc(QX_Q5_HEAD_WINDOW*QX_Q5_HEAD_ROW_BYTES);
+    uint8_t *dense_scratch=malloc(qx_dense_bytes(QX_DENSE_V1,8,QX_DENSE_PANEL,8192));
+    for (unsigned w=0;!rc && w<windows && !m->stats.fixed_window_stops;++w) rc=publish_fixed(m,c,w,used[w],scratch,dense_scratch);
     if (m->mtp_map_staging) {
         uint64_t displaced[2]={0};
         for (unsigned i=0;i<c->count;++i)

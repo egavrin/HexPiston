@@ -23,15 +23,7 @@ static void *read_lane(void *arg) {
             memcpy(job->data,routed_cache_data(job->cache_slot),record->total);
             continue;
         }
-        if (m->pack) r->rc=qx_pack_read(m->pack,r->layer,job->expert,job->data,record->total);
-        else {
-            unsigned off=0;
-            for (unsigned i=0;i<3 && !r->rc;++i) {
-                unsigned n=record->bytes[i];
-                r->rc=qx_weights_raw(m->trunk,record->tensor[i],(uint64_t)job->expert*n,job->data+off,n);
-                off+=n;
-            }
-        }
+        r->rc=qx_pack_read(m->pack,r->layer,job->expert,job->data,record->total);
         if (!r->rc) {
             r->bytes+=record->total;
             if (job->cache_slot) {
@@ -51,7 +43,7 @@ static int read_layer(qx_model *m,const qg_reply *reply,routed_read jobs[QG_TOP]
     for (unsigned i=0;i<reply->count;++i) {
         routed_read *j=jobs+i;
         j->cache_slot=routed_cache_slot(&m->cache,m->layer,j->expert,j->record.total,&j->cache_hit);
-        if (run_ready && m->cache.report) {
+        if (run_ready) {
             if (j->cache_hit) {++m->cache.hits;m->cache.hit_bytes+=j->record.total;}
             else ++m->cache.misses;
         }
@@ -103,7 +95,7 @@ static int apply_ack(qx_model *m,const qg_layer_ack *ack,routed_read jobs[QG_TOP
         unsigned slot=ack->drop[i].slot;
         if (slot<QG_FIXED_SLOTS || slot>=QG_BANKS) return -1;
         host_bank *b=m->bank+slot;
-        if (b->mapped || !b->bytes || b->key!=ack->drop[i].key || b->group!=QG_COPY_ROUTED) return -1;
+        if (!b->bytes || b->key!=ack->drop[i].key || b->group!=QG_COPY_ROUTED) return -1;
         m->copy_bytes[QG_COPY_ROUTED]-=b->bytes;m->bank_bytes[1]-=b->bytes;
         ++m->stats.compact_evictions;m->stats.compact_evicted_bytes+=b->bytes;*b=(host_bank){0};
     }
@@ -155,8 +147,7 @@ static int refill_layer(qx_model *m,const qg_reply *reply) {
     ++m->stats.routed_batches;m->stats.routed_reads+=reply->count;
     if (total>m->stats.routed_peak_batch) m->stats.routed_peak_batch=total;
     unsigned wire=total+reply->count*(4+sizeof(qg_bank_spec));
-    const char *map=getenv("QX_ROUTED_MAP");
-    int can_map=stage_fits(m,wire) && (!map || strcmp(map,"0"));
+    int can_map=stage_fits(m,wire);
     int ran_ready=0;
     if (can_map && !m->stage_disabled) {
         void *base=NULL;

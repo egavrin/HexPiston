@@ -74,7 +74,7 @@ int main(int argc, char **argv) {
     rc = qx_hmx_expert(hmx, m, 2048, 512, x, w, w + weights, w + 2 * weights, y);
     if (rc) goto done;
     if (argc==8 && (rc=trace_expert(hmx,argv[7],m,x,w))) {
-        fprintf(stderr,"expert trace requires the integrated graph skel and a writable TRACE_DIR, rc=%d\n",rc);
+        fprintf(stderr,"expert trace requires the matching expert DSP module and a writable TRACE_DIR, rc=%d\n",rc);
         goto done;
     }
     rc = 1;

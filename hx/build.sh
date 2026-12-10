@@ -10,8 +10,6 @@ case "$(uname -s)" in Darwin) host=darwin-x86_64;; Linux) host=linux-x86_64;; *)
 bin="$ndk/toolchains/llvm/prebuilt/$host/bin"
 mkdir -p "$build/gen"
 docker run --rm --platform linux/amd64 -v "$QX_TOOLS_ROOT:/job:ro" -v "$PWD:/src" -w /src \
-    -e QX_MOE_VTCM_PIPELINE="${QX_MOE_VTCM_PIPELINE:-0}" -e QX_GDN_HVX_ENABLE="${QX_GDN_HVX_ENABLE:-0}" \
-    -e QX_DENSE_Q8_HF_FAST="${QX_DENSE_Q8_HF_FAST:-0}" \
     -e LD_LIBRARY_PATH=/job/tool-deps/usr/lib/x86_64-linux-gnu ubuntu:24.04 \
     bash hx/build-dsp.sh "$build" "$@"
 sdk="$QX_TOOLS_ROOT/$sdk"
@@ -21,6 +19,8 @@ cc="$bin/aarch64-linux-android31-clang"
 "$cc" -O2 -Wall -Wextra "${includes[@]}" -c hx/host.c -o "$build/host.o"
 "$cc" -O2 "${includes[@]}" -c "$build/gen/qx_rpc_stub.c" -o "$build/stub.o"
 "$bin/llvm-ar" rcs "$build/libqx_hmx.a" "$build/host.o" "$build/stub.o"
-"$cc" -O2 -Wall -Wextra "${includes[@]}" tests/hx/check.c tests/hx/faults.c "$build/libqx_hmx.a" \
-    -Wl,--wrap=fastrpc_mmap,--wrap=fastrpc_munmap,--wrap=rpcmem_free \
-    -L"$QX_TOOLS_ROOT" -lcdsprpc -lm -o "$build/qx-hmx-check"
+if [[ ${1:-} != --runtime-only ]]; then
+    "$cc" -O2 -Wall -Wextra "${includes[@]}" tests/hx/check.c tests/hx/faults.c "$build/libqx_hmx.a" \
+        -Wl,--wrap=fastrpc_mmap,--wrap=fastrpc_munmap,--wrap=rpcmem_free \
+        -L"$QX_TOOLS_ROOT" -lcdsprpc -lm -o "$build/qx-hmx-check"
+fi

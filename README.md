@@ -65,7 +65,7 @@ adb -t "$ANDROID_TRANSPORT_ID" shell 'cd /data/local/tmp/qwen4-hexagon-runtime/e
 
 The arguments after the trunk select the zero-based layer, expert, row count, input file, and output file. Each row has 2,048 little-endian FP16 input values and 2,048 FP32 output values.
 
-For intermediate values, use `qx-expert` and its matching DSP module from `build/android-full/`. Append an existing writable trace directory after the output filename. The command writes `gate.f32`, `up.f32`, and `swiglu.f32` there.
+For intermediate values, use `qx-expert` and its matching DSP module from `build/android-expert/`. Append an existing writable trace directory after the output filename. The command writes `gate.f32`, `up.f32`, and `swiglu.f32` there.
 
 ## Build and run the text graph
 
@@ -85,38 +85,30 @@ tools/build-android.sh full
 
 For an existing Android tokenizer archive, run `tools/build-android.sh full /absolute/path/to/libqx_tokenizer.a`. The full build checks for all three graph sources and the archive before compilation.
 
-Place both GGUF files in `/data/local/tmp/qwen4-hexagon-weights/` under their basenames. Use the executable and DSP module from the same full build. The separate `verify` command checks both files against the pinned sizes and hashes before generation starts. The example saves its result outside the timed run.
+The full build uses ARM64 Android API 31 and cDSP v81. It fixes context at 4,096 tokens, prefill panels at 32 rows, and slabs at up to 2,048 tokens. It uses greedy generation with legacy block-40 MTP width two, mapped expert staging, and a 1,024 MiB routed expert cache. It uses packed Q8_0 and IQ4_XS dense weights, a packed Q5_K head, VTCM for single-row expert scratch, and HVX for gated delta recurrence.
+
+Place both GGUF files and the expert pack in `/data/local/tmp/qwen4-hexagon-weights/`. Use `qx-run` and its DSP module from the same build. Before timing, run `qx-run verify` to check the pinned GGUF hashes and `qx-pack check` to compare pack records with the trunk.
 
 ```sh
 adir=/data/local/tmp/qwen4-hexagon-runtime
 adb -t "$ANDROID_TRANSPORT_ID" shell mkdir -p "$adir"
-adb -t "$ANDROID_TRANSPORT_ID" push build/android-full/qx-run build/android-full/libqx_rpc_skel.so \
+adb -t "$ANDROID_TRANSPORT_ID" push build/android-full/qx-run build/android-full/qx-pack build/android-full/libqx_rpc_skel.so \
     tokenizer/assets/tiktoken.model "$adir/"
-adb -t "$ANDROID_TRANSPORT_ID" shell 'cd /data/local/tmp/qwen4-hexagon-runtime && chmod 700 qx-run &&
+adb -t "$ANDROID_TRANSPORT_ID" shell 'cd /data/local/tmp/qwen4-hexagon-runtime && chmod 700 qx-run qx-pack &&
     w=/data/local/tmp/qwen4-hexagon-weights &&
     trunk="$w/Qwen4-35B-A3B-GSQ-RCO-IQ2_S-00001-of-00002.gguf" &&
     ple="$w/Qwen4-35B-A3B-ngram-Q8_0.gguf" &&
-    ADSP_LIBRARY_PATH=$PWD ./qx-run verify "$trunk" "$ple" > verified-shards.log &&
-    cat verified-shards.log &&
-    ADSP_LIBRARY_PATH=$PWD ./qx-run generate "$trunk" "$ple" tiktoken.model 64 1 8 "The capital of France is"'
+    pack="$w/Qwen4-35B-A3B-GSQ-RCO-experts.qxpack" &&
+    ./qx-run verify "$trunk" "$ple" > verified-shards.log &&
+    ./qx-pack check "$trunk" "$pack" > verified-pack.log &&
+    ADSP_LIBRARY_PATH=$PWD QX_EXPERT_PACK="$pack" \
+        ./qx-run generate "$trunk" "$ple" tiktoken.model 4096 32 8 "The capital of France is"'
 ```
 
-The final arguments specify context capacity, prefill chunk size, maximum new tokens, and raw prompt text. Normal generation stops at either end-of-sequence (EOS) token. For a fixed count of 33 predictions, use the command below with the same verified files. It reports `mode=fixed-count-benchmark` and continues through EOS. The first prediction follows prefill. Ordinary greedy decode takes one step for each of the other 32 predictions.
+The final arguments specify the required context and panel values, maximum new tokens, and raw prompt text. Normal generation stops at either end-of-sequence (EOS) token. The benchmark reports `mode=fixed-count-benchmark` and `mtp_width=2`. It includes EOS IDs and continues through them. The first prediction follows prefill.
 
 ```text
-qx-run benchmark VERIFIED_TRUNK VERIFIED_PLE TIKTOKEN_MODEL CONTEXT CHUNK 33 RAW_TEXT
+QX_EXPERT_PACK=VERIFIED_PACK qx-run benchmark VERIFIED_TRUNK VERIFIED_PLE TIKTOKEN_MODEL 4096 32 33 RAW_TEXT
 ```
 
-`qx-pack build VERIFIED_TRUNK EXPERT_PACK` writes lossless expert records. `qx-pack check VERIFIED_TRUNK EXPERT_PACK` compares the records with the trunk. Set `QX_EXPERT_PACK` to the verified pack path when you run `qx-run generate` or `qx-run benchmark`. Both commands still use the original GGUF trunk and Q8_0 Engram shard.
-
-For compact prompts longer than 32 tokens, the runtime processes a slab one layer at a time. A `CHUNK` from 1 to 32 selects the inner panel size with slabs of up to 2,048 tokens. A `CHUNK` from 33 to 2,048 selects the slab size with 32-token inner panels. Set `QX_PREFILL_SLAB=0` to measure the original panel schedule.
-
-Set `QX_MTP_WIDTH` to `2`, `3`, or `4` to test embedded block 40 drafting with target verification. Ordinary greedy decode is the default. Each `mtp_round` reports how many draft IDs the target accepted, how many IDs it emitted, and how many input rows it replayed. Compare emitted IDs and elapsed time with the same runtime and `QX_MTP_WIDTH` unset.
-
-With `QX_MTP_WIDTH=2`, set `QX_MTP_RESIDENT_VERIFY=1` to test batched target verification and rejection replay on cDSP. Use `QX_MTP_MAP_STAGING=1` to stage expert reads in mapped memory. The round log counts catch-up, drafting, target verification, and replay RPCs separately. Resident verification is off by default.
-
-For an inclusive layer range, supply little-endian token IDs. Use `-` for the real token embedding or supply 8,192 FP32 values per input token. For layer diagnostics, supply an existing writable trace directory as the last argument.
-
-```text
-qx-run layer TRUNK PLE FIRST_LAYER LAST_LAYER CHUNK IDS.u32 HYPER_IN.f32|- HYPER_OUT.f32 [TRACE_DIR]
-```
+`qx-pack build VERIFIED_TRUNK EXPERT_PACK` writes lossless expert records. Both production commands require `QX_EXPERT_PACK` and use the original GGUF trunk and Q8_0 Engram shard.

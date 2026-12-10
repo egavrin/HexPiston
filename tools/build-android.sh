@@ -20,9 +20,18 @@ out=$QX_HX_BUILD
 case "$out" in /*|*..*) echo "QX_HX_BUILD must be a relative project path" >&2; exit 2;; esac
 
 if [[ "$mode" == full ]]; then
+    for program in qx-expert qx-hmx-check qx-bench; do
+        if [[ -e "$out/$program" || -L "$out/$program" ]]; then
+            echo "Production output contains $program. Set QX_HX_BUILD to a separate directory." >&2
+            exit 2
+        fi
+    done
+fi
+
+if [[ "$mode" == full ]]; then
     tokenizer=${tokenizer:-tokenizer/target/aarch64-linux-android/release/libqx_tokenizer.a}
     for input in model/main.cpp model/graph_host.c model/graph_dsp.c "$tokenizer"; do
-        [[ -f "$input" ]] || { echo "Missing full build input: $input" >&2; exit 1; }
+        [[ -f "$input" ]] || { echo "Missing $mode build input: $input" >&2; exit 1; }
     done
 fi
 : "${ANDROID_NDK_ROOT:?Set ANDROID_NDK_ROOT to the Android NDK installation}"
@@ -43,16 +52,18 @@ if [[ "$mode" == pack || "$mode" == full ]]; then
 fi
 : "${QX_TOOLS_ROOT:?Set QX_TOOLS_ROOT to the Hexagon build inputs directory}"
 if [[ "$mode" == full ]]; then
-    hx/build.sh model/graph_dsp.c
+    hx/build.sh --runtime-only model/graph_dsp.c
 elif [[ "$mode" == bench ]]; then
-    hx/build.sh --bench
+    hx/build.sh --bench model/expert_dsp.c
 else
-    hx/build.sh
+    hx/build.sh model/expert_dsp.c
 fi
 
-"$cc" -std=c11 -O2 -Iinclude -c model/expert_cli.c -o "$out/expert_cli.o"
 libs=("$out/weights.o" "$out/libqx_hmx.a" -L"$QX_TOOLS_ROOT" -lcdsprpc -ldl -lm)
-"$cxx" -static-libstdc++ "$out/expert_cli.o" "${libs[@]}" -o "$out/qx-expert"
+if [[ "$mode" != full ]]; then
+    "$cc" -std=c11 -O2 -Iinclude -c model/expert_cli.c -o "$out/expert_cli.o"
+    "$cxx" -static-libstdc++ "$out/expert_cli.o" "${libs[@]}" -o "$out/qx-expert"
+fi
 
 if [[ "$mode" == bench ]]; then
     sdk="$QX_TOOLS_ROOT/Hexagon_SDK/6.4.0.2"

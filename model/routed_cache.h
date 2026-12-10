@@ -5,8 +5,7 @@
 #include <stdlib.h>
 #include <string.h>
 
-/* QX_EXPERT_CACHE_MIB controls the host cache for batched resident decode.
-   Default 0 disables it. Each of the 40 layers owns an equal share. */
+/* Each of the 40 layers owns an equal share of the host cache. */
 typedef struct {
     uint64_t batch;
     unsigned expert,valid;
@@ -16,23 +15,8 @@ typedef struct {
     size_t budget;
     unsigned record_bytes[40];
     uint64_t batch,hits,misses,hit_bytes,read_bytes;
-    int report;
 } routed_cache;
 
-static int routed_cache_configure(routed_cache *c,const char *value) {
-    if (!value) return 0;
-    c->report=1;
-    unsigned mib=0;
-    if (!*value) return -1;
-    for (;*value;++value) {
-        if (*value<'0' || *value>'9') return -1;
-        mib=10*mib+(unsigned)(*value-'0');
-        if (mib>1536) return -1;
-    }
-    c->budget=(size_t)mib<<20;
-    if (mib && !(c->arena=malloc(c->budget))) return -2;
-    return 0;
-}
 static uint8_t *routed_cache_data(routed_slot *s) { return (uint8_t *)(s+1); }
 
 /* Reserve once on the host before reader launch. A reader marks its own slot

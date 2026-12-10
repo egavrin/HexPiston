@@ -5,14 +5,11 @@
 #include "../../model/routed_cache.h"
 
 int main(void) {
-    routed_cache c={0};
+    routed_cache c={.budget=1u<<20};
+    c.arena=malloc(c.budget);
+    assert(c.arena);
     uint8_t expected[11000];
     memset(expected,0xa5,sizeof(expected));
-    assert(!routed_cache_configure(&c,NULL) && !c.arena);
-    assert(!routed_cache_configure(&c,"0") && !c.arena);
-    assert(routed_cache_configure(&c,"-1") && routed_cache_configure(&c,"1537"));
-    assert(routed_cache_configure(&c,"12junk"));
-    assert(!routed_cache_configure(&c,"1") && c.budget==(1u<<20));
     int hit;
     ++c.batch;
     routed_slot *a=routed_cache_slot(&c,0,9,sizeof(expected),&hit);

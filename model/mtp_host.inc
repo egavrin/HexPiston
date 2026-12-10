@@ -1,18 +1,18 @@
 int qx_model_mtp_enable(qx_model *m) {
-    if (!m || m->failed || m->mtp || m->position || !m->compact || m->first || m->last!=39) return -1;
+    if (!m || m->failed || m->mtp || m->position) return -1;
     int rc=rpc(m,QG_MTP_ENABLE,(qg_request){0},0,NULL,0);
     if (rc) m->failed=1; else m->mtp=1;
     return rc;
 }
 static int draft_cell(qx_model *m,uint32_t token,unsigned cell,int chain,uint32_t *pick) {
-    const qx_tensor *emb=tensor(m,"token_embd.weight",1);
-    if (!emb || emb->type!=30 || emb->row_bytes!=2*QG_H || token>=emb->dims[1]) return -1;
+    const qx_tensor *emb=m->embedding;
+    if (token>=emb->dims[1]) return -1;
     TRY(compact_read(m,m->trunk,emb,(uint64_t)token*emb->row_bytes,0,payload(m),emb->row_bytes));
     m->layer=40;m->count=1;
     TRY(rpc(m,QG_MTP_CELL,(qg_request){.id=token,.start=cell,.flag=chain},emb->row_bytes,NULL,0));
     const part norms[]={{"nextn.enorm.weight",1,QG_H},{"nextn.hnorm.weight",1,QG_X}};
     TRY(parameters(m,QG_MTP_NORM,norms,2,0,NULL,0));
-    TRY(projection(m,"nextn.eh_proj.weight",0,QKV,RESULT,QG_H,2*QG_H,NULL));
+    TRY(projection(m,"nextn.eh_proj.weight",0,QKV,RESULT,QG_H,2*QG_H));
     TRY(rpc(m,QG_MTP_MERGE,(qg_request){0},0,NULL,0));
     TRY(mixer(m,"hc_attn",0));
     TRY(sparse_attention(m));
@@ -23,7 +23,7 @@ static int draft_cell(qx_model *m,uint32_t token,unsigned cell,int chain,uint32_
         TRY(rpc(m,QG_INJECT,(qg_request){0},0,NULL,0));
         TRY(mixer(m,"nextn.hc_head",1));
         m->next=pick;
-        int rc=projection(m,"output.weight",1,MIXED,RESULT,QG_VOCAB,QG_H,NULL);
+        int rc=projection(m,"output.weight",1,MIXED,RESULT,QG_VOCAB,QG_H);
         m->next=NULL;if (rc) return rc;
         TRY(rpc(m,QG_ARGMAX,(qg_request){0},0,pick,sizeof(*pick)));
     }
@@ -67,9 +67,9 @@ static int mtp_round(qx_model *m,uint32_t anchor,unsigned drafts,int stop,uint32
 }
 int qx_model_mtp_step(qx_model *m,uint32_t anchor,unsigned width,unsigned remaining,int stop_at_eos,
                       uint32_t out[5],unsigned *emitted) {
+    if (width!=QX_OPPO_MTP_WIDTH) return -1;
     if (!m || m->failed || !m->mtp || !m->position || m->position>=m->context ||
-        width<2 || width>4 || !remaining || anchor>=QG_VOCAB || !out || !emitted ||
-        m->trace || m->prefill_trace) return -1;
+        !remaining || anchor>=QG_VOCAB || !out || !emitted) return -1;
     *emitted=0;
     unsigned n=m->context-m->position;
     if (n>remaining) n=remaining;
