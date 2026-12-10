@@ -70,13 +70,14 @@ typedef struct {
     delta_cache *saved[40];
     float ple[9][QG_X], tails[40][128], draft_tail[128], chain[QG_X];
     unsigned mark_pos,previous[2],draft_mark,anchor_pages;
-    unsigned drafting,marked,verifying;
+    unsigned drafting,marked,verifying,resident_verified,replay_limit;
     uint32_t picks[5]; float best[5];
 } mtp_state;
+enum { QG_MTP_RESIDENT_ROWS=QX_OPPO_MTP_WIDTH+1 };
 typedef struct {
     float ready[QG_TOP+1][QG_H];
     uint16_t input[QG_H];
-    unsigned checked,ready_called,ready_mask,filled;
+    unsigned checked,ready_called,ready_mask,filled,group_end;
 } routed_batch;
 typedef struct {
     uint32_t limit, pos, count, previous[2], first, last;
@@ -91,10 +92,11 @@ typedef struct {
     uint64_t bank_bytes[2], mapped_bytes, bank_clock, copy_bytes[QG_COPY_GROUPS];
     unsigned row_capacity;
     qg_instruction *plan;
-    unsigned plan_count, epoch, pc, expert_cursor, ticket, token;
-    int running, poisoned;
+    unsigned plan_count, trunk_count, epoch, pc, expert_cursor, ticket, token;
+    unsigned running, ple_row, resident_experts;
+    int poisoned;
     qg_reply wait;
-    uint32_t ple_ids[16], ple_missing[16];
+    uint32_t ple_ids[QG_MTP_RESIDENT_ROWS*16], ple_missing[16];
     struct { uint32_t key; uint8_t raw[2*QG_H]; } tokens[QG_TOKEN_CACHE];
     struct { uint32_t key; uint8_t raw[136]; } ple_cache[QG_PLE_CACHE];
     unsigned ple_next;

@@ -30,9 +30,15 @@ static int refill_fixed(qx_model *m,const qg_instruction *ins,unsigned key) {
 
 #include "routed_host.inc"
 
-static int resident_decode(qx_model *m,unsigned token,uint32_t *next) {
-    qg_request p={.layer=m->epoch,.start=m->position,.id=token};
-    unsigned op=QG_DECODE_START,bytes=0,ticket=0,last_pc=0;
+static int resident_plan(qx_model *m,unsigned start,const uint32_t *ids,unsigned count,uint32_t *next) {
+    int ordinary=start==QG_DECODE_START;
+    qg_request p={.layer=m->epoch,.start=m->position};
+    unsigned op=start,bytes=0,ticket=0,last_pc=0;
+    if (ordinary) p.id=ids[0];
+    else {
+        TRY(compact_embeddings(m,ids,count));
+        p.rows=count;p.flag=2;bytes=count*(sizeof(*ids)+2*QG_H);
+    }
     for (;;) {
         qg_reply reply;
         int rc=rpc(m,op,p,bytes,&reply,sizeof(reply));
@@ -42,24 +48,31 @@ static int resident_decode(qx_model *m,unsigned token,uint32_t *next) {
             return rc;
         }
         if (reply.kind==QG_DONE) {
-            if (reply.count!=1 || reply.value[0]>=QG_VOCAB) return -1;
-            *next=reply.value[0];
-            uint64_t us[QG_TIME_COUNT];memcpy(us,reply.value+1,sizeof(us));
+            /* Each layer runs at least eight routed experts and one shared expert. */
+            enum { MIN_EXPERTS=40*(QG_TOP+1) };
+            unsigned picks=start==QG_REPLAY_START?0:count;
+            if (reply.count!=picks) return -1;
+            unsigned experts=ordinary?MIN_EXPERTS:reply.value[picks+2*QG_TIME_COUNT];
+            if (experts<MIN_EXPERTS) return -1;
+            for (unsigned i=0;i<picks;++i) if (reply.value[i]>=QG_VOCAB) return -1;
+            if (picks) memcpy(next,reply.value,picks*sizeof(*next));
+            uint64_t us[QG_TIME_COUNT];memcpy(us,reply.value+picks,sizeof(us));
             m->stats.resident_head_us+=us[QG_TIME_HEAD];m->stats.resident_dense_us+=us[QG_TIME_DENSE];
             m->stats.resident_moe_us+=us[QG_TIME_MOE];m->stats.resident_gdn_us+=us[QG_TIME_GDN];
             m->stats.resident_qsa_us+=us[QG_TIME_QSA];
-            m->stats.expert_sets+=40*(QG_TOP+1);
-            m->stats.compact_experts+=40*(QG_TOP+1);
-            m->stats.compact_head_windows+=(QG_VOCAB+QG_HEAD_ROWS-1)/QG_HEAD_ROWS;
-            m->stats.ple_rows+=16;
+            m->stats.expert_sets+=experts;
+            m->stats.compact_experts+=experts;
+            if (picks) m->stats.compact_head_windows+=(QG_VOCAB+QG_HEAD_ROWS-1)/QG_HEAD_ROWS;
+            m->stats.ple_rows+=16*count;
+            ++m->stats.resident_steps;
             return 0;
         }
-        if (!reply.ticket || reply.ticket<=ticket || reply.pc>=m->plan_count || reply.count>16 ||
+        if (!reply.ticket || reply.ticket<=ticket || reply.pc<last_pc || reply.pc>=m->plan_count || reply.count>16 ||
             (reply.kind==QG_YIELD ? reply.count!=0 : reply.count==0)) return -1;
         ticket=reply.ticket;
         last_pc=reply.pc;
         p=(qg_request){.layer=m->epoch,.start=m->position,.src=reply.kind,.rows=reply.count,.id=ticket};
-        op=QG_DECODE_RESUME; bytes=0;
+        op=start+1; bytes=0;
         if (reply.kind==QG_YIELD) { ++m->stats.resident_yields; continue; }
         ++m->stats.resident_misses;
         if (reply.kind==QG_NEED_TOKEN || reply.kind==QG_NEED_PLE) {
@@ -70,11 +83,12 @@ static int resident_decode(qx_model *m,unsigned token,uint32_t *next) {
                 continue;
             }
             const qx_tensor *t=m->embedding;
-            if (reply.count!=1 || reply.value[0]!=token) return -1;
+            uint32_t token=ids[0];
+            if (!ordinary || reply.count!=1 || reply.value[0]!=token) return -1;
             bytes=2*QG_H;
             TRY(compact_read(m,m->trunk,t,(uint64_t)token*bytes,0,payload(m),bytes));
         } else if (reply.kind==QG_NEED_EXPERTS) {
-            TRY(refill_layer(m,&reply));
+            TRY(refill_layer(m,&reply,ordinary));
         } else if (reply.kind==QG_NEED_BANK) {
             unsigned key=reply.value[0];
             if (reply.count!=1 || key>=qg_expert_key(40,0) || find_bank(m,key)!=QG_BANKS) return -1;

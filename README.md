@@ -85,7 +85,9 @@ tools/build-android.sh full
 
 For an existing Android tokenizer archive, run `tools/build-android.sh full /absolute/path/to/libqx_tokenizer.a`. The full build checks for all three graph sources and the archive before compilation.
 
-The full build uses ARM64 Android API 31 and cDSP v81. It fixes context at 4,096 tokens, prefill panels at 32 rows, and slabs at up to 2,048 tokens. It uses greedy generation with legacy block-40 MTP width two, mapped expert staging, and a 1,024 MiB routed expert cache. It uses packed Q8_0 and IQ4_XS dense weights, a packed Q5_K head, VTCM for single-row expert scratch, and HVX for gated delta recurrence.
+The full build uses ARM64 Android API 31 and cDSP v81. It fixes context at 4,096 tokens, prefill panels at 32 rows, and slabs at up to 2,048 tokens. It uses greedy generation with block-40 MTP width two, mapped expert staging, and a 1,024 MiB routed expert cache. It uses packed Q8_0 and IQ4_XS dense weights, a packed Q5_K head, VTCM for single-row expert scratch, and HVX for gated delta recurrence.
+
+After prefill installs the resident cDSP plan, the plan verifies two or three rows with the full Q5_K head. If verification accepts only a prefix, the plan replays that prefix. If the output or context limit leaves one row, the runtime uses ordinary decode.
 
 Place both GGUF files and the expert pack in `/data/local/tmp/qwen4-hexagon-weights/`. Use `qx-run` and its DSP module from the same build. Before timing, run `qx-run verify` to check the pinned GGUF hashes and `qx-pack check` to compare pack records with the trunk.
 

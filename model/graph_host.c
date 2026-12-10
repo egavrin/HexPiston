@@ -42,6 +42,7 @@ struct qx_model {
     routed_cache cache;
     host_bank bank[QG_BANKS];
     uint64_t bank_bytes[2], copy_bytes[QG_COPY_GROUPS];
+    uint64_t rpc_count,matrix_rpc_count;
     qx_model_stats stats;
 };
 
@@ -52,6 +53,8 @@ static double now(void) {
 static void *payload(qx_model *m) { return m->packet+sizeof(qg_request); }
 static int send_rpc(qx_model *m,unsigned op,const void *in,size_t bytes,void *out,size_t size) {
     double start=now();
+    ++m->rpc_count;
+    if (op==QG_COMPACT_MATRIX) ++m->matrix_rpc_count;
     int rc=qx_hmx_command(m->hmx,op,in,bytes,out,size);
     m->stats.rpc_seconds+=now()-start;
     if (rc) fprintf(stderr,"graph op=%u layer=%u pos=%u rc=%d\n",op,m->layer,m->position,rc);
@@ -471,15 +474,19 @@ static int output_head(qx_model *m) {
 
 #include "fixed_host.inc"
 
-static int forward(qx_model *m,const uint32_t *ids) {
-    TRY(prepare_fixed(m));
-    unsigned count=m->count;
+static int compact_embeddings(qx_model *m,const uint32_t *ids,unsigned count) {
     const qx_tensor *t=m->embedding;
-    uint32_t *words=payload(m); memcpy(words,ids,count*4);
+    uint32_t *words=payload(m); memcpy(words,ids,count*sizeof(*ids));
     uint8_t *inputs=(uint8_t *)(words+count);
     for (unsigned i=0;i<count;++i)
         TRY(compact_read(m,m->trunk,t,(uint64_t)ids[i]*t->row_bytes,0,inputs+i*t->row_bytes,t->row_bytes));
-    TRY(rpc(m,QG_BEGIN,(qg_request){.rows=count,.flag=2},count*(4+t->row_bytes),NULL,0));
+    return 0;
+}
+static int forward(qx_model *m,const uint32_t *ids) {
+    TRY(prepare_fixed(m));
+    unsigned count=m->count;
+    TRY(compact_embeddings(m,ids,count));
+    TRY(rpc(m,QG_BEGIN,(qg_request){.rows=count,.flag=2},count*(4+m->embedding->row_bytes),NULL,0));
     for (m->layer=m->first; m->layer<=m->last; ++m->layer) {
         TRY(layer_prefix(m));
         TRY(mixture(m));
@@ -534,13 +541,13 @@ int qx_model_predict(qx_model *m,const uint32_t *ids,unsigned count,float *trace
         if (*ids>=QG_VOCAB) return -1;
         if (m->mtp) m->mtp_ids[m->position]=*ids;
         uint64_t hits=m->cache.hits,misses=m->cache.misses,hit_bytes=m->cache.hit_bytes,read_bytes=m->cache.read_bytes;
-        int rc=resident_decode(m,*ids,next);
+        int rc=resident_plan(m,QG_DECODE_START,ids,1,next);
         fprintf(stderr,"expert_cache_pos=%u budget_bytes=%zu hits=%llu misses=%llu hit_bytes=%llu source_read_bytes=%llu rc=%d\n",
                     m->position,m->cache.budget,(unsigned long long)(m->cache.hits-hits),
                     (unsigned long long)(m->cache.misses-misses),(unsigned long long)(m->cache.hit_bytes-hit_bytes),
                     (unsigned long long)(m->cache.read_bytes-read_bytes),rc);
         if (rc) m->failed=1;
-        else { ++m->position; ++m->stats.resident_steps; }
+        else ++m->position;
         return rc;
     }
     TRY(start_recording(m));

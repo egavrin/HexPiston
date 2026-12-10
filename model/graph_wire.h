@@ -16,7 +16,8 @@ enum qg_opcode {
     QG_SLAB_OPEN, QG_SLAB_FILL, QG_SLAB_PANEL, QG_SLAB_SAVE, QG_SLAB_GROUPS, QG_SLAB_EXPERT,
     QG_SLAB_ADVANCE, QG_SLAB_OUTPUT, QG_SLAB_CLOSE,
     QG_MTP_ENABLE, QG_MTP_CELL, QG_MTP_NORM, QG_MTP_MERGE, QG_MTP_END, QG_MTP_MARK,
-    QG_MTP_REWIND, QG_VERIFY_MARK, QG_VERIFY_COMMIT, QG_VERIFY_REWIND, QG_FIXED_WINDOW, QG_ROUTED_READY, QG_ROUTED_PUBLISH
+    QG_MTP_REWIND, QG_VERIFY_MARK, QG_VERIFY_COMMIT, QG_VERIFY_REWIND, QG_FIXED_WINDOW, QG_ROUTED_READY, QG_ROUTED_PUBLISH,
+    QG_VERIFY_START, QG_VERIFY_RESUME, QG_REPLAY_START, QG_REPLAY_RESUME
 };
 enum { QG_HEAD_ROWS=1024, QG_DENSE_KEYS=911*256, QG_FIXED_SLOTS=2048, QG_ROUTED_SLOTS=512,
        QG_BANKS=QG_FIXED_SLOTS+QG_ROUTED_SLOTS, QG_FIXED_LIMIT=1800u<<20, QG_ROUTED_LIMIT=512u<<20 };
@@ -51,7 +52,8 @@ typedef struct { uint32_t src, dst, start, rows, cols, layer, id, flag; } qg_req
 /* A plan contains only bounded, synchronous graph operations. Weight keys survive slot replacement. */
 enum { QG_PLAN_LIMIT=4096, QG_TOKEN_CACHE=64, QG_PLE_CACHE=512 };
 typedef struct { uint32_t op; qg_request p; } qg_instruction;
-/* Successful decode replies carry these 64-bit microsecond totals after the greedy ID. */
+/* A completion reply carries count greedy IDs followed by these 64-bit microsecond totals.
+   Verify and replay append the expert execution count. Replay returns zero IDs. */
 enum { QG_TIME_HEAD,QG_TIME_DENSE,QG_TIME_MOE,QG_TIME_GDN,QG_TIME_QSA,QG_TIME_COUNT };
 enum { QG_DONE, QG_NEED_TOKEN, QG_NEED_PLE, QG_NEED_BANK, QG_YIELD, QG_NEED_EXPERTS };
 typedef struct {
@@ -62,5 +64,6 @@ typedef struct {
     uint32_t dropped,count,slot[QG_TOP];
     struct { uint32_t slot,key; } drop[QG_ROUTED_SLOTS];
 } qg_layer_ack;
-/* QG_BEGIN carries token IDs followed by raw BF16 embedding rows. */
+/* QG_BEGIN and verify/replay start carry token IDs followed by raw BF16 embedding rows.
+   Verify and replay start also supply the plan epoch and target position. */
 #endif
