@@ -18,7 +18,7 @@ enum qg_opcode {
     QG_MTP_ENABLE, QG_MTP_CELL, QG_MTP_NORM, QG_MTP_MERGE, QG_MTP_END, QG_MTP_MARK,
     QG_MTP_REWIND, QG_VERIFY_MARK, QG_VERIFY_COMMIT, QG_VERIFY_REWIND, QG_FIXED_WINDOW, QG_ROUTED_READY, QG_ROUTED_PUBLISH,
     QG_VERIFY_START, QG_VERIFY_RESUME, QG_REPLAY_START, QG_REPLAY_RESUME,
-    QG_DRAFT_HEAD_BATCH=314
+    QG_DRAFT_HEAD_BATCH=314, QG_VERIFY_PREFIX_COMMIT=315
 };
 enum { QG_HEAD_ROWS=1024, QG_DENSE_KEYS=911*256, QG_FIXED_SLOTS=2048, QG_ROUTED_SLOTS=512,
        QG_BANKS=QG_FIXED_SLOTS+QG_ROUTED_SLOTS, QG_FIXED_LIMIT=1800u<<20, QG_ROUTED_LIMIT=512u<<20 };
@@ -58,7 +58,9 @@ enum { QG_DRAFT_HEAD_WINDOWS=16 };
 enum { QG_PLAN_LIMIT=4096, QG_TOKEN_CACHE=64, QG_PLE_CACHE=512 };
 typedef struct { uint32_t op; qg_request p; } qg_instruction;
 /* A completion reply carries count greedy IDs followed by these 64-bit microsecond totals.
-   Verify and replay append the expert execution count. Replay returns zero IDs. */
+   Verify and replay append the expert execution count. Replay returns zero IDs.
+   Verify can set capability bits in the last value word. */
+enum { QG_VERIFY_CAPABILITIES=15, QG_VERIFY_CAN_COMMIT_PREFIX=1 };
 enum { QG_TIME_HEAD,QG_TIME_DENSE,QG_TIME_MOE,QG_TIME_GDN,QG_TIME_QSA,QG_TIME_COUNT };
 enum { QG_DONE, QG_NEED_TOKEN, QG_NEED_PLE, QG_NEED_BANK, QG_YIELD, QG_NEED_EXPERTS };
 /* A reply PC carries this bit while the DSP holds the routed stage lease. */
@@ -74,5 +76,6 @@ typedef struct {
     struct { uint32_t slot,key; } drop[QG_ROUTED_SLOTS];
 } qg_layer_ack;
 /* QG_BEGIN and verify/replay start carry token IDs followed by raw BF16 embedding rows.
-   Verify and replay start also supply the plan epoch and target position. */
+   Verify and replay start also supply the plan epoch and target position.
+   Prefix commit supplies the plan epoch in layer, the mark position in start, and the retained row count in rows. */
 #endif

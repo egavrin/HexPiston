@@ -73,6 +73,9 @@ extern "C" int qx_dsp_compact_panel_matmul(qx_dsp_context *ctx,const qx_activati
     const unsigned panel=32;
     size_t bytes=panel*k*sizeof(uint16_t);
     auto *scratch=(uint16_t *)memalign(128,bytes);
+#ifdef __hexagon__
+    if (!scratch && qx_dsp_release_optional_heap(ctx)) scratch=(uint16_t *)memalign(128,bytes);
+#endif
     if (!scratch) return AEE_ENOMEMORY;
     if (bytes>ctx->expert_heap_peak) ctx->expert_heap_peak=bytes;
     for (unsigned j=0;j<n;j+=panel) {

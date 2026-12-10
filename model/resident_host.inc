@@ -30,7 +30,8 @@ static int refill_fixed(qx_model *m,const qg_instruction *ins,unsigned key) {
 
 #include "routed_host.inc"
 
-static int resident_plan(qx_model *m,unsigned start,const uint32_t *ids,unsigned count,uint32_t *next) {
+static int resident_plan(qx_model *m,unsigned start,const uint32_t *ids,unsigned count,uint32_t *next,
+                         int *can_commit_prefix) {
     int ordinary=start==QG_DECODE_START;
     qg_request p={.layer=m->epoch,.start=m->position};
     unsigned op=start,bytes=0,ticket=0,last_pc=0;
@@ -69,6 +70,8 @@ static int resident_plan(qx_model *m,unsigned start,const uint32_t *ids,unsigned
             if (picks) m->stats.compact_head_windows+=(QG_VOCAB+QG_HEAD_ROWS-1)/QG_HEAD_ROWS;
             m->stats.ple_rows+=16*count;
             ++m->stats.resident_steps;
+            if (can_commit_prefix)
+                *can_commit_prefix=(reply.value[QG_VERIFY_CAPABILITIES]&QG_VERIFY_CAN_COMMIT_PREFIX)!=0;
             return 0;
         }
         if (!reply.ticket || reply.ticket<=ticket || reply.pc<last_pc || reply.pc>=m->plan_count || reply.count>16 ||

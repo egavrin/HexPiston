@@ -14,6 +14,11 @@ struct qx_dsp_context {
     void *worker_owner;
     int worker_probe, expert_pipeline_mode;
     unsigned workers_used, expert_packed_panels;
+    void *heap_owner;
+    int (*release_optional_heap)(void *);
 };
+static inline int qx_dsp_release_optional_heap(qx_dsp_context *ctx) {
+    return ctx->release_optional_heap && ctx->release_optional_heap(ctx->heap_owner);
+}
 int qx_dsp_release(qx_dsp_context *ctx);
 #endif

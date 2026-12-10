@@ -347,8 +347,11 @@ static int expert_impl(qx_dsp_context *ctx, uint32_t m, uint32_t h, uint32_t f,
         }
     }
     qx_compact_workers *pair_workers=pair_shape && ctx->expert_banks ? qx_workers_for_matrix(ctx,types[0],m,f,h) : NULL;
-    if (!scratch) scratch=heap=malloc(scratch_bytes);
-    if (!scratch) return AEE_ENOMEMORY;
+    if (!scratch) {
+        scratch=heap=malloc(scratch_bytes);
+        if (!scratch && qx_dsp_release_optional_heap(ctx)) scratch=heap=malloc(scratch_bytes);
+        if (!scratch) return AEE_ENOMEMORY;
+    }
     ctx->expert_heap_peak=0;
     float *g=scratch,*u=g+count;
     uint16_t *middle=(uint16_t *)(u+count);

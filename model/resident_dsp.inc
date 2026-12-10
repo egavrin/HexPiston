@@ -148,6 +148,8 @@ static int step_plan(qx_dsp_context *ctx,graph *g,qg_reply *reply) {
         g->mtp->resident_verified=1;
         reply->count=g->count;
         memcpy(reply->value,g->mtp->picks,g->count*sizeof(*g->mtp->picks));
+        if (mtp_prefix_available(g)) reply->value[QG_VERIFY_CAPABILITIES]=QG_VERIFY_CAN_COMMIT_PREFIX;
+        else mtp_release_prefix(g);
     }
     memcpy(reply->value+reply->count,g->service_us,sizeof(g->service_us));
     if (g->running!=QG_DECODE_START)
@@ -187,6 +189,13 @@ static int decode_command(qx_dsp_context *ctx,graph *g,unsigned op,qg_request p,
         }
         int rc=begin(g,&p,data,bytes);
         if (rc) { g->poisoned=1; return rc; }
+        if (op==QG_VERIFY_START) {
+            s->prefix=malloc(sizeof(*s->prefix));
+            if (s->prefix) {
+                s->prefix->layers=0;
+                record_peak(g,0);
+            }
+        }
         s->replay_limit=0;
         start_plan(g,op);
     } else {
@@ -212,7 +221,17 @@ static int decode_command(qx_dsp_context *ctx,graph *g,unsigned op,qg_request p,
         } else return -1;
     }
     g->wait.kind=0;
+#ifdef __hexagon__
+    if (s && s->prefix) {
+        ctx->heap_owner=g;
+        ctx->release_optional_heap=mtp_release_prefix;
+    }
+#endif
     int rc=step_plan(ctx,g,reply);
+#ifdef __hexagon__
+    ctx->release_optional_heap=NULL;
+    ctx->heap_owner=NULL;
+#endif
     if (rc) g->poisoned=1;
     else if (g->stage_lease.held) reply->pc|=QG_REPLY_STAGE_HELD;
     return rc;
@@ -226,7 +245,8 @@ int qx_dsp_graph_command(qx_dsp_context *ctx,void **state,uint32_t op,const void
     if (g && g->poisoned) return -1;
     if (g && g->mtp && op!=QG_MEMORY &&
         ((g->mtp->replay_limit && op!=QG_REPLAY_START) ||
-         (g->mtp->resident_verified && op!=QG_VERIFY_COMMIT && op!=QG_VERIFY_REWIND))) return -1;
+         (g->mtp->resident_verified && op!=QG_VERIFY_COMMIT && op!=QG_VERIFY_REWIND &&
+          op!=QG_VERIFY_PREFIX_COMMIT))) return -1;
     if (op>=QG_SLAB_OPEN && op<=QG_SLAB_CLOSE)
         return !g || g->running?-1:slab_command(ctx,g,op,&p,data,bytes,output,no);
     if (g && g->slab && op!=QG_MEMORY && op!=QG_COMPACT_DROP && op!=QG_COMPACT_UPLOAD) {
