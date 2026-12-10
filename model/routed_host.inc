@@ -3,14 +3,14 @@ typedef struct {
     unsigned expert;
     uint8_t *data;
     routed_slot *cache_slot;
-    int cache_hit,shared_revisit;
+    int cache_hit;
 } routed_read;
 typedef struct {
     qx_model *model;
     routed_read *jobs;
     unsigned layer,count;
     double start,end;
-    unsigned bytes,copy_bytes,revisit_bytes;
+    unsigned bytes;
     int rc;
 } routed_reader;
 
@@ -18,16 +18,13 @@ static int read_job(routed_reader *r,routed_read *job) {
     unsigned bytes=job->record.total;
     if (job->cache_hit) {
         memcpy(job->data,routed_cache_data(job->cache_slot),bytes);
-        r->copy_bytes+=bytes;
         return 0;
     }
     TRY(qx_pack_read(r->model->pack,r->layer,job->expert,job->data,bytes));
     r->bytes+=bytes;
-    if (job->shared_revisit) r->revisit_bytes+=bytes;
     if (job->cache_slot) {
         memcpy(routed_cache_data(job->cache_slot),job->data,bytes);
         job->cache_slot->valid=1;
-        r->copy_bytes+=bytes;
     }
     return 0;
 }
@@ -136,7 +133,6 @@ static int read_layer(qx_model *m,const qg_reply *reply,routed_read jobs[QG_TOP]
         pool->demand=NULL;
         pthread_mutex_unlock(&pool->lock);
     }
-    m->stats.routed_demand_wait_us+=(uint64_t)((now()-ready_end)*1e6);
     double lo=now(),hi=0,concurrent=0,io=0;
     for (unsigned i=0;i<2;++i) {
         routed_reader *r=workers+i;
@@ -145,8 +141,6 @@ static int read_layer(qx_model *m,const qg_reply *reply,routed_read jobs[QG_TOP]
         if (r->end>hi) hi=r->end;
         m->stats.compact_read_bytes+=r->bytes;
         m->cache.read_bytes+=r->bytes;
-        m->stats.routed_graph_host_copy_bytes+=r->copy_bytes;
-        m->stats.routed_shared_reread_bytes+=r->revisit_bytes;
         io+=r->end-r->start;
         concurrent+=overlap(ready_start,ready_end,r->start,r->end);
         if (!rc) rc=r->rc;
@@ -182,7 +176,6 @@ static int apply_ack(qx_model *m,const qg_layer_ack *ack,routed_read jobs[QG_TOP
         m->bank[slot]=(host_bank){.bytes=r->total,.key=r->spec.key,.group=QG_COPY_ROUTED};
         m->copy_bytes[QG_COPY_ROUTED]+=r->total;m->bank_bytes[1]+=r->total;
         ++m->stats.compact_uploads;
-        m->stats.routed_dsp_copy_bytes+=r->total;
         m->stats.compact_upload_bytes+=r->total;m->stats.routed_rpc_bytes+=r->total;
     }
     uint64_t live=m->copy_bytes[0]+m->copy_bytes[1]+m->copy_bytes[2];
@@ -198,11 +191,9 @@ static int publish_reads(qx_model *m,const qg_reply *reply,routed_read jobs[QG_T
             memcpy(buf+bytes,&size,4);bytes+=4;
             memcpy(buf+bytes,&j->record.spec,sizeof(j->record.spec));bytes+=sizeof(j->record.spec);
             memcpy(buf+bytes,j->data,size);bytes+=size;++n;
-            m->stats.routed_graph_host_copy_bytes+=size;
         }
         if (!n) return -1;
         qg_layer_ack ack;qg_request p={.layer=m->epoch,.start=m->position,.id=reply->ticket,.src=first,.rows=n};
-        ++m->stats.routed_publish_calls;
         TRY(rpc(m,QG_ROUTED_PUBLISH,p,bytes,&ack,sizeof(ack)));
         TRY(apply_ack(m,&ack,jobs,first,n));
         ++m->stats.routed_groups;first+=n;
@@ -220,9 +211,6 @@ static int refill_layer(qx_model *m,const qg_reply *reply,int run_ready) {
         if (key<base || key>=base+QG_EXPERTS || find_bank(m,key)!=QG_BANKS) return -1;
         for (unsigned j=0;j<i;++j) if (key==reply->value[j]) return -1;
         jobs[i].expert=key-base;TRY(describe_expert(m,jobs[i].expert,&jobs[i].record));
-        unsigned e=jobs[i].expert;
-        jobs[i].shared_revisit=!!(m->shared_seen[m->layer][e/32]&(UINT32_C(1)<<(e%32)));
-        m->stats.routed_shared_revisits+=jobs[i].shared_revisit;
         if (jobs[i].record.total>QG_COPY_ROUTED_LIMIT-total) return -1;
         total+=jobs[i].record.total;
     }
@@ -248,17 +236,12 @@ static int refill_layer(qx_model *m,const qg_reply *reply,int run_ready) {
                 memcpy(payload(m),&span,sizeof(span));qg_layer_ack ack;
                 /* A failed RPC can leave a live lease until reset. */
                 m->route_stage_pending=1;
-                ++m->stats.routed_publish_calls;
                 TRY(rpc(m,QG_ROUTED_PUBLISH,p,sizeof(span),&ack,sizeof(ack)));
                 if (ack.dropped || (ack.count && ack.count!=reply->count)) return -1;
                 if (ack.count) {
-                    for (unsigned i=0;i<reply->count;++i) {
+                    for (unsigned i=0;i<reply->count;++i)
                         if (ack.slot[i]!=QG_BANKS) return -1;
-                        unsigned e=jobs[i].expert;
-                        m->shared_seen[m->layer][e/32]|=UINT32_C(1)<<(e%32);
-                    }
-                    ++m->stats.routed_groups;++m->stats.routed_shared_groups;
-                    m->stats.routed_shared_bytes+=total;
+                    ++m->stats.routed_groups;
                     return 0;
                 }
                 m->route_stage_pending=0;

@@ -36,7 +36,6 @@ struct qx_model {
     fixed_catalog *catalog;
     qx_hmx_bank *windows[QG_WINDOWS], *route_stage;
     int stage_disabled,mtp_map_staging,route_stage_pending;
-    uint32_t shared_seen[40][QG_EXPERTS/32];
     routed_pool *readers;
     int readers_disabled;
     uint32_t mtp_ids[QG_CONTEXT];
