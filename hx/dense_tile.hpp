@@ -36,7 +36,7 @@ static WordLanes dense_half(WordLanes product,WordLanes exponent) {
     WordLanes half=bias<=10u ? product<<(exponent-1u) : normal;
     return product!=0u ? half : (WordLanes)0;
 }
-template<class Consumer>
+template<bool StoreTile=false,class Consumer>
 static inline void dense_pairs(unsigned type,const uint8_t *block,unsigned lanes,unsigned group,Consumer consume) {
     WordLanes scale=dense_plane(block,lanes,0)|(dense_plane(block,lanes,1)<<8);
     WordLanes exp=(scale>>10)&31u,mant=scale&1023u;
@@ -50,16 +50,42 @@ static inline void dense_pairs(unsigned type,const uint8_t *block,unsigned lanes
     }
     WordLanes sgn=(scale&0x8000u)^((WordLanes)(multiplier>>31)&0x8000u);
     WordLanes factor=significand*(WordLanes)(multiplier<0?-multiplier:multiplier);
+    auto bits=[&](DenseInts code) {
+        WordLanes product=factor*(WordLanes)(code<0?-code:code);
+        // The quant sign can cancel the scale sign, including for a zero product.
+        return dense_half(product,exp)|(sgn^((WordLanes)(code>>31)&0x8000u));
+    };
+#if defined(__HVX__)
+    // Tile stores can visit the paired depths out of order.
+    if (StoreTile && type==23 && lanes==32) {
+        // Selector zero reads the even bytes of the table vector.
+        alignas(128) int8_t entries[128]={};
+        for (unsigned i=0;i<16;++i) entries[2*i]=qz_iq4_values[i];
+        HVX_Vector table;
+        memcpy(&table,entries,sizeof(table));
+        HVX_Vector mask=Q6_V_vsplat_R(0x0f0f0f0f);
+        for (unsigned d=0;d<16;d+=4) {
+            HVX_Vector bytes;
+            memcpy(&bytes,block+32*(8+16*group+d),sizeof(bytes));
+            for (unsigned nibble=0;nibble<2;++nibble) {
+                HVX_Vector indices=nibble?Q6_Vub_vlsr_VubR(bytes,4):Q6_V_vand_VV(bytes,mask);
+                HVX_VectorPair codes=Q6_Wh_vunpack_Vb(Q6_Vb_vlut32_VbVbI(indices,table,0));
+                HVX_VectorPair first=Q6_Ww_vunpack_Vh(Q6_V_lo_W(codes));
+                consume(d+16*nibble,bits((DenseInts)Q6_V_lo_W(first))|(bits((DenseInts)Q6_V_hi_W(first))<<16));
+                HVX_VectorPair second=Q6_Ww_vunpack_Vh(Q6_V_hi_W(codes));
+                consume(d+16*nibble+2,bits((DenseInts)Q6_V_lo_W(second))|(bits((DenseInts)Q6_V_hi_W(second))<<16));
+            }
+        }
+        return;
+    }
+#endif
     for (unsigned d=0;d<32;d+=2) {
         WordLanes pair={};
         for (unsigned j=0;j<2;++j) {
             unsigned x=d+j;
             WordLanes q=dense_plane(block,lanes,type==8?2+x:8+16*group+x%16);
             DenseInts code=type==8 ? (DenseInts)(q<<24)>>24 : dense_iq4((q>>(4*(x/16)))&15u);
-            WordLanes product=factor*(WordLanes)(code<0?-code:code);
-            // The quant sign can cancel the scale sign, including for a zero product.
-            WordLanes bits=dense_half(product,exp)|(sgn^((WordLanes)(code>>31)&0x8000u));
-            pair|=bits<<(16*j);
+            pair|=bits(code)<<(16*j);
         }
         consume(d,pair);
     }
@@ -88,7 +114,7 @@ static void dense_tile(unsigned type,const uint8_t *block,unsigned lanes,unsigne
         return;
     }
 #endif
-    dense_pairs(type,block,lanes,group,[&](unsigned d,WordLanes pair) {
+    dense_pairs<true>(type,block,lanes,group,[&](unsigned d,WordLanes pair) {
         memcpy(out+32*d,&pair,sizeof(pair));
         if (lanes<32) memset(out+32*d+lanes*2,0,(32-lanes)*4);
     });
