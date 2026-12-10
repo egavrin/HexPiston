@@ -7,6 +7,7 @@
 #include <memory>
 #include <stdexcept>
 #include <sys/stat.h>
+#include <sys/uio.h>
 #include <unistd.h>
 
 // Version 1 has a canonical header. Each layer stores 256 routed records and its shared record.
@@ -140,6 +141,32 @@ int qx_pack_read(const qx_pack *pack,unsigned layer,unsigned expert,void *out,si
     qx_pack_record r;
     if (!out || qx_pack_get(pack,layer,expert,&r) || capacity<r.bytes) return -1;
     return read_all(pack->fd,r.offset,out,r.bytes)?0:-1;
+}
+int qx_pack_read_adjacent(const qx_pack *pack,unsigned layer,unsigned first,unsigned count,
+                          void *const out[],size_t capacity) {
+    qx_pack_record r;
+    if (!out || count<2 || count>QX_PACK_RUN_MAX || first>=qxp_shared || count>qxp_shared-first ||
+        qx_pack_get(pack,layer,first,&r) || capacity<r.bytes) return -1;
+    if (pack->groups[layer][0].stride!=r.bytes) return 1;
+
+    iovec buffers[QX_PACK_RUN_MAX];
+    for (unsigned i=0;i<count;++i) {
+        if (!out[i]) return -1;
+        buffers[i]={out[i],size_t(r.bytes)};
+    }
+    uint64_t offset=r.offset;
+    for (unsigned i=0;i<count;) {
+        ssize_t n=preadv(pack->fd,buffers+i,count-i,offset);
+        if (n<0 && errno==EINTR) continue;
+        if (n<=0) return -1;
+        offset+=n;
+        while (i<count && size_t(n)>=buffers[i].iov_len) n-=buffers[i++].iov_len;
+        if (n) {
+            buffers[i].iov_base=static_cast<unsigned char *>(buffers[i].iov_base)+n;
+            buffers[i].iov_len-=n;
+        }
+    }
+    return 0;
 }
 
 int qxp_build(const qx_weights *trunk,const char *path,char *error,size_t capacity) {

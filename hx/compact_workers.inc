@@ -1,4 +1,4 @@
-// The session has one synchronous owner. Each worker writes disjoint rows.
+// The session has one synchronous owner. Each worker writes disjoint rows or tiles.
 #include "compact_workers.h"
 #include <qurt_thread.h>
 #include <qurt_sem.h>
@@ -13,7 +13,7 @@
 #pragma weak qurt_sem_add
 #pragma weak qurt_sem_destroy
 
-enum { WORKERS=4, MAX_K=2048, STACK_BYTES=32768 };
+enum { WORKERS=QX_WORKER_COUNT, MAX_K=2048, STACK_BYTES=32768 };
 struct compact_thread {
     qx_compact_workers *pool;
     unsigned index;
@@ -29,15 +29,30 @@ struct qx_compact_workers {
     qx_decode_rows decode;
     unsigned type,rows,k,stride,stopping;
 };
+static void pack_dense_tiles(struct compact_thread *w) {
+    qx_compact_workers *p=w->pool;
+    unsigned tiles=p->k/32;
+    unsigned begin=tiles*w->index/WORKERS,end=tiles*(w->index+1)/WORKERS;
+    unsigned groups=qx_dense_block_width(p->type)/32;
+    unsigned block_bytes=32*qx_dense_block_bytes(p->type);
+    for (unsigned tile=begin;tile<end;++tile) {
+        const uint8_t *raw=p->raw+tile/groups*block_bytes;
+        qx_dsp_dense_tile(p->type,raw,32,tile%groups,p->bank+tile*32*32);
+    }
+}
 static void compact_worker_entry(void *arg) {
     struct compact_thread *w=arg;
     qx_compact_workers *p=w->pool;
     for (;;) {
         qurt_sem_down(&w->wake);
         if (p->stopping) break;
-        unsigned begin=p->rows*w->index/WORKERS,end=p->rows*(w->index+1)/WORKERS;
-        p->decode(p->type,p->raw+begin*p->stride,end-begin,p->k,p->out+begin*p->k);
-        if (p->bank) qx_pack_expert_tiles(p->out+begin*p->k,end-begin,p->k,p->bank+begin*p->k);
+        if (p->decode) {
+            unsigned begin=p->rows*w->index/WORKERS,end=p->rows*(w->index+1)/WORKERS;
+            p->decode(p->type,p->raw+begin*p->stride,end-begin,p->k,p->out+begin*p->k);
+            if (p->bank) qx_pack_expert_tiles(p->out+begin*p->k,end-begin,p->k,p->bank+begin*p->k);
+        } else {
+            pack_dense_tiles(w);
+        }
         qurt_sem_up(&p->done);
     }
     qurt_thread_exit(0);
@@ -97,18 +112,26 @@ static int compact_workers_open(qx_compact_workers **slot) {
     }
     return 0;
 }
-qx_compact_workers *qx_workers_for_matrix(qx_dsp_context *ctx,unsigned type,unsigned m,unsigned n,unsigned k) {
-    session *s=ctx->worker_owner;
-    int packed=ctx->expert_banks && n%QX_WORKER_PANEL==0;
-    if (!s || s->workers_disabled || n<512 || (k!=512 && k!=2048) || ctx->worker_probe<0) return NULL;
-    if (!packed && ((type!=16 && type!=21) || (m!=32 && !ctx->worker_probe))) return NULL;
+static qx_compact_workers *compact_workers_get(session *s) {
     if (!s->workers && compact_workers_open(&s->workers)) {
         s->workers_disabled=1;
         compact_workers_close(&s->workers);
         return NULL;
     }
-    ctx->workers_used=WORKERS;
     return s->workers;
+}
+qx_compact_workers *qx_workers_for_matrix(qx_dsp_context *ctx,unsigned type,unsigned m,unsigned n,unsigned k) {
+    session *s=ctx->worker_owner;
+    int packed=ctx->expert_banks && n%QX_WORKER_PANEL==0;
+    if (!s || s->workers_disabled || n<512 || (k!=512 && k!=2048) || ctx->worker_probe<0) return NULL;
+    if (!packed && ((type!=16 && type!=21) || (m!=32 && !ctx->worker_probe))) return NULL;
+    qx_compact_workers *p=compact_workers_get(s);
+    if (p) ctx->workers_used=WORKERS;
+    return p;
+}
+qx_compact_workers *qx_workers_for_dense(qx_dsp_context *ctx) {
+    session *s=ctx->worker_owner;
+    return s && !s->workers_disabled && ctx->worker_probe>=0 ? compact_workers_get(s) : NULL;
 }
 uint16_t *qx_workers_submit(qx_compact_workers *p,qx_decode_rows decode,unsigned type,
                             const uint8_t *raw,unsigned rows,unsigned k,unsigned stride,unsigned buffer,uint16_t *bank) {
@@ -117,6 +140,10 @@ uint16_t *qx_workers_submit(qx_compact_workers *p,qx_decode_rows decode,unsigned
     p->out=p->buffers+buffer*QX_WORKER_PANEL*MAX_K;
     for (unsigned i=0;i<WORKERS;++i) qurt_sem_up(&p->threads[i].wake);
     return p->out;
+}
+void qx_workers_submit_dense(qx_compact_workers *p,unsigned type,const uint8_t *raw,unsigned k,uint16_t *bank) {
+    p->decode=NULL; p->type=type; p->raw=raw; p->k=k; p->bank=bank;
+    for (unsigned i=0;i<WORKERS;++i) qurt_sem_up(&p->threads[i].wake);
 }
 void qx_workers_finish(qx_compact_workers *p) {
     for (unsigned i=0;i<WORKERS;++i) qurt_sem_down(&p->done);

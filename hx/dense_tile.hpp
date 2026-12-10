@@ -9,6 +9,17 @@ static WordLanes dense_plane(const uint8_t *block,unsigned lanes,unsigned byte) 
 }
 using DenseInts=int32_t __attribute__((ext_vector_type(32)));
 
+struct DenseScale { WordLanes significand, exponent, sign; };
+
+static DenseScale dense_scale(const uint8_t *block,unsigned lanes) {
+    WordLanes scale=dense_plane(block,lanes,0)|(dense_plane(block,lanes,1)<<8);
+    WordLanes exp=(scale>>10)&31u,mant=scale&1023u;
+    return {exp!=0u ? mant|1024u : mant,exp!=0u ? exp : (WordLanes)1u,scale&0x8000u};
+}
+
+static DenseInts dense_iq4_multiplier(WordLanes hi,WordLanes lo) {
+    return (DenseInts)((lo&15u)|((hi&3u)<<4))-32;
+}
 
 static DenseInts dense_iq4(WordLanes code) {
     // Four consecutive signed table entries fit in one word.
@@ -36,46 +47,80 @@ static WordLanes dense_half(WordLanes product,WordLanes exponent) {
     WordLanes half=bias<=10u ? product<<(exponent-1u) : normal;
     return product!=0u ? half : (WordLanes)0;
 }
+
+static auto dense_quant_bits(DenseScale scale,DenseInts multiplier) {
+    WordLanes sign=scale.sign^((WordLanes)(multiplier>>31)&0x8000u);
+    WordLanes factor=scale.significand*(WordLanes)(multiplier<0?-multiplier:multiplier);
+    return [=](DenseInts code) {
+        WordLanes product=factor*(WordLanes)(code<0?-code:code);
+        // The quant sign can cancel the scale sign, including for a zero product.
+        return dense_half(product,scale.exponent)|(sign^((WordLanes)(code>>31)&0x8000u));
+    };
+}
+
+#if defined(__HVX__)
+static HVX_Vector dense_iq4_table() {
+    // Selector zero reads the even bytes of the table vector.
+    alignas(128) int8_t entries[128]={};
+    for (unsigned i=0;i<16;++i) entries[2*i]=qz_iq4_values[i];
+    HVX_Vector table;
+    memcpy(&table,entries,sizeof(table));
+    return table;
+}
+
+template<class Bits,class Consumer>
+static inline void dense_iq4_pairs(const uint8_t *quants,HVX_Vector table,HVX_Vector mask,
+                                   Bits bits,Consumer consume) {
+    for (unsigned d=0;d<16;d+=4) {
+        HVX_Vector bytes;
+        memcpy(&bytes,quants+32*d,sizeof(bytes));
+        for (unsigned nibble=0;nibble<2;++nibble) {
+            HVX_Vector indices=nibble?Q6_Vub_vlsr_VubR(bytes,4):Q6_V_vand_VV(bytes,mask);
+            HVX_VectorPair codes=Q6_Wh_vunpack_Vb(Q6_Vb_vlut32_VbVbI(indices,table,0));
+            HVX_VectorPair first=Q6_Ww_vunpack_Vh(Q6_V_lo_W(codes));
+            consume(d+16*nibble,bits((DenseInts)Q6_V_lo_W(first))|(bits((DenseInts)Q6_V_hi_W(first))<<16));
+            HVX_VectorPair second=Q6_Ww_vunpack_Vh(Q6_V_hi_W(codes));
+            consume(d+16*nibble+2,bits((DenseInts)Q6_V_lo_W(second))|(bits((DenseInts)Q6_V_hi_W(second))<<16));
+        }
+    }
+}
+
+static void dense_iq4_block(const uint8_t *block,uint16_t *out) {
+    DenseScale scale=dense_scale(block,32);
+    HVX_Vector table=dense_iq4_table(),mask=Q6_V_vsplat_R(0x0f0f0f0f);
+    const uint8_t *quants=block+32*8;
+    out=(uint16_t *)__builtin_assume_aligned(out,128);
+    for (unsigned h=0;h<2;++h) {
+        WordLanes hi=dense_plane(block,32,2+h);
+        for (unsigned l=0;l<2;++l) {
+            WordLanes lo=dense_plane(block,32,4+2*h+l);
+            for (unsigned g=0;g<2;++g) {
+                auto bits=dense_quant_bits(scale,dense_iq4_multiplier(hi,lo));
+                dense_iq4_pairs(quants,table,mask,bits,
+                                [&](unsigned d,WordLanes pair) { memcpy(out+32*d,&pair,sizeof(pair)); });
+                quants+=32*16;
+                out+=1024;
+                hi>>=2;
+                lo>>=4;
+            }
+        }
+    }
+}
+#endif
+
 template<bool StoreTile=false,class Consumer>
 static inline void dense_pairs(unsigned type,const uint8_t *block,unsigned lanes,unsigned group,Consumer consume) {
-    WordLanes scale=dense_plane(block,lanes,0)|(dense_plane(block,lanes,1)<<8);
-    WordLanes exp=(scale>>10)&31u,mant=scale&1023u;
-    WordLanes significand=exp!=0u ? mant|1024u : mant;
-    exp=exp!=0u ? exp : (WordLanes)1u;
     DenseInts multiplier=(DenseInts)1;
     if (type==23) {
         WordLanes hi=dense_plane(block,lanes,2+group/4);
         WordLanes lo=dense_plane(block,lanes,4+group/2);
-        multiplier=(DenseInts)(((lo>>(4*(group%2)))&15u)|(((hi>>(2*(group%4)))&3u)<<4))-32;
+        multiplier=dense_iq4_multiplier(hi>>(2*(group%4)),lo>>(4*(group%2)));
     }
-    WordLanes sgn=(scale&0x8000u)^((WordLanes)(multiplier>>31)&0x8000u);
-    WordLanes factor=significand*(WordLanes)(multiplier<0?-multiplier:multiplier);
-    auto bits=[&](DenseInts code) {
-        WordLanes product=factor*(WordLanes)(code<0?-code:code);
-        // The quant sign can cancel the scale sign, including for a zero product.
-        return dense_half(product,exp)|(sgn^((WordLanes)(code>>31)&0x8000u));
-    };
+    auto bits=dense_quant_bits(dense_scale(block,lanes),multiplier);
 #if defined(__HVX__)
     // Tile stores can visit the paired depths out of order.
     if (StoreTile && type==23 && lanes==32) {
-        // Selector zero reads the even bytes of the table vector.
-        alignas(128) int8_t entries[128]={};
-        for (unsigned i=0;i<16;++i) entries[2*i]=qz_iq4_values[i];
-        HVX_Vector table;
-        memcpy(&table,entries,sizeof(table));
-        HVX_Vector mask=Q6_V_vsplat_R(0x0f0f0f0f);
-        for (unsigned d=0;d<16;d+=4) {
-            HVX_Vector bytes;
-            memcpy(&bytes,block+32*(8+16*group+d),sizeof(bytes));
-            for (unsigned nibble=0;nibble<2;++nibble) {
-                HVX_Vector indices=nibble?Q6_Vub_vlsr_VubR(bytes,4):Q6_V_vand_VV(bytes,mask);
-                HVX_VectorPair codes=Q6_Wh_vunpack_Vb(Q6_Vb_vlut32_VbVbI(indices,table,0));
-                HVX_VectorPair first=Q6_Ww_vunpack_Vh(Q6_V_lo_W(codes));
-                consume(d+16*nibble,bits((DenseInts)Q6_V_lo_W(first))|(bits((DenseInts)Q6_V_hi_W(first))<<16));
-                HVX_VectorPair second=Q6_Ww_vunpack_Vh(Q6_V_hi_W(codes));
-                consume(d+16*nibble+2,bits((DenseInts)Q6_V_lo_W(second))|(bits((DenseInts)Q6_V_hi_W(second))<<16));
-            }
-        }
+        dense_iq4_pairs(block+32*(8+16*group),dense_iq4_table(),Q6_V_vsplat_R(0x0f0f0f0f),bits,consume);
         return;
     }
 #endif
@@ -91,9 +136,19 @@ static inline void dense_pairs(unsigned type,const uint8_t *block,unsigned lanes
     }
 }
 #if defined(__HVX__)
+template<bool Narrow=false>
 static void dense_q8_half_tile(const uint8_t *block,uint16_t *out) {
-    WordLanes scale=dense_plane(block,32,0)|(dense_plane(block,32,1)<<8);
-    HVX_Vector scales=(HVX_Vector)(scale|(scale<<16));
+    HVX_Vector scales;
+    if (Narrow) {
+        HVX_Vector bytes;
+        memcpy(&bytes,block,sizeof(bytes));
+        // Duplicate each scale byte, then interleave the low and high byte planes.
+        scales=Q6_Vb_vshuff_Vb(Q6_V_lo_W(Q6_W_vshuff_VVR(bytes,bytes,-1)));
+        out=(uint16_t *)__builtin_assume_aligned(out,128);
+    } else {
+        WordLanes scale=dense_plane(block,32,0)|(dense_plane(block,32,1)<<8);
+        scales=(HVX_Vector)(scale|(scale<<16));
+    }
     for (unsigned d=0;d<32;d+=4) {
         HVX_Vector codes;
         memcpy(&codes,block+32*(2+d),sizeof(codes));

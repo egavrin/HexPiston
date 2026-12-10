@@ -1,5 +1,5 @@
 /* One held lease covers every record in a published window. Only reset releases it. */
-static int fixed_window(graph *g,qg_request p,const uint8_t *data,size_t bytes,uint32_t *accepted) {
+static int fixed_window(qx_dsp_context *ctx,graph *g,qg_request p,const uint8_t *data,size_t bytes,uint32_t *accepted) {
     unsigned n=p.rows,first=p.start;
     if (g->active || g->pos || g->running || p.id!=g->nwindow || p.id>=QG_WINDOWS ||
         first!=g->window_records || !n || n>QG_FIXED_SLOTS-first ||
@@ -31,11 +31,13 @@ static int fixed_window(graph *g,qg_request p,const uint8_t *data,size_t bytes,u
     if (end!=span.length || g->window_expanded+expanded>(1u<<20) || g->bank_bytes[0]+alloc>QG_FIXED_LIMIT) return -1;
     *accepted=0;
     qx_bank_lease *lease=g->window+p.id;
+    QX_PROFILE_START(ctx,start);
     int rc=qx_bank_acquire(&span,lease);
+    QX_PROFILE_END(ctx,start,QX_DSP_BANK_SYNC);
     if (rc) return lease->held?rc:0;
     for (unsigned i=0;i<n;++i) {
         const qg_fixed_entry *e=entry+i; qg_bank_spec spec=e->spec;
-        int local=spec.kind==QG_BANK_PARAM && spec.rows!=spec.cols;
+        int local=qg_param_expands(&spec);
         unsigned size=local?spec.rows*4:e->bytes;
         uint8_t *raw=(uint8_t *)lease->data+e->offset;
         uint8_t *buf=raw;

@@ -125,8 +125,9 @@ static void seed_ple(token_row *rows,unsigned count) {
     }
 }
 
-static void check_schedule(unsigned rows,unsigned vtcm,unsigned expect_hmx,unsigned fail_panel) {
-    enum { GDN_KEY=256, ROUTER_KEY=512, PLE_KEY=768, LAYER=1, BASE=13 };
+static void check_schedule(unsigned rows,unsigned vtcm,unsigned expect_hmx,unsigned fail_panel,int fail_suffix) {
+    enum { GDN_KEY=256, ROUTER_KEY=512, PLE_KEY=768, NORM_KEY=1024, LAYER=1, BASE=13 };
+    enum { GDN_PC=3, INJECT_PC, NORM_PC, MIX_PC, ROUTER_PC };
     graph *g=calloc(1,sizeof(*g)),*reference=calloc(1,sizeof(*reference));
     void *state=g;
     g->limit=QG_CONTEXT; g->last=39; g->epoch=7; g->pos=BASE; g->indexed[LAYER]=BASE;
@@ -138,6 +139,8 @@ static void check_schedule(unsigned rows,unsigned vtcm,unsigned expect_hmx,unsig
         {.op=QG_COMPACT_PARAM,.p={.id=2,.start=PLE_KEY,.src=QG_PLE,.layer=LAYER}},
         {.op=QG_HC_DOWN},
         {.op=QG_COMPACT_PARAM,.p={.start=GDN_KEY,.src=QG_GDN,.layer=LAYER}},
+        {.op=QG_INJECT},
+        {.op=QG_COMPACT_PARAM,.p={.start=NORM_KEY,.src=QG_HC_NORM,.layer=LAYER}},
         {.op=QG_HC_MIX},
         {.op=QG_COMPACT_PARAM,.p={.id=1,.start=ROUTER_KEY,.src=QG_ROUTER,.layer=LAYER}}
     };
@@ -146,7 +149,8 @@ static void check_schedule(unsigned rows,unsigned vtcm,unsigned expect_hmx,unsig
     memcpy(g->plan,plan,sizeof(plan));
     unsigned gd_bytes=(8192*4+32+32+128)*sizeof(float);
     unsigned rt_bytes=(QG_EXPERTS+1)*QG_H*sizeof(float);
-    g->bank[1]=(compact_bank){.spec={.key=ROUTER_KEY,.kind=QG_BANK_PARAM,.type={QG_ROUTER}},
+    g->bank[1]=(compact_bank){.spec={.key=ROUTER_KEY,.kind=QG_BANK_PARAM,.type={QG_ROUTER},
+                                       .rows=QG_ROUTER_VALUES,.cols=QG_ROUTER_VALUES},
                               .data=calloc(1,rt_bytes),.bytes=rt_bytes};
     float *ple_weights=calloc(7*QG_X,sizeof(float));
     g->bank[2]=(compact_bank){.spec={.key=PLE_KEY,.kind=QG_BANK_PARAM,.type={QG_PLE}},
@@ -168,7 +172,7 @@ static void check_schedule(unsigned rows,unsigned vtcm,unsigned expect_hmx,unsig
     } packet={.request={.layer=7,.start=BASE,.rows=rows,.dst=LAYER}};
     qg_slab_reply reply={.layer=LAYER};
     assert(slab_wait(g,QG_YIELD,0,&reply)==0);
-    unsigned cursor=0,pc=0,waits=0,misses=0,ple_reads=0,prior_ticket=0,prior_ple_ticket=0;
+    unsigned cursor=0,pc=0,waits=0,misses=0,suffix_misses=0,ple_reads=0,prior_ticket=0,prior_ple_ticket=0;
     float expected_hyper[129];
     while (slab->stage!=SLAB_GROUPED) {
         assert(++waits<100 && reply.layer==LAYER);
@@ -176,10 +180,23 @@ static void check_schedule(unsigned rows,unsigned vtcm,unsigned expect_hmx,unsig
         cursor=reply.cursor; pc=reply.step.pc;
         unsigned ple_bytes=0;
         if (reply.step.kind==QG_NEED_BANK) {
-            assert(++misses==1 && pc==3 && !g->delta[LAYER] && g->indexed[LAYER]==BASE);
-            assert(reply.step.value[0]==GDN_KEY);
-            g->bank[0]=(compact_bank){.spec={.key=GDN_KEY,.kind=QG_BANK_PARAM,.type={QG_GDN}},
-                                      .data=calloc(1,gd_bytes),.bytes=gd_bytes};
+            if (pc==GDN_PC) {
+                assert(++misses==1 && !g->delta[LAYER] && g->indexed[LAYER]==BASE);
+                assert(reply.step.value[0]==GDN_KEY);
+                g->bank[0]=(compact_bank){.spec={.key=GDN_KEY,.kind=QG_BANK_PARAM,.type={QG_GDN}},
+                                          .data=calloc(1,gd_bytes),.bytes=gd_bytes};
+            } else {
+                assert(++suffix_misses==1 && pc==NORM_PC && reply.step.value[0]==NORM_KEY);
+                assert(g->pos==BASE && !slab->panels);
+                if (rows>=GDN_TOKENS) {
+                    assert(slab->pair==SLAB_PAIR_SUFFIX && g->indexed[LAYER]==BASE+GDN_TOKENS);
+                    assert(g->rows[0].hyper[0]==expected_hyper[0]);
+                    assert(slab->pair_rows[0].hyper[0]==expected_hyper[QG_CHUNK]);
+                }
+                g->bank[3]=(compact_bank){.spec={.key=NORM_KEY,.kind=QG_BANK_PARAM,.type={QG_HC_NORM}},
+                                          .data=calloc(QG_X,sizeof(float)),
+                                          .bytes=(QG_X-fail_suffix)*sizeof(float)};
+            }
         } else if (reply.step.kind==QG_NEED_PLE) {
             assert(pc==0 && reply.step.count==g->count*16);
             unsigned offset=QG_CHUNK*ple_reads++;
@@ -215,13 +232,30 @@ static void check_schedule(unsigned rows,unsigned vtcm,unsigned expect_hmx,unsig
                 active[0].mixed[0]=1; active[0].mixed[128]=2;
                 fail_decode=2;
             }
-        } else assert(reply.step.kind==QG_YIELD);
+        } else {
+            assert(reply.step.kind==QG_YIELD);
+            if (pc==INJECT_PC) {
+                for (unsigned j=0;j<g->count;++j) {
+                    slab_rows(g)[j].result[0]=1;
+                    expected_hyper[cursor+j]+=1;
+                }
+                if (g->indexed[LAYER]==BASE+cursor+GDN_TOKENS) {
+                    assert(slab->pair==SLAB_PAIR_SUFFIX);
+                    for (unsigned j=0;j<QG_CHUNK;++j) {
+                        slab->pair_rows[j].result[0]=2;
+                        expected_hyper[cursor+QG_CHUNK+j]+=2;
+                    }
+                }
+            }
+        }
         if (slab->pair==SLAB_PAIR_PREFIX) {
             assert(g->indexed[LAYER]==BASE+cursor && g->pos==BASE+cursor && g->count==QG_CHUNK);
             assert(g->rows[0].token==20+cursor && slab->pair_rows[0].token==20+cursor+QG_CHUNK);
         }
-        if (slab->pair==SLAB_PAIR_SECOND)
+        if (slab->pair==SLAB_PAIR_SECOND) {
+            assert(pc==ROUTER_PC+(slab->stage==SLAB_ROUTED));
             assert(g->indexed[LAYER]==BASE+cursor+QG_CHUNK && g->previous[0]==19+cursor);
+        }
         prior_ticket=reply.step.ticket;
         packet.request.id=reply.step.ticket;
         packet.request.src=reply.step.kind;
@@ -229,6 +263,12 @@ static void check_schedule(unsigned rows,unsigned vtcm,unsigned expect_hmx,unsig
         packet.request.flag=pc;
         size_t bytes=sizeof(packet.request)+sizeof(packet.generation)+ple_bytes;
         int rc=qx_dsp_graph_command(&ctx,&state,QG_SLAB_RESUME,&packet,bytes,&reply,sizeof(reply));
+        if (fail_suffix && pc==NORM_PC && packet.request.src==QG_NEED_BANK) {
+            assert(rc==-1 && g->poisoned && !slab->panels && g->pos==BASE && g->pc==NORM_PC);
+            assert(g->indexed[LAYER]==BASE+GDN_TOKENS && slab->cursor==0);
+            assert(qx_dsp_graph_command(&ctx,&state,QG_SLAB_RESUME,&packet,bytes,&reply,sizeof(reply))==-1);
+            break;
+        }
         if (fail_panel && fail_panel==ple_reads) {
             token_row *active=fail_panel==1?g->rows:slab->pair_rows;
             assert(rc==-7 && g->poisoned && !g->delta[LAYER] && !g->ple_history && !ctx.tiles);
@@ -238,7 +278,7 @@ static void check_schedule(unsigned rows,unsigned vtcm,unsigned expect_hmx,unsig
         }
         assert(rc==0);
     }
-    if (!fail_panel) {
+    if (!fail_panel && !fail_suffix) {
         assert(slab->gdn_hmx_chunks==expect_hmx && ctx.tiles==15360ull*expect_hmx);
         assert(g->indexed[LAYER]==BASE+rows && slab->panels==(rows+QG_CHUNK-1)/QG_CHUNK && ple_reads==slab->panels);
         assert(memcmp(reference->ple_history,g->ple_history,9*sizeof(*g->ple_history))==0);
@@ -249,8 +289,128 @@ static void check_schedule(unsigned rows,unsigned vtcm,unsigned expect_hmx,unsig
         }
     }
     assert(qx_dsp_graph_close(state)==0 && qx_dsp_graph_close(reference)==0);
-    printf("slab=%u vtcm=%u chunks=%u waits=%u bank_misses=%u ple_reads=%u failed_panel=%u\n",
-           rows,vtcm,expect_hmx,waits,misses,ple_reads,fail_panel);
+    printf("slab=%u vtcm=%u chunks=%u waits=%u bank_misses=%u suffix_misses=%u ple_reads=%u failed_panel=%u failed_suffix=%d\n",
+           rows,vtcm,expect_hmx,waits,misses,suffix_misses,ple_reads,fail_panel,fail_suffix);
+}
+
+enum { QSA_LAYER=3, QSA_KEY=256, QSA_ROUTER_KEY=512, QSA_PC=1, QSA_SUFFIX_PC, QSA_ROUTER_PC };
+
+static void seed_qsa_rows(token_row *rows,unsigned count) {
+    for (unsigned j=0;j<count;++j) {
+        token_row *r=rows+j;
+        float value=(float)r->token*0.003f;
+        for (unsigned h=0;h<16;++h) {
+            r->qkv[h*512]=value;
+            r->qkv[h*512+1]=0.1f*(h+1);
+            r->qkv[h*512+256]=value;
+        }
+        for (unsigned h=0;h<2;++h) {
+            r->key[h*256]=value;
+            r->key[h*256+1]=0.25f;
+            r->value[h*256]=(h+1)*value;
+        }
+        for (unsigned h=0;h<4;++h) r->iq[h*128]=value;
+        r->ik[0]=value;
+        r->ik[1]=0.5f;
+    }
+}
+
+static graph *qsa_schedule(unsigned base,unsigned rows,int single,float *core) {
+    graph *g=calloc(1,sizeof(*g));
+    assert(g);
+    g->limit=QG_CONTEXT; g->last=39; g->epoch=7; g->pos=base; g->indexed[QSA_LAYER]=base;
+    g->previous[0]=base-1; g->previous[1]=base-2;
+    assert(prepare_cache(g,QSA_LAYER)==0);
+    attention_cache *cache=g->attn+QSA_LAYER;
+    for (unsigned pos=0;pos<base;++pos) for (unsigned h=0;h<2;++h) {
+        cache->kv[pos*1024+h*256]=half_bits((float)(pos%73)*0.01f);
+        cache->kv[pos*1024+512+h*256]=half_bits((float)(pos%31)*0.03f);
+    }
+    for (unsigned i=0;i<base/4;++i) cache->index[i*128]=(float)(i%97)*0.01f;
+    cache->tail[0]=0.125f; cache->tail[1]=0.25f;
+    const qg_instruction plan[]={
+        {.op=QG_HC_DOWN},
+        {.op=QG_COMPACT_PARAM,.p={.start=QSA_KEY,.src=QG_QSA,.layer=QSA_LAYER}},
+        {.op=QG_HC_MIX},
+        {.op=QG_COMPACT_PARAM,.p={.start=QSA_ROUTER_KEY,.src=QG_ROUTER,.layer=QSA_LAYER}}
+    };
+    g->plan_count=sizeof(plan)/sizeof(*plan);
+    g->plan=malloc(sizeof(plan)); assert(g->plan);
+    memcpy(g->plan,plan,sizeof(plan));
+    unsigned router_bytes=(QG_EXPERTS+1)*QG_H*sizeof(float);
+    g->bank[1]=(compact_bank){.spec={.key=QSA_ROUTER_KEY,.kind=QG_BANK_PARAM,.type={QG_ROUTER},
+                                       .rows=QG_ROUTER_VALUES,.cols=QG_ROUTER_VALUES},
+                              .data=calloc(1,router_bytes),.bytes=router_bytes};
+    uint64_t allocated;
+    assert(slab_open(g,&(qg_request){.rows=rows,.start=base},&allocated)==0);
+    prefill_slab *s=g->slab;
+    if (single) {
+        free(s->pair_rows);
+        s->pair_rows=NULL;
+    }
+    for (unsigned j=0;j<rows;++j) slab_at(s,j)->token=100+j;
+    s->layer=QSA_LAYER; s->stage=SLAB_PANELS;
+    start_plan(g,QG_SLAB_START);
+    qg_slab_reply reply;
+    assert(slab_wait(g,QG_YIELD,0,&reply)==0);
+    qx_dsp_context ctx={0};
+    void *state=g;
+    unsigned waits=0,misses=0,paired=0,computed=0;
+    while (s->stage!=SLAB_GROUPED) {
+        const unsigned cursor=s->cursor,pc=reply.step.pc;
+        assert(++waits<60);
+        if (reply.step.kind==QG_NEED_BANK) {
+            assert(++misses==1 && pc==QSA_PC && reply.step.value[0]==QSA_KEY);
+            assert(g->indexed[QSA_LAYER]==base && cache->tail[0]==0.125f);
+            float *weights=malloc(768*sizeof(*weights)); assert(weights);
+            for (unsigned i=0;i<768;++i) weights[i]=1;
+            g->bank[0]=(compact_bank){.spec={.key=QSA_KEY,.kind=QG_BANK_PARAM,.type={QG_QSA}},
+                                      .data=(uint8_t *)weights,.bytes=768*sizeof(*weights)};
+        } else {
+            assert(reply.step.kind==QG_YIELD);
+            if (pc==QSA_PC) {
+                assert(g->indexed[QSA_LAYER]==base+cursor);
+                assert((s->pair==SLAB_PAIR_PREFIX)==(!single && rows-cursor>=2*QG_CHUNK));
+                seed_qsa_rows(g->rows,g->count);
+                if (s->pair==SLAB_PAIR_PREFIX) seed_qsa_rows(s->pair_rows,g->count);
+            }
+            if (pc==QSA_SUFFIX_PC) {
+                unsigned panels=s->pair==SLAB_PAIR_SUFFIX?2:1;
+                paired+=panels==2;
+                assert(g->indexed[QSA_LAYER]==base+cursor+panels*g->count);
+                assert(g->pos==base+cursor && g->previous[0]==(cursor?99+cursor:base-1));
+                assert(g->previous[1]==(cursor?98+cursor:base-2));
+                for (unsigned p=0;p<panels;++p) {
+                    token_row *panel=p?s->pair_rows:g->rows;
+                    for (unsigned j=0;j<g->count;++j)
+                        memcpy(core+(cursor+p*g->count+j)*4096,panel[j].core,sizeof(panel[j].core));
+                }
+                computed+=panels*g->count;
+            }
+            if (s->pair==SLAB_PAIR_SECOND) assert(pc==QSA_ROUTER_PC+(s->stage==SLAB_ROUTED));
+        }
+        resume_packet packet={.request={.layer=7,.start=base,.rows=rows,.src=reply.step.kind,
+                                        .dst=QSA_LAYER,.cols=cursor,.id=reply.step.ticket,.flag=pc}};
+        assert(qx_dsp_graph_command(&ctx,&state,QG_SLAB_RESUME,&packet,
+                   sizeof(packet.request)+sizeof(packet.generation),&reply,sizeof(reply))==0);
+    }
+    assert(misses==1 && computed==rows && paired==(single?0:rows/(2*QG_CHUNK)));
+    assert(g->indexed[QSA_LAYER]==base+rows && s->panels==(rows+QG_CHUNK-1)/QG_CHUNK);
+    return g;
+}
+
+static void check_qsa_schedule(unsigned base,unsigned rows) {
+    size_t bytes=(size_t)rows*4096*sizeof(float);
+    float *a=malloc(bytes),*b=malloc(bytes); assert(a && b);
+    graph *paired=qsa_schedule(base,rows,0,a),*single=qsa_schedule(base,rows,1,b);
+    const attention_cache *p=paired->attn+QSA_LAYER,*s=single->attn+QSA_LAYER;
+    assert(!memcmp(a,b,bytes) && !memcmp(p->tail,s->tail,sizeof(p->tail)));
+    assert(!memcmp(p->kv,s->kv,(base+rows)*1024*sizeof(*p->kv)));
+    assert(!memcmp(p->index,s->index,(base+rows)/4*128*sizeof(*p->index)));
+    assert(!memcmp(paired->slab->counts,single->slab->counts,sizeof(paired->slab->counts)));
+    assert(qx_dsp_graph_close(paired)==0 && qx_dsp_graph_close(single)==0);
+    free(a); free(b);
+    printf("qsa base=%u rows=%u paired and single CORE, KV, index, tail, and route counts match\n",base,rows);
 }
 
 int main(void) {
@@ -259,10 +419,13 @@ int main(void) {
     check(65,13,0);
     check(129,13,0);
     check(64,13,1);
-    check_schedule(63,QX_GDN_HMX_WORKSPACE,0,0);
-    check_schedule(64,QX_GDN_HMX_WORKSPACE,1,0);
-    check_schedule(65,8192,0,0);
-    check_schedule(129,QX_GDN_HMX_WORKSPACE,2,0);
-    check_schedule(64,QX_GDN_HMX_WORKSPACE,0,1);
-    check_schedule(64,QX_GDN_HMX_WORKSPACE,0,2);
+    check_schedule(63,QX_GDN_HMX_WORKSPACE,0,0,0);
+    check_schedule(64,QX_GDN_HMX_WORKSPACE,1,0,0);
+    check_schedule(65,8192,0,0,0);
+    check_schedule(129,QX_GDN_HMX_WORKSPACE,2,0,0);
+    check_schedule(64,QX_GDN_HMX_WORKSPACE,0,1,0);
+    check_schedule(64,QX_GDN_HMX_WORKSPACE,0,2,0);
+    check_schedule(64,QX_GDN_HMX_WORKSPACE,1,0,1);
+    check_qsa_schedule(2019,66);
+    check_qsa_schedule(3,34);
 }

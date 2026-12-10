@@ -1,0 +1,152 @@
+#ifdef NDEBUG
+#error "The startup overlap check requires assertions."
+#endif
+
+#include <cassert>
+#include <condition_variable>
+#include <mutex>
+#include <thread>
+
+#define main qx_run_main
+#include "../../model/main.cpp"
+#undef main
+
+struct qx_weights {};
+struct qx_hmx {};
+struct qx_model {};
+struct qx_tokenizer {};
+
+namespace {
+const auto main_thread=std::this_thread::get_id();
+std::mutex startup_mutex;
+std::condition_variable startup_changed;
+enum class Prompt { valid,missing_tokenizer,malformed };
+enum class Open { valid,fastrpc_failure,weight_failure };
+Prompt prompt_case;
+Open open_case;
+bool open_entered,transport_entered,tokenizer_entered,encode_finished,graph_entered,transport_closed;
+qx_weights weight;
+qx_hmx transport;
+qx_model graph;
+qx_tokenizer tokenizer;
+
+void meet_tokenizer() {
+    assert(std::this_thread::get_id()==main_thread);
+    std::unique_lock<std::mutex> lock(startup_mutex);
+    open_entered=true;
+    startup_changed.notify_one();
+    assert(startup_changed.wait_for(lock,std::chrono::seconds(5),[]{ return tokenizer_entered; }));
+}
+
+void run_startup(Prompt prompt_input,Open open_result,const char *expected) {
+    open_entered=transport_entered=tokenizer_entered=encode_finished=graph_entered=transport_closed=false;
+    prompt_case=prompt_input;
+    open_case=open_result;
+    char trunk[]="trunk",ple[]="ple",vocab[]="vocab",context[]="4096",chunk[]="32",cap[]="1";
+    char prompt[]={prompt_case==Prompt::malformed ? '\xff' : 'x','\0'};
+    char *args[]={trunk,ple,vocab,context,chunk,cap,prompt};
+    try {
+        generate(args,false);
+        assert(!expected);
+    } catch (const std::runtime_error &error) {
+        assert(expected && !std::strcmp(error.what(),expected));
+    }
+    assert(open_entered && tokenizer_entered);
+    assert(transport_entered==(open_case!=Open::weight_failure));
+    assert(transport_closed==transport_entered);
+    assert(encode_finished==(prompt_case==Prompt::valid));
+    assert(graph_entered==(prompt_case==Prompt::valid && open_case==Open::valid));
+}
+}
+
+qx_tokenizer *qx_tokenizer_open(const char *) {
+    assert(std::this_thread::get_id()!=main_thread);
+    std::unique_lock<std::mutex> lock(startup_mutex);
+    assert(startup_changed.wait_for(lock,std::chrono::seconds(5),[]{ return open_entered; }));
+    tokenizer_entered=true;
+    startup_changed.notify_one();
+    return prompt_case==Prompt::missing_tokenizer ? nullptr : &tokenizer;
+}
+void qx_tokenizer_close(qx_tokenizer *) {}
+int64_t qx_tokenizer_encode(const qx_tokenizer *,const char *text,size_t bytes,int allow_special,uint32_t *ids,size_t capacity) {
+    assert(std::this_thread::get_id()!=main_thread);
+    assert(bytes==1 && !allow_special);
+    if (*text=='\xff') {
+        assert(!ids && !capacity);
+        return -1;
+    }
+    assert(*text=='x');
+    if (ids) {
+        assert(capacity==1);
+        *ids=42;
+        encode_finished=true;
+    }
+    return 1;
+}
+int64_t qx_tokenizer_decode_token(const qx_tokenizer *,uint32_t,char *,size_t) { std::abort(); }
+int qx_tokenizer_is_eos(uint32_t id) { return id==1; }
+
+int qx_weights_open(const char *,qx_weights **out,char *error,size_t capacity) {
+    if (open_case==Open::weight_failure) {
+        meet_tokenizer();
+        std::snprintf(error,capacity,"cannot open GGUF file");
+        return EIO;
+    }
+    *out=&weight;
+    return 0;
+}
+int qx_weights_verify(const qx_weights *,qx_weight_role,char *,size_t) { std::abort(); }
+void qx_weights_close(qx_weights *) {}
+void qx_weights_enable_stats(qx_weights *,int) {}
+void qx_weights_stats(const qx_weights *,qx_weight_stats *) {}
+
+int qx_hmx_open(qx_hmx **out) {
+    assert(open_case!=Open::weight_failure);
+    transport_entered=true;
+    meet_tokenizer();
+    *out=&transport;
+    return open_case==Open::fastrpc_failure ? EIO : 0;
+}
+int qx_hmx_close(qx_hmx **session) {
+    assert(std::this_thread::get_id()==main_thread);
+    if (open_case==Open::weight_failure) {
+        assert(!*session);
+        return 0;
+    }
+    assert(*session==&transport);
+    *session=nullptr;
+    transport_closed=true;
+    return 0;
+}
+int qx_hmx_get_stats(qx_hmx *,qx_hmx_stats *) { return 0; }
+
+int qx_model_open(qx_model **out,qx_weights *,qx_weights *,qx_hmx *hmx,unsigned context,unsigned first,unsigned last) {
+    assert(std::this_thread::get_id()==main_thread && encode_finished);
+    assert(hmx==&transport && context==QG_CONTEXT && first==0 && last==39);
+    graph_entered=true;
+    *out=&graph;
+    return 0;
+}
+int qx_model_close(qx_model *) { return 0; }
+int qx_model_predict(qx_model *,const uint32_t *ids,unsigned count,float *,uint32_t *next) {
+    assert(count==1 && *ids==42);
+    *next=1;
+    return 0;
+}
+int qx_model_mtp_enable(qx_model *m) { assert(m==&graph); return 0; }
+int qx_model_mtp_step(qx_model *,uint32_t,unsigned,unsigned,int,uint32_t[5],unsigned *) { std::abort(); }
+int qx_model_forward(qx_model *,const uint32_t *,unsigned,const float *,float *,float *) { std::abort(); }
+int qx_model_prefill_slab(qx_model *,const uint32_t *,unsigned,unsigned,float *,uint32_t *) { std::abort(); }
+qx_model_stats qx_model_get_stats(const qx_model *) { return {}; }
+int qx_model_dsp_memory(qx_model *,uint64_t *,uint64_t *) { return 0; }
+int qx_model_dsp_vtcm(qx_model *,uint64_t *) { return 0; }
+
+int main() {
+    run_startup(Prompt::valid,Open::valid,nullptr);
+    const auto transport_error="cDSP session failed rc="+std::to_string(EIO);
+    run_startup(Prompt::valid,Open::fastrpc_failure,transport_error.c_str());
+    run_startup(Prompt::missing_tokenizer,Open::valid,"cannot open released tokenizer");
+    run_startup(Prompt::missing_tokenizer,Open::fastrpc_failure,"cannot open released tokenizer");
+    run_startup(Prompt::malformed,Open::weight_failure,"empty prompt or requested tokens exceed context");
+    std::puts("startup overlap checks passed");
+}

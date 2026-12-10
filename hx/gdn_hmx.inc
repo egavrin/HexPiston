@@ -93,13 +93,11 @@ static void gdn_hmx_init(qx_dsp_context *ctx) {
 
 /* The retained accumulator supplies the rounding residual of the high product.
    Add both cross products at the same scale before the final FP32 sum. */
-void qx_dsp_gdn_matmul(qx_dsp_context *ctx,unsigned m,unsigned n,unsigned k,
-                        const float *a,const float *b,float *dst) {
+static void gdn_hmx_matmul(qx_dsp_context *ctx,unsigned m,unsigned n,unsigned k,
+                          const __fp16 *ah,const __fp16 *bh,float scale,float *dst) {
     __fp16 *out=(void *)ctx->vtcm,*correction=(void *)(ctx->vtcm+TILE);
     const uint16_t *identity=(const void *)(ctx->vtcm+4*TILE);
-    __fp16 *ah=(void *)(ctx->vtcm+6*TILE),*al=ah+m*k,*bh=al+m*k,*bl=bh+k*n;
-    float a_scale=gdn_pack(a,m,k,ah,al),b_scale=gdn_pack(b,k,n,bh,bl);
-    float scale=a_scale*b_scale;
+    const __fp16 *al=ah+m*k,*bl=bh+k*n;
     for (unsigned i=0;i<m;i+=WIDTH) for (unsigned j=0;j<n;j+=WIDTH) {
         gdn_hmx_clear();
         for (unsigned d=0;d<k;d+=WIDTH) {
@@ -124,4 +122,25 @@ void qx_dsp_gdn_matmul(qx_dsp_context *ctx,unsigned m,unsigned n,unsigned k,
         }
         ctx->tiles+=3*(k/WIDTH)+1;
     }
+}
+
+static void gdn_matmul(qx_dsp_context *ctx,unsigned m,unsigned n,unsigned k,
+                       const float *a,const float *b,float *dst,const float *next_a,float *next_dst) {
+    __fp16 *ah=(void *)(ctx->vtcm+6*TILE),*al=ah+m*k,*bh=al+m*k,*bl=bh+k*n;
+    float a_scale=gdn_pack(a,m,k,ah,al),b_scale=gdn_pack(b,k,n,bh,bl);
+    gdn_hmx_matmul(ctx,m,n,k,ah,bh,a_scale*b_scale,dst);
+    if (next_a) {
+        a_scale=gdn_pack(next_a,m,k,ah,al);
+        gdn_hmx_matmul(ctx,m,n,k,ah,bh,a_scale*b_scale,next_dst);
+    }
+}
+
+void qx_dsp_gdn_matmul(qx_dsp_context *ctx,unsigned m,unsigned n,unsigned k,
+                       const float *a,const float *b,float *dst) {
+    gdn_matmul(ctx,m,n,k,a,b,dst,NULL,NULL);
+}
+
+void qx_dsp_gdn_matmul_pair(qx_dsp_context *ctx,unsigned m,unsigned n,unsigned k,
+                            const float *a0,const float *a1,const float *b,float *dst0,float *dst1) {
+    gdn_matmul(ctx,m,n,k,a0,b,dst0,a1,dst1);
 }

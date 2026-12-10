@@ -11,9 +11,33 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#ifdef QX_PREFILL_PROFILE
+#include "prefill_profile.h"
+#include <time.h>
+#endif
 
 struct slot { uint8_t *base; int fd, mapped; };
-struct qx_hmx { remote_handle64 remote; int closing; unsigned banks; struct slot input,output; qx_hmx_stats stats; };
+struct qx_hmx {
+    remote_handle64 remote;
+    int closing;
+    unsigned banks;
+    struct slot input,output;
+    qx_hmx_stats stats;
+#ifdef QX_PREFILL_PROFILE
+    qx_prefill_profile *profile;
+#endif
+};
+
+#ifdef QX_PREFILL_PROFILE
+static uint64_t host_ns(void) {
+    struct timespec t;
+    clock_gettime(CLOCK_MONOTONIC,&t);
+    return (uint64_t)t.tv_sec*1000000000+t.tv_nsec;
+}
+void qx_hmx_set_prefill_profile(qx_hmx *session,qx_prefill_profile *profile) {
+    session->profile=profile;
+}
+#endif
 
 struct qx_hmx_bank {
     qx_hmx *session;
@@ -28,8 +52,16 @@ static _Atomic uint64_t bank_sequence=0;
 static int bank_sync(qx_hmx_bank *bank,uint64_t action) {
     struct dma_buf_sync sync={.flags=action|DMA_BUF_SYNC_WRITE};
     int rc;
+#ifdef QX_PREFILL_PROFILE
+    qx_prefill_profile *profile=bank->session->profile;
+    uint64_t start=profile?host_ns():0;
+#endif
     do { rc=ioctl(bank->fd,DMA_BUF_IOCTL_SYNC,&sync); } while (rc<0 && (errno==EINTR || errno==EAGAIN));
-    return rc<0?errno:0;
+    int status=rc<0?errno:0;
+#ifdef QX_PREFILL_PROFILE
+    if (profile) profile->bank_sync_ns+=host_ns()-start;
+#endif
+    return status;
 }
 
 int qx_hmx_bank_open(qx_hmx *s,uint32_t capacity,qx_hmx_bank **out) {
@@ -189,7 +221,18 @@ int qx_hmx_get_stats(qx_hmx *s,qx_hmx_stats *stats) {
 }
 static int run(qx_hmx *s,uint32_t op,size_t ni,size_t no) {
     uint64 tiles=0,dsp_time_us=0;
-    int rc=qx_rpc_run(s->remote,op,s->input.base,(int)ni,s->output.base,(int)no,&tiles,&dsp_time_us);
+    int rc;
+#ifdef QX_PREFILL_PROFILE
+    if (s->profile) {
+        uint64_t times[QX_DSP_PROFILE_COUNT];
+        uint64_t start=host_ns();
+        rc=qx_rpc_run_profile(s->remote,op,s->input.base,(int)ni,s->output.base,(int)no,&tiles,&dsp_time_us,
+                              (unsigned char *)times,sizeof(times));
+        s->profile->rpc_ns+=host_ns()-start;
+        if (!rc) for (unsigned i=0;i<QX_DSP_PROFILE_COUNT;++i) s->profile->dsp_us[i]+=times[i];
+    } else
+#endif
+        rc=qx_rpc_run(s->remote,op,s->input.base,(int)ni,s->output.base,(int)no,&tiles,&dsp_time_us);
     if (!rc) {
         s->stats.commands++;
         s->stats.input_bytes+=ni; s->stats.output_bytes+=no;
@@ -215,9 +258,23 @@ int qb_mapped_run(qx_hmx *s,unsigned op,size_t ni,size_t no) {
 int qx_hmx_command(qx_hmx *s,uint32_t op,const void *in,size_t ni,void *out,size_t no) {
     if (!s || s->closing || (ni && !in) || (no && !out)) return EINVAL;
     if (ni>QX_HMX_SLOT_BYTES || no>QX_HMX_SLOT_BYTES) return E2BIG;
+#ifdef QX_PREFILL_PROFILE
+    uint64_t start=s->profile?host_ns():0;
+#endif
     if (ni) memcpy(s->input.base,in,ni);
+#ifdef QX_PREFILL_PROFILE
+    if (s->profile) s->profile->slot_copy_ns+=host_ns()-start;
+#endif
     int rc=run(s,op,ni,no);
-    if (!rc && no) memcpy(out,s->output.base,no);
+    if (!rc && no) {
+#ifdef QX_PREFILL_PROFILE
+        if (s->profile) start=host_ns();
+#endif
+        memcpy(out,s->output.base,no);
+#ifdef QX_PREFILL_PROFILE
+        if (s->profile) s->profile->slot_copy_ns+=host_ns()-start;
+#endif
+    }
     return rc;
 }
 

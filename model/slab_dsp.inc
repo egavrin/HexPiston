@@ -57,20 +57,23 @@ static void slab_load_rows(prefill_slab *s,unsigned offset,unsigned count,token_
 static token_row *slab_rows(graph *g) {
     return g->slab->pair==SLAB_PAIR_SECOND?g->slab->pair_rows:g->rows;
 }
-static int slab_panel(graph *g,const qg_request *p) {
+static int slab_panel(qx_dsp_context *ctx,graph *g,const qg_request *p) {
     prefill_slab *s=g->slab;
     if (s->stage!=SLAB_PANELS || p->start!=s->cursor || !p->rows || p->rows>QG_CHUNK ||
         p->rows>s->count-s->cursor || g->indexed[s->layer]!=s->base+s->cursor) return -1;
     slab_position(g,s->cursor); g->count=p->rows;
     if (prepare_rows(g,g->count)) return -2;
+    QX_PROFILE_START(ctx,start);
     slab_load_rows(s,s->cursor,g->count,g->rows);
+    QX_PROFILE_END(ctx,start,QX_DSP_ACTIVATION);
     s->stage=SLAB_PANEL_ACTIVE; return 0;
 }
-static int slab_save(graph *g) {
+static int slab_save(qx_dsp_context *ctx,graph *g) {
     prefill_slab *s=g->slab;
     unsigned extra=s->pair==SLAB_PAIR_FIRST?QG_CHUNK:0;
     if (s->stage!=SLAB_ROUTED || g->indexed[s->layer]!=g->pos+g->count+extra) return -1;
     token_row *rows=slab_rows(g);
+    QX_PROFILE_START(ctx,start);
     for (unsigned i=0;i<g->count;++i) {
         slab_row *r=slab_at(s,s->cursor+i); token_row *src=rows+i;
         memcpy(r->hyper,src->hyper,sizeof(r->hyper)); memcpy(r->inject,src->down+256,sizeof(r->inject));
@@ -82,6 +85,7 @@ static int slab_save(graph *g) {
         for (unsigned d=0;d<QG_H;++d) r->input[d]=half_bits(src->mixed[d]);
         memset(r->result,0,sizeof(r->result));
     }
+    QX_PROFILE_END(ctx,start,QX_DSP_ACTIVATION);
     s->cursor+=g->count; s->stage=SLAB_PANELS; return 0;
 }
 static int slab_groups(prefill_slab *s,void *output) {
@@ -100,15 +104,26 @@ static int slab_groups(prefill_slab *s,void *output) {
     s->expert=0; while (!s->counts[s->expert]) ++s->expert;
     s->stage=SLAB_GROUPED; return 0;
 }
+static unsigned slab_expert_width(unsigned rows,unsigned e,const uint32_t types[3]) {
+    if (e==QG_EXPERTS) {
+        if (rows>=SLAB_EXPERT_ROWS && types[0]==8 && types[1]==8 && types[2]==8) return SLAB_EXPERT_ROWS;
+    } else if (rows>QG_CHUNK && rows<SLAB_EXPERT_ROWS && types[0]==16 && types[1]==16 && types[2]==21) {
+        return rows;
+    }
+    return rows<QG_CHUNK?rows:QG_CHUNK;
+}
 static int slab_apply_expert(qx_dsp_context *ctx,graph *g,unsigned e,const uint8_t *weights,
                              const uint32_t types[3],unsigned limit,int staged) {
     prefill_slab *s=g->slab;
     unsigned end=s->counts[e];
-    if (end-s->expert_offset>limit) end=s->expert_offset+limit;
+    /* A graph step runs one expert batch, including a qualified wide batch. */
+    int one_batch=limit==QG_CHUNK;
+    if (!one_batch && end-s->expert_offset>limit) end=s->expert_offset+limit;
     while (s->expert_offset<end) {
         unsigned offset=s->expert_offset;
-        unsigned n=end-offset<QG_CHUNK?end-offset:QG_CHUNK;
-        slab_row *rows[QG_CHUNK]; float scales[QG_CHUNK];
+        unsigned n=slab_expert_width(end-offset,e,types);
+        slab_row *rows[SLAB_EXPERT_ROWS]; float scales[SLAB_EXPERT_ROWS];
+        QX_PROFILE_START(ctx,gather);
         for (unsigned i=0;i<n;++i) {
             unsigned row=offset+i,rank=0;
             if (e<QG_EXPERTS) {
@@ -117,16 +132,23 @@ static int slab_apply_expert(qx_dsp_context *ctx,graph *g,unsigned e,const uint8
             rows[i]=slab_at(s,row); scales[i]=e==QG_EXPERTS?rows[i]->shared:rows[i]->route[rank];
             memcpy(s->input+i*QG_H,rows[i]->input,sizeof(rows[i]->input));
         }
+        QX_PROFILE_END(ctx,gather,QX_DSP_ACTIVATION);
         qx_expert_dma_counts dma={0};
-        int rc=staged ? qx_dsp_staged_expert(ctx,n,s->input,weights,types,s->output,&dma) :
-                        qx_dsp_compact_expert(ctx,n,s->input,weights,types,s->output);
+        uint32_t wide_tiles;
+        int rc=qx_dsp_slab_expert(ctx,n,e==QG_EXPERTS,s->input,weights,types,s->output,staged?&dma:NULL,&wide_tiles);
         if (rc) return rc;
+#ifdef QX_PREFILL_PROFILE
+        s->wide_expert_tiles+=wide_tiles;
+#endif
         s->dma.panels+=dma.panels;
         s->dma.handoffs+=dma.handoffs;
         record_peak(g,qx_dsp_expert_heap_bytes(ctx));
+        QX_PROFILE_START(ctx,reduce);
         for (unsigned i=0;i<n;++i) for (unsigned d=0;d<QG_H;++d)
             rows[i]->result[d]+=scales[i]*s->output[i*QG_H+d];
+        QX_PROFILE_END(ctx,reduce,QX_DSP_SLAB_REDUCE);
         s->expert_offset+=n;
+        if (one_batch) break;
     }
     unsigned workspace=qx_dsp_workspace_bytes(ctx); if (workspace>g->peak_vtcm) g->peak_vtcm=workspace;
     if (s->expert_offset==s->counts[e]) {
@@ -151,21 +173,33 @@ static int slab_command(qx_dsp_context *ctx,graph *g,unsigned op,const qg_reques
         (op!=QG_SLAB_FILL && s->layer!=p->layer)) return -1;
     switch (op) {
     case QG_SLAB_FILL: return slab_fill(g,p,data,bytes);
-    case QG_SLAB_PANEL: return slab_panel(g,p);
-    case QG_SLAB_SAVE: return slab_save(g);
-    case QG_SLAB_GROUPS: return no!=sizeof(s->counts)?-1:slab_groups(s,output);
+    case QG_SLAB_PANEL: return slab_panel(ctx,g,p);
+    case QG_SLAB_SAVE: return slab_save(ctx,g);
+    case QG_SLAB_GROUPS: {
+        if (no!=sizeof(s->counts)) return -1;
+        QX_PROFILE_START(ctx,start);
+        int rc=slab_groups(s,output);
+        QX_PROFILE_END(ctx,start,QX_DSP_GROUPS);
+        return rc;
+    }
     case QG_SLAB_EXPERT: return slab_expert(ctx,g,p,QG_SLAB_MAX);
-    case QG_SLAB_ADVANCE:
+    case QG_SLAB_ADVANCE: {
         if (s->stage!=SLAB_GROUPED || s->expert!=QG_EXPERTS+1) return -1;
+        QX_PROFILE_START(ctx,start);
         for (unsigned i=0;i<s->count;++i) { slab_row *r=slab_at(s,i); inject(r->hyper,r->inject,r->result); }
+        QX_PROFILE_END(ctx,start,QX_DSP_ADVANCE);
         memset(s->counts,0,sizeof(s->counts)); s->cursor=0;
         s->stage=++s->layer==40?SLAB_COMPLETE:SLAB_PANELS;
         return 0;
-    case QG_SLAB_OUTPUT:
+    }
+    case QG_SLAB_OUTPUT: {
         if (s->stage!=SLAB_COMPLETE) return -1;
+        QX_PROFILE_START(ctx,start);
         slab_position(g,s->count-1); g->count=1; g->rows[0].token=slab_at(s,s->count-1)->token;
         memcpy(g->rows[0].hyper,slab_at(s,s->count-1)->hyper,sizeof(g->rows[0].hyper));
+        QX_PROFILE_END(ctx,start,QX_DSP_ACTIVATION);
         s->stage=SLAB_OUTPUT; return 0;
+    }
     case QG_SLAB_CLOSE:
         if (s->stage!=SLAB_COMPLETE && !(s->stage==SLAB_OUTPUT && g->logit_rows==QG_VOCAB)) return -1;
         if (g->mtp) for (unsigned j=0;j<s->count;++j)

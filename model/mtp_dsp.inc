@@ -9,6 +9,26 @@ static int mtp_save_anchor(graph *g,unsigned pos,const float *residual) {
     memcpy(g->mtp->anchor[page]+(pos%QG_CHUNK)*QG_X,residual,QG_X*4); return 0;
 }
 
+static int mtp_draft_attention(graph *g,const qg_request *p,const float *w,size_t bytes,size_t no) {
+    mtp_state *s=g->mtp;
+    unsigned cell=g->indexed[40];
+    if (!s || s->drafting!=3 || g->count!=1 || no || bytes!=768*4 || cell>=g->limit) return -1;
+    if (p->flag==QG_QSA_APPEND) {
+        if (s->marked || p->rows!=cell || cell+1>=g->pos) return -1;
+        if (prepare_cache(g,40)) return -2;
+        qsa_rotation rotation;
+        qsa_rotation_at(&rotation,cell);
+        qsa_write_cache(g->attn+40,g->rows,cell,w,&rotation);
+    } else {
+        if (p->flag || p->rows) return -1;
+        int rc=qsa(g,40,w);
+        if (rc) return rc;
+    }
+    ++g->indexed[40];
+    s->drafting=4;
+    return 0;
+}
+
 static void mtp_capture_gdn(graph *g,unsigned layer,const compact_bank *bank) {
     mtp_prefix *prefix=g->mtp->prefix;
     mtp_gdn_prefix *capture=&prefix->gdn[mtp_gdn_index(layer)];
@@ -168,7 +188,7 @@ static int draft_head_batch(qx_dsp_context *ctx,graph *g,const qg_request *p,con
         compact_bank *b=&g->bank[slots[i]];
         qg_request tile={.src=MIXED,.dst=RESULT,.start=g->logit_rows,.rows=b->spec.rows,.cols=QG_H,.flag=2};
         b->used=++g->bank_clock;
-        int rc=matrix(ctx,g,&tile,b->data,b->bytes,13,b->head.version?&b->head:NULL,0);
+        int rc=matrix(ctx,g,&tile,b->data,b->bytes,13,b->head.version?&b->head:NULL,0,NULL);
         if (rc) { g->poisoned=1;return rc; }
     }
     return 0;

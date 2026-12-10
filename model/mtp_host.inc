@@ -15,7 +15,7 @@ static int draft_cell(qx_model *m,uint32_t token,unsigned cell,int chain,uint32_
     TRY(projection(m,"nextn.eh_proj.weight",0,QKV,RESULT,QG_H,2*QG_H));
     TRY(rpc(m,QG_MTP_MERGE,(qg_request){0},0,NULL,0));
     TRY(mixer(m,"hc_attn",0));
-    TRY(sparse_attention(m));
+    TRY(sparse_attention(m,!pick));
     if (pick) {
         TRY(rpc(m,QG_INJECT,(qg_request){0},0,NULL,0));
         TRY(mixer(m,"hc_ffn",0));
@@ -35,27 +35,52 @@ static unsigned verified_prefix(const uint32_t *inputs,const uint32_t *target,un
     while (used<n && (!stop || !model_stop(target[used-1])) && target[used-1]==inputs[used]) ++used;
     return used;
 }
+static unsigned lookup_drafts(const uint32_t *ids,unsigned base,unsigned drafts,int stop,uint32_t *inputs) {
+    enum { NGRAM=4, LOOKBACK=256 };
+    if (base<NGRAM+drafts) return 0;
+    /* shortcut: Search the last 256 committed IDs. Increase only if device traces show missed matches. */
+    unsigned first=base>LOOKBACK?base-LOOKBACK:0;
+    for (unsigned end=base-drafts;end>=first+NGRAM;--end) {
+        if (ids[end-1]!=inputs[0] || memcmp(ids+end-NGRAM,ids+base-(NGRAM-1),(NGRAM-1)*sizeof(*ids))) continue;
+        for (unsigned i=0;i<drafts;++i) {
+            inputs[i+1]=ids[end+i];
+            if (stop && model_stop(inputs[i+1])) return i+1;
+        }
+        return drafts;
+    }
+    return 0;
+}
+
 static int mtp_round(qx_model *m,uint32_t anchor,unsigned drafts,int stop,uint32_t out[5],unsigned *emitted) {
-    uint64_t round_start=m->rpc_count;
-    unsigned base=m->position;
-    while (m->draft_pos+1<base) {
-        TRY(draft_cell(m,m->mtp_ids[m->draft_pos+1],m->draft_pos,0,NULL));
+    uint64_t round_start=m->rpc_count,round_matrix_start=m->matrix_rpc_count;
+    unsigned base=m->position,catchup_start=m->draft_pos;
+    int resident=m->epoch!=0;
+    uint32_t inputs[5]={anchor};
+    unsigned copied=resident?lookup_drafts(m->mtp_ids,base,drafts,stop,inputs):0;
+    unsigned n=1+copied;
+    uint64_t draft_start=round_start,catchup_matrix_rpc=0;
+    double catchup_seconds=0;
+    if (!copied) {
+        double catchup_start_time=now();
+        while (m->draft_pos+1<base) {
+            TRY(draft_cell(m,m->mtp_ids[m->draft_pos+1],m->draft_pos,0,NULL));
+            ++m->draft_pos;
+        }
+        catchup_seconds=now()-catchup_start_time;
+        draft_start=m->rpc_count;
+        catchup_matrix_rpc=m->matrix_rpc_count-round_matrix_start;
+        TRY(rpc(m,QG_MTP_MARK,(qg_request){0},0,NULL,0));
+        while (n<=drafts) {
+            TRY(draft_cell(m,inputs[n-1],m->draft_pos+n-1,n>1,inputs+n));
+            ++n;
+            if (stop && model_stop(inputs[n-1])) break;
+        }
+        TRY(rpc(m,QG_MTP_REWIND,(qg_request){0},0,NULL,0));
         ++m->draft_pos;
     }
-    uint64_t draft_start=m->rpc_count;
-    TRY(rpc(m,QG_MTP_MARK,(qg_request){0},0,NULL,0));
-    uint32_t inputs[5]={anchor};
-    unsigned n=1;
-    while (n<=drafts) {
-        TRY(draft_cell(m,inputs[n-1],m->draft_pos+n-1,n>1,inputs+n));
-        ++n;
-        if (stop && model_stop(inputs[n-1])) break;
-    }
-    TRY(rpc(m,QG_MTP_REWIND,(qg_request){0},0,NULL,0));
-    ++m->draft_pos;
+    unsigned catchup_cells=m->draft_pos-catchup_start-(copied?0:1);
     uint64_t verify_start=m->rpc_count,verify_matrix_start=m->matrix_rpc_count;
     TRY(rpc(m,QG_VERIFY_MARK,(qg_request){.rows=n},0,NULL,0));
-    int resident=m->epoch!=0;
     uint32_t picks[5];
     int can_commit_prefix=0;
     if (resident) TRY(resident_plan(m,QG_VERIFY_START,inputs,n,picks,&can_commit_prefix));
@@ -94,12 +119,15 @@ static int mtp_round(qx_model *m,uint32_t anchor,unsigned drafts,int stop,uint32
     fprintf(stderr,"mtp_round base=%u draft=%u verified=%u accepted_draft=%u emitted=%u replay_rows=%u"
             " resident_verify=%d catchup_rpc=%llu draft_rpc=%llu verify_rpc=%llu replay_rpc=%llu"
             " verify_target_matrix_rpc=%llu replay_target_matrix_rpc=%llu"
-            " rejected_rows=%u prefix_commit_rows=%u prefix_commit_rpc=%d prefix_commit_us=%.0f\n",
+            " rejected_rows=%u prefix_commit_rows=%u prefix_commit_rpc=%d prefix_commit_us=%.0f"
+            " draft_source=%s catchup_cells=%u catchup_matrix_rpc=%llu catchup_us=%.0f\n",
             base,n-1,n,(used<n && inputs[used]==picks[used-1])?used:used-1,used,replay_rows,resident,
             (unsigned long long)(draft_start-round_start),(unsigned long long)(verify_start-draft_start),
             (unsigned long long)(replay_start-verify_start),(unsigned long long)(replay_rows?m->rpc_count-replay_start:0),
             (unsigned long long)(replay_matrix_start-verify_matrix_start),
-            (unsigned long long)(m->matrix_rpc_count-replay_matrix_start),n-used,prefix_rows,prefix_rows!=0,1e6*prefix_seconds);
+            (unsigned long long)(m->matrix_rpc_count-replay_matrix_start),n-used,prefix_rows,prefix_rows!=0,1e6*prefix_seconds,
+            copied?"copy":"embedded",catchup_cells,(unsigned long long)catchup_matrix_rpc,
+            catchup_cells?1e6*catchup_seconds:0);
     *emitted=used;return 0;
 }
 int qx_model_mtp_step(qx_model *m,uint32_t anchor,unsigned width,unsigned remaining,int stop_at_eos,

@@ -11,12 +11,18 @@
 namespace {
 #include "compact_decode.hpp"
 #include "dense_tile.hpp"
+}
 
-void decode_rows(unsigned type,const uint8_t *raw,unsigned rows,unsigned k,uint16_t *out) {
+extern "C" void qx_compact_decode_rows(unsigned type,const uint8_t *raw,unsigned rows,unsigned k,uint16_t *out) {
     Format f=format(type);
     unsigned stride=k/256*f.block;
     for (unsigned i=0;i<rows;++i) decode_row(f,raw+i*stride,k,out+i*k);
 }
+
+static void finish_workers(qx_dsp_context *ctx,qx_compact_workers *workers) {
+    QX_PROFILE_START(ctx,start);
+    qx_workers_finish(workers);
+    QX_PROFILE_END(ctx,start,QX_DSP_WORKER_WAIT);
 }
 
 extern "C" void qx_compact_expert_pair(qx_dsp_context *ctx,const qx_activation_panel *panel,
@@ -30,16 +36,16 @@ extern "C" void qx_compact_expert_pair(qx_dsp_context *ctx,const qx_activation_p
     auto *gate_panel=(__fp16 *)(middle+panel->rows*n);
 
     // Workers fill one bank while HMX reads the other bank.
-    qx_workers_submit(workers,decode_rows,type,gate_raw,QX_WORKER_PANEL,k,stride,0,gate_bank);
-    qx_workers_finish(workers);
+    qx_workers_submit(workers,qx_compact_decode_rows,type,gate_raw,QX_WORKER_PANEL,k,stride,0,gate_bank);
+    finish_workers(ctx,workers);
     for (unsigned j=0;j<n;j+=QX_WORKER_PANEL) {
-        qx_workers_submit(workers,decode_rows,type,up_raw+j*stride,QX_WORKER_PANEL,k,stride,1,up_bank);
+        qx_workers_submit(workers,qx_compact_decode_rows,type,up_raw+j*stride,QX_WORKER_PANEL,k,stride,1,up_bank);
         qx_consume_expert_pair(ctx,panel,gate_bank,gate_panel,nullptr,n);
-        qx_workers_finish(workers);
+        finish_workers(ctx,workers);
         unsigned next=j+QX_WORKER_PANEL;
-        if (next<n) qx_workers_submit(workers,decode_rows,type,gate_raw+next*stride,QX_WORKER_PANEL,k,stride,0,gate_bank);
+        if (next<n) qx_workers_submit(workers,qx_compact_decode_rows,type,gate_raw+next*stride,QX_WORKER_PANEL,k,stride,0,gate_bank);
         qx_consume_expert_pair(ctx,panel,up_bank,gate_panel,middle+j,n);
-        if (next<n) qx_workers_finish(workers);
+        if (next<n) finish_workers(ctx,workers);
     }
 }
 
@@ -50,9 +56,12 @@ struct Projection {
     unsigned type,stride;
 };
 
-int wait_expert_dma(qx_dma *dma) {
+int wait_expert_dma(qx_dsp_context *ctx) {
+    qx_dma *dma=ctx->expert_dma;
+    QX_PROFILE_START(ctx,start);
     int rc=qx_dma_wait(dma,100000);
     if (rc && dma->active) qx_dma_wait(dma,100000);
+    QX_PROFILE_END(ctx,start,QX_DSP_DMA_WAIT);
     return rc;
 }
 
@@ -86,13 +95,13 @@ int expert_dma_panels(qx_dsp_context *ctx,const qx_activation_panel *panel,qx_co
     };
 
     if (start(0)) return AEE_EUNSUPPORTED;
-    int rc=wait_expert_dma(ctx->expert_dma);
+    int rc=wait_expert_dma(ctx);
     if (rc) return rc;
     for (unsigned i=0;i<panels;++i) {
         bool next=i+1<panels;
         if (next && start(i+1)) return AEE_EUNSUPPORTED;
         const Projection &p=projections[gate?i%2:0];
-        qx_workers_submit(workers,decode_rows,p.type,raw[i%2],QX_WORKER_PANEL,k,p.stride,
+        qx_workers_submit(workers,qx_compact_decode_rows,p.type,raw[i%2],QX_WORKER_PANEL,k,p.stride,
                           i%2,qx_expert_bank(ctx,k,i%2));
         if (i) {
             consume(i-1);
@@ -100,8 +109,8 @@ int expert_dma_panels(qx_dsp_context *ctx,const qx_activation_panel *panel,qx_co
             // Another DMA submission preceded this HMX consume.
             counts.handoffs+=next;
         }
-        qx_workers_finish(workers);
-        if (next && (rc=wait_expert_dma(ctx->expert_dma))) return rc;
+        finish_workers(ctx,workers);
+        if (next && (rc=wait_expert_dma(ctx))) return rc;
     }
     consume(panels-1);
     ++counts.panels;
@@ -157,10 +166,10 @@ extern "C" int qx_dsp_compact_panel_matmul(qx_dsp_context *ctx,const qx_activati
             unsigned rows=n-j<QX_WORKER_PANEL?n-j:QX_WORKER_PANEL;
             unsigned buffer=(j/QX_WORKER_PANEL)%2;
             uint16_t *bank=packed?qx_expert_bank(ctx,k,buffer):nullptr;
-            auto *next=qx_workers_submit(workers,decode_rows,type,raw+(size_t)j*stride,
+            auto *next=qx_workers_submit(workers,qx_compact_decode_rows,type,raw+(size_t)j*stride,
                                          rows,k,stride,buffer,bank);
             if (previous) consume(ctx,activations,previous_rows,previous,y+previous_start,n);
-            qx_workers_finish(workers);
+            finish_workers(ctx,workers);
             previous=packed?bank:next; previous_start=j; previous_rows=rows;
         }
         consume(ctx,activations,previous_rows,previous,y+previous_start,n);
@@ -176,7 +185,7 @@ extern "C" int qx_dsp_compact_panel_matmul(qx_dsp_context *ctx,const qx_activati
     if (bytes>ctx->expert_heap_peak) ctx->expert_heap_peak=bytes;
     for (unsigned j=0;j<n;j+=panel) {
         unsigned rows=n-j<panel?n-j:panel;
-        decode_rows(type,raw+(size_t)j*stride,rows,k,scratch);
+        qx_compact_decode_rows(type,raw+(size_t)j*stride,rows,k,scratch);
         qx_dsp_panel_matmul(ctx,activations,rows,scratch,y+j,n);
     }
     free(scratch);
@@ -210,6 +219,14 @@ extern "C" void qx_dsp_dense_tile(unsigned type,const uint8_t *block,unsigned la
 }
 
 #if defined(__HVX__)
+extern "C" void qx_dsp_q8_narrow_tile(const uint8_t *block,uint16_t *out) {
+    dense_q8_half_tile<true>(block,out);
+}
+
+extern "C" void qx_dsp_dense_iq4_block(const uint8_t *block,uint16_t *out) {
+    dense_iq4_block(block,out);
+}
+
 extern "C" int qx_dsp_dense_hvx(unsigned version,unsigned type,unsigned n,unsigned k,const uint16_t *a,
                                 const uint8_t *block,size_t bytes,float *out) {
     if (!a || !block || !out || !bytes || bytes!=qx_dense_bytes(version,type,n,k)) return AEE_EBADPARM;

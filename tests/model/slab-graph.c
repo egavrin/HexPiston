@@ -39,19 +39,46 @@ int qx_dsp_staged_expert(qx_dsp_context *ctx,unsigned rows,const uint16_t *input
     *counts=(qx_expert_dma_counts){0};
     return qx_dsp_compact_expert(ctx,rows,input,weights,types,out);
 }
+int qx_dsp_slab_expert(qx_dsp_context *ctx,unsigned rows,int shared,const uint16_t *input,
+                       const uint8_t *weights,const uint32_t types[3],float *out,qx_expert_dma_counts *counts,
+                       uint32_t *wide_tiles) {
+    (void)shared;
+    *wide_tiles=rows>QG_CHUNK?3072:0;
+    return counts ? qx_dsp_staged_expert(ctx,rows,input,weights,types,out,counts) :
+                    qx_dsp_compact_expert(ctx,rows,input,weights,types,out);
+}
 int qx_dsp_compact_matmul(qx_dsp_context *ctx,unsigned type,unsigned m,unsigned n,unsigned k,
                          const uint16_t *input,const void *weights,float *out) {
     (void)ctx; (void)type; (void)m; (void)n; (void)k; (void)input; (void)weights; (void)out;
     return -7;
+}
+int qx_dsp_dense64_workspace(qx_dsp_context *ctx,unsigned k,int *enabled) {
+    (void)ctx; (void)k; *enabled=0; return 0;
 }
 int qx_dsp_dense_matmul(qx_dsp_context *ctx,unsigned version,unsigned type,unsigned m,unsigned n,
                         unsigned k,const uint16_t *input,const void *weights,size_t bytes,float *out) {
     (void)version; (void)bytes;
     return qx_dsp_compact_matmul(ctx,type,m,n,k,input,weights,out);
 }
+int qx_dsp_dense_matmul64(qx_dsp_context *ctx,unsigned version,unsigned type,unsigned m,unsigned n,unsigned k,
+                          const uint16_t *input,const void *encoded,size_t bytes,float *out,
+                          int stage_weights,uint32_t *prepared) {
+    (void)stage_weights; (void)prepared;
+    return qx_dsp_dense_matmul(ctx,version,type,m,n,k,input,encoded,bytes,out);
+}
+int qx_dsp_prepare_dense_panel(qx_dsp_context *c,unsigned m,unsigned k,const uint16_t *a,qx_activation_panel *p) {
+    (void)c; (void)m; (void)k; (void)a; (void)p; return -7;
+}
+int qx_dsp_dense_panel_matmul(qx_dsp_context *c,const qx_activation_panel *p,unsigned v,unsigned t,unsigned n,const void *w,size_t z,float *o) {
+    (void)c; (void)p; (void)v; (void)t; (void)n; (void)w; (void)z; (void)o; return -7;
+}
+int qx_dsp_compact_panel_matmul(qx_dsp_context *c,const qx_activation_panel *p,unsigned t,unsigned n,const void *w,float *o) {
+    (void)c; (void)p; (void)t; (void)n; (void)w; (void)o; return -7;
+}
 int qx_dsp_q5_head_matmul(qx_dsp_context *ctx,const qx_q5_head_window *window,unsigned m,
-                          const uint16_t *input,const void *weights,size_t bytes,float *out,size_t count) {
-    (void)window; (void)bytes; (void)count;
+                          const uint16_t *input,const void *weights,size_t bytes,float *out,size_t count,
+                          qx_activation_panel *panel,qx_q5_head_pick *pick) {
+    (void)window; (void)bytes; (void)count; (void)panel; (void)pick;
     return qx_dsp_compact_matmul(ctx,13,m,0,0,input,weights,out);
 }
 int qx_bank_acquire(const qx_bank_span *span,qx_bank_lease *lease) { (void)span; (void)lease; return -7; }
@@ -113,7 +140,8 @@ static void check_partial_ple(void) {
     assert(qx_dsp_graph_close(state)==0);
 }
 
-static void check_yield_with_lease(void) {
+static void check_yield_with_lease(int wide) {
+    releases=0;
     graph *g=calloc(1,sizeof(*g));
     void *state=g;
     g->limit=QG_CONTEXT; g->last=39; g->epoch=7; g->ticket=9;
@@ -129,7 +157,8 @@ static void check_yield_with_lease(void) {
         slab_at(s,i)->route[0]=1;
     }
     const uint8_t weights=0;
-    g->batch->stage[0]=(routed_stage_record){.spec={.key=qg_expert_key(0,0)},.data=&weights};
+    g->batch->stage[0]=(routed_stage_record){.spec={.key=qg_expert_key(0,0),.type={wide?16:0,wide?16:0,wide?21:0}},
+                                           .data=&weights};
     g->batch->stage_remaining=1;
     g->stage_lease.held=1; g->stage_generation=5;
     g->running=QG_SLAB_START;
@@ -144,6 +173,16 @@ static void check_yield_with_lease(void) {
     assert(resume(&state,&stale,0,&reply)==-1 && !releases);
     run_expert=1;
     assert(resume(&state,&valid,0,&reply)==0);
+    if (wide) {
+        assert(reply.step.kind==QG_YIELD && !reply.generation && releases==1);
+        assert(slab_at(s,31)->result[0]==1 && slab_at(s,32)->result[0]==1);
+#ifdef QX_PREFILL_PROFILE
+        assert(s->wide_expert_tiles==3072);
+#endif
+        assert(resume(&state,&valid,0,&reply)==-1 && releases==1);
+        assert(qx_dsp_graph_close(state)==0 && releases==1);
+        return;
+    }
     assert(reply.step.kind==QG_YIELD && reply.generation==5 && !releases);
     assert(slab_at(s,31)->result[0]==1 && slab_at(s,32)->result[0]==0);
     assert(resume(&state,&valid,0,&reply)==-1 && !releases);
@@ -152,6 +191,16 @@ static void check_yield_with_lease(void) {
     assert(reply.step.kind==QG_YIELD && !reply.generation && releases==1);
     assert(slab_at(s,31)->result[0]==1 && slab_at(s,32)->result[0]==1);
     assert(qx_dsp_graph_close(state)==0 && releases==1);
+}
+
+static void check_expert_widths(void) {
+    const uint32_t routed[]={16,16,21},shared[]={8,8,8},other[]={16,16,16};
+    assert(slab_expert_width(32,0,routed)==32 && slab_expert_width(33,0,routed)==33);
+    assert(slab_expert_width(63,0,routed)==63 && slab_expert_width(64,0,routed)==32);
+    assert(slab_expert_width(65,0,routed)==32 && slab_expert_width(33,0,other)==32);
+    assert(slab_expert_width(63,QG_EXPERTS,shared)==32 && slab_expert_width(64,QG_EXPERTS,shared)==64);
+    assert(slab_expert_width(128,QG_EXPERTS,shared)==64 && slab_expert_width(64,0,shared)==32);
+    assert(slab_expert_width(65,QG_EXPERTS,routed)==32);
 }
 
 static void check_next_group_and_order(void) {
@@ -202,8 +251,10 @@ static void check_next_group_and_order(void) {
 
 int main(void) {
     check_partial_ple();
-    check_yield_with_lease();
+    check_expert_widths();
+    check_yield_with_lease(0);
+    check_yield_with_lease(1);
     check_next_group_and_order();
-    puts("PASS slab stale resumes, expert yield, lease release, next group, and accumulation order");
+    puts("PASS slab expert widths, stale resumes, expert yield, lease release, next group, and accumulation order");
     return 0;
 }

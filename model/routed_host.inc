@@ -10,24 +10,66 @@ typedef struct {
     routed_read *jobs;
     unsigned layer,count;
     double start,end;
-    unsigned bytes;
+    unsigned bytes,ranges;
     int rc;
 } routed_reader;
+typedef struct {
+    uint64_t logical_bytes,pack_bytes,pack_ranges;
+    double wait_s;
+#ifdef QX_PREFILL_PROFILE
+    uint64_t reader_wall_us,overlap_us,replay_hits,replay_bytes;
+#endif
+} routed_io;
+#ifdef QX_PREFILL_PROFILE
+enum { ROUTED_REPLAY_VALID=2 };
+#endif
 
+static uint8_t *read_destination(const routed_read *job) {
+    return job->data ? job->data : routed_cache_data(job->cache_slot);
+}
+static void finish_read_job(routed_reader *r,routed_read *job) {
+    r->bytes+=job->record.total;
+    if (job->cache_slot) {
+        if (job->data) memcpy(routed_cache_data(job->cache_slot),job->data,job->record.total);
+        job->cache_slot->valid=1;
+    }
+}
 static int read_job(routed_reader *r,routed_read *job) {
     unsigned bytes=job->record.total;
     if (job->cache_hit) {
         memcpy(job->data,routed_cache_data(job->cache_slot),bytes);
         return 0;
     }
-    uint8_t *dst=job->data ? job->data : routed_cache_data(job->cache_slot);
-    TRY(qx_pack_read(r->model->pack,r->layer,job->expert,dst,bytes));
-    r->bytes+=bytes;
-    if (job->cache_slot) {
-        if (job->data) memcpy(routed_cache_data(job->cache_slot),job->data,bytes);
-        job->cache_slot->valid=1;
-    }
+    TRY(qx_pack_read(r->model->pack,r->layer,job->expert,read_destination(job),bytes));
+    ++r->ranges;
+    finish_read_job(r,job);
     return 0;
+}
+
+static unsigned read_run_count(const routed_read *jobs,unsigned count) {
+    unsigned n=1;
+    while (n<count && n<QX_PACK_RUN_MAX && !jobs->cache_hit && !jobs[n].cache_hit &&
+           jobs[n].expert==jobs[n-1].expert+1) ++n;
+    return n;
+}
+static int read_run(routed_reader *r,routed_read *jobs,unsigned count) {
+    if (count>1) {
+        void *out[QX_PACK_RUN_MAX];
+        for (unsigned i=0;i<count;++i) out[i]=read_destination(jobs+i);
+        int rc=qx_pack_read_adjacent(r->model->pack,r->layer,jobs->expert,count,out,jobs->record.total);
+        if (rc<0) return rc;
+        if (!rc) {
+            ++r->ranges;
+            for (unsigned i=0;i<count;++i) finish_read_job(r,jobs+i);
+            return 0;
+        }
+    }
+    int rc=0;
+    for (unsigned i=0;i<count;++i) {
+        int result=read_job(r,jobs+i);
+        if (!rc) rc=result;
+    }
+    return rc;
 }
 
 struct routed_pool {
@@ -44,15 +86,17 @@ static void *read_worker(void *arg) {
     pthread_mutex_lock(&pool->lock);
     while (!pool->stop) {
         if (pool->pending && pool->next<pool->demand[0].count) {
-            unsigned j=pool->next++;
+            unsigned j=pool->next;
             routed_reader *r=pool->demand+(pthread_equal(pthread_self(),pool->threads[0])?0:1);
+            unsigned n=read_run_count(r->jobs+j,r->count-j);
+            pool->next+=n;
             pthread_mutex_unlock(&pool->lock);
             if (!r->start) r->start=now();
-            int rc=read_job(r,r->jobs+j);
+            int rc=read_run(r,r->jobs+j,n);
             if (!r->rc) r->rc=rc;
             r->end=now();
             pthread_mutex_lock(&pool->lock);
-            --pool->pending;
+            pool->pending-=n;
             pthread_cond_broadcast(&pool->changed);
             continue;
         }
@@ -97,18 +141,35 @@ static double overlap(double a,double b,double c,double d) {
     double lo=a>c?a:c,hi=b<d?b:d;return hi>lo?hi-lo:0;
 }
 static void queue_reads(routed_pool *pool,routed_reader workers[2]) {
+#ifdef QX_PREFILL_PROFILE
+    qx_prefill_profile *profile=workers[0].model->profile;
+    double start=profile?now():0;
+#endif
     pthread_mutex_lock(&pool->lock);
     pool->demand=workers;pool->next=0;pool->pending=workers[0].count;
     pthread_cond_broadcast(&pool->changed);
     pthread_mutex_unlock(&pool->lock);
+#ifdef QX_PREFILL_PROFILE
+    if (profile) profile->reader_dispatch_s+=now()-start;
+#endif
 }
 static int finish_reads(qx_model *m,routed_pool *pool,routed_reader workers[2],
-                        double compute_start,double compute_end,uint64_t *overlap_us) {
+                        double compute_start,double compute_end,uint64_t *overlap_us,routed_io *usage) {
     if (pool) {
+#ifdef QX_PREFILL_PROFILE
+        double start=m->profile?now():0;
+#endif
         pthread_mutex_lock(&pool->lock);
         while (pool->pending) pthread_cond_wait(&pool->changed,&pool->lock);
         pool->demand=NULL;
         pthread_mutex_unlock(&pool->lock);
+#ifdef QX_PREFILL_PROFILE
+        if (m->profile) {
+            double waited=now()-start;
+            m->profile->reader_wait_s+=waited;
+            if (usage) usage->wait_s+=waited;
+        }
+#endif
     }
     double lo=0,hi=0,concurrent=0,io=0;
     int rc=0;
@@ -119,6 +180,10 @@ static int finish_reads(qx_model *m,routed_pool *pool,routed_reader workers[2],
         if (r->end>hi) hi=r->end;
         m->stats.compact_read_bytes+=r->bytes;
         m->cache.read_bytes+=r->bytes;
+        if (usage) {
+            usage->pack_bytes+=r->bytes;
+            usage->pack_ranges+=r->ranges;
+        }
         io+=r->end-r->start;
         concurrent+=overlap(compute_start,compute_end,r->start,r->end);
         if (!rc) rc=r->rc;
@@ -132,14 +197,30 @@ static int finish_reads(qx_model *m,routed_pool *pool,routed_reader workers[2],
     double wall=hi-lo;
     m->stats.compact_read_seconds+=io;
     m->stats.routed_read_wall_us+=(uint64_t)(wall*1e6);
+#ifdef QX_PREFILL_PROFILE
+    if (m->profile) {
+        if (pool) m->profile->reader_wall_us+=(uint64_t)(wall*1e6);
+        else m->profile->serial_reader_s+=wall;
+        if (usage) usage->reader_wall_us+=(uint64_t)(wall*1e6);
+    }
+#endif
     *overlap_us=(uint64_t)((concurrent>0?concurrent:0)*1e6);
     return rc;
 }
-static int read_layer(qx_model *m,const qg_reply *reply,routed_read jobs[QG_TOP],int run_ready) {
+static int read_layer(qx_model *m,const qg_reply *reply,routed_read jobs[QG_TOP],int run_ready,routed_io *usage) {
     ++m->cache.batch;
     for (unsigned i=0;i<reply->count;++i) {
         routed_read *j=jobs+i;
         j->cache_slot=routed_cache_slot(&m->cache,m->layer,j->expert,j->record.total,&j->cache_hit);
+#ifdef QX_PREFILL_PROFILE
+        if (j->cache_hit && j->cache_slot->valid==ROUTED_REPLAY_VALID) {
+            j->cache_slot->valid=1;
+            if (usage) {
+                ++usage->replay_hits;
+                usage->replay_bytes+=j->record.total;
+            }
+        }
+#endif
         if (run_ready) {
             if (j->cache_hit) {++m->cache.hits;m->cache.hit_bytes+=j->record.total;}
             else ++m->cache.misses;
@@ -164,7 +245,7 @@ static int read_layer(qx_model *m,const qg_reply *reply,routed_read jobs[QG_TOP]
     }
     double ready_end=now();
     uint64_t overlap_us;
-    int read_status=finish_reads(m,pool,workers,ready_start,ready_end,&overlap_us);
+    int read_status=finish_reads(m,pool,workers,ready_start,ready_end,&overlap_us,usage);
     if (run_ready && reply->value[QG_REPLY_READY]) {
         m->stats.routed_ready_rpc_us+=(uint64_t)((ready_end-ready_start)*1e6);
         m->stats.routed_overlap_us+=overlap_us;
@@ -213,7 +294,8 @@ static int publish_reads(qx_model *m,const qg_reply *reply,routed_read jobs[QG_T
     }
     return 0;
 }
-static int refill_layer(qx_model *m,const qg_reply *reply,int run_ready,qg_request publish,uint64_t *generation) {
+static int refill_layer(qx_model *m,const qg_reply *reply,int run_ready,qg_request publish,
+                        uint64_t *generation,routed_io *usage) {
     if (!reply->count || reply->count>QG_TOP || reply->value[QG_REPLY_READY]>QG_TOP+1-reply->count ||
         m->plan[reply->pc].op!=QG_COMPACT_EXPERT) return -1;
     m->layer=m->plan[reply->pc].p.layer;
@@ -227,6 +309,7 @@ static int refill_layer(qx_model *m,const qg_reply *reply,int run_ready,qg_reque
         if (jobs[i].record.total>QG_COPY_ROUTED_LIMIT-total) return -1;
         total+=jobs[i].record.total;
     }
+    if (usage) usage->logical_bytes+=total;
     ++m->stats.routed_batches;m->stats.routed_reads+=reply->count;
     if (total>m->stats.routed_peak_batch) m->stats.routed_peak_batch=total;
     unsigned wire=total+reply->count*(4+sizeof(qg_bank_spec));
@@ -242,7 +325,7 @@ static int refill_layer(qx_model *m,const qg_reply *reply,int run_ready,qg_reque
                 memcpy(dst,&r->spec,sizeof(r->spec));dst+=sizeof(r->spec);
                 jobs[i].data=dst;dst+=r->total;
             }
-            TRY(read_layer(m,reply,jobs,run_ready));ran_ready=1;
+            TRY(read_layer(m,reply,jobs,run_ready,usage));ran_ready=1;
             qx_bank_span span;
             if (!qx_hmx_bank_publish(m->route_stage,wire) && !qx_hmx_bank_slice(m->route_stage,0,wire,&span)) {
                 qg_request p=publish;
@@ -267,7 +350,7 @@ static int refill_layer(qx_model *m,const qg_reply *reply,int run_ready,qg_reque
     uint8_t *buf=malloc(total);if (!buf) return -2;
     unsigned offset=0;
     for (unsigned i=0;i<reply->count;++i) {jobs[i].data=buf+offset;offset+=jobs[i].record.total;}
-    int rc=read_layer(m,reply,jobs,run_ready && !ran_ready);
+    int rc=read_layer(m,reply,jobs,run_ready && !ran_ready,usage);
     if (!rc) rc=publish_reads(m,reply,jobs,publish);
     free(buf);return rc;
 }

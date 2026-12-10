@@ -47,15 +47,16 @@ static int slab_ple(graph *g,qg_slab_reply *reply) {
 }
 
 #ifdef QG_GDN_CHUNK
-/* Before GDN, run row-local instructions and advance PLE in token order. */
+/* Before attention, run row-local instructions and advance PLE in token order. */
 static int slab_pair_prefix(const graph *g) {
+    unsigned attention=g->slab->layer%4==3?QG_QSA:QG_GDN;
     for (unsigned pc=g->pc;pc<g->plan_count;++pc) {
         const qg_instruction *ins=g->plan+pc;
         switch (ins->op) {
         case QG_HC_DOWN: case QG_HC_MIX: case QG_PLE_ROWS: break;
         case QG_COMPACT_MATRIX: if (ins->p.flag) return 0; break;
         case QG_COMPACT_PARAM:
-            if (ins->p.src==QG_GDN) return 1;
+            if (ins->p.src==attention) return 1;
             if (ins->p.src!=QG_HC_NORM && ins->p.src!=QG_PLE) return 0;
             break;
         default: return 0;
@@ -65,13 +66,42 @@ static int slab_pair_prefix(const graph *g) {
 }
 #endif
 
+static int slab_pair_suffix(const qg_instruction *ins) {
+    switch (ins->op) {
+    case QG_INJECT: case QG_HC_DOWN: case QG_HC_MIX: return 1;
+    case QG_COMPACT_MATRIX: return !ins->p.flag;
+    case QG_COMPACT_PARAM: return ins->p.src==QG_HC_NORM;
+    default: return 0;
+    }
+}
+
 static int slab_instruction(qx_dsp_context *ctx,graph *g,unsigned op,const qg_request *p,token_row *rows) {
     token_row *saved=g->rows;
     g->rows=rows;
-    int rc=execute_instruction(ctx,g,op,p,NULL,0);
+    int rc;
+    if (op==QG_COMPACT_PARAM && p->src==QG_PLE) {
+        QX_PROFILE_START(ctx,ple);
+        rc=execute_instruction(ctx,g,op,p,NULL,0,NULL);
+        QX_PROFILE_END(ctx,ple,QX_DSP_PLE);
+    } else rc=execute_instruction(ctx,g,op,p,NULL,0,NULL);
     g->rows=saved;
     return rc;
 }
+
+#ifdef QX_PREFILL_PROFILE
+static void capture_slab_groups(qg_prefill_capture *capture,prefill_slab *s) {
+    memcpy(capture->groups[s->layer],s->counts,sizeof(s->counts));
+    if (s->layer!=capture->layer) return;
+    for (unsigned i=0;i<s->count;++i) {
+        const slab_row *row=slab_at(s,i);
+        capture->tokens[i]=row->token;
+        memcpy(capture->experts[i],row->expert,sizeof(row->expert));
+        memcpy(capture->scales[i],row->route,sizeof(row->route));
+        capture->scales[i][QG_TOP]=row->shared;
+        memcpy(capture->inputs[i],row->input,sizeof(row->input));
+    }
+}
+#endif
 
 static int slab_step(qx_dsp_context *ctx,graph *g,qg_slab_reply *reply) {
     prefill_slab *s=g->slab;
@@ -81,25 +111,33 @@ static int slab_step(qx_dsp_context *ctx,graph *g,qg_slab_reply *reply) {
         qg_request p={.layer=s->layer};
         int rc;
         if (s->stage==SLAB_PANELS) {
-            if (s->cursor==s->count) rc=slab_groups(s,NULL);
-            else {
+            if (s->cursor==s->count) {
+                QX_PROFILE_START(ctx,groups);
+                rc=slab_groups(s,NULL);
+                QX_PROFILE_END(ctx,groups,QX_DSP_GROUPS);
+#ifdef QX_PREFILL_PROFILE
+                if (!rc && g->capture) capture_slab_groups(g->capture,s);
+#endif
+            } else {
                 p.start=s->cursor;
                 p.rows=s->count-s->cursor;
                 if (p.rows>QG_CHUNK) p.rows=QG_CHUNK;
-                rc=slab_panel(g,&p);
+                rc=slab_panel(ctx,g,&p);
 #ifdef QG_GDN_CHUNK
-                if (!rc && s->pair_rows && s->count-s->cursor>=GDN_TOKENS && s->layer%4!=3 && slab_pair_prefix(g)) {
+                if (!rc && s->pair_rows && s->count-s->cursor>=GDN_TOKENS && slab_pair_prefix(g)) {
+                    QX_PROFILE_START(ctx,load);
                     slab_load_rows(s,s->cursor+QG_CHUNK,QG_CHUNK,s->pair_rows);
+                    QX_PROFILE_END(ctx,load,QX_DSP_ACTIVATION);
                     s->pair=SLAB_PAIR_PREFIX;
                 }
 #endif
             }
         } else if (s->stage==SLAB_ROUTED) {
-            rc=slab_save(g);
+            rc=slab_save(ctx,g);
             if (!rc) {
                 ++s->panels;
                 if (s->pair==SLAB_PAIR_FIRST) {
-                    /* Advance the cursor before revisiting the suffix across a wait. */
+                    /* Resume the second panel at the first unpaired instruction. */
                     slab_position(g,s->cursor);
                     s->pair=SLAB_PAIR_SECOND;
                     s->stage=SLAB_PANEL_ACTIVE;
@@ -129,12 +167,15 @@ static int slab_step(qx_dsp_context *ctx,graph *g,qg_slab_reply *reply) {
                     return rc;
                 }
                 uint64_t before=QG_CLOCK_US();
+                QX_PROFILE_COMPUTE_BEGIN(ctx,1,details);
                 if (staged) {
                     rc=slab_apply_expert(ctx,g,e,staged->data,staged->spec.type,QG_CHUNK,1);
-                    if (!rc && s->expert!=e) rc=stage_consumed(g,staged);
+                    if (!rc && s->expert!=e) rc=stage_consumed(ctx,g,staged);
                 } else rc=slab_expert(ctx,g,&p,QG_CHUNK);
                 if (!rc) {
-                    g->service_us[QG_TIME_MOE]+=QG_CLOCK_US()-before;
+                    uint64_t elapsed=QG_CLOCK_US()-before;
+                    g->service_us[QG_TIME_MOE]+=elapsed;
+                    QX_PROFILE_COMPUTE_END(ctx,details,elapsed);
                     g->resident_experts+=s->expert!=e;
                 }
             }
@@ -146,18 +187,33 @@ static int slab_step(qx_dsp_context *ctx,graph *g,qg_slab_reply *reply) {
             reply->step.value[QG_SLAB_GDN_CHUNKS]=s->gdn_hmx_chunks;
             reply->step.value[QG_SLAB_DMA_PANELS]=s->dma.panels;
             reply->step.value[QG_SLAB_DMA_HANDOFFS]=s->dma.handoffs;
+#ifdef QX_PREFILL_PROFILE
+            reply->prefetch[QG_SLAB_DENSE_STAGED]=s->dense_staged;
+            reply->prefetch[QG_SLAB_WIDE_EXPERT_TILES]=s->wide_expert_tiles;
+#endif
             reply->layer=s->layer; reply->cursor=s->count;
             rc=slab_command(ctx,g,QG_SLAB_CLOSE,&p,NULL,0,NULL,0);
-            if (!rc) g->running=0;
+            if (!rc) {
+#ifdef QX_PREFILL_PROFILE
+                if (g->capture && reply->step.count) g->capture->magic=QG_PREFILL_CAPTURE_MAGIC;
+#endif
+                g->running=0;
+            }
             return rc;
         } else if (s->stage==SLAB_COMPLETE) {
             rc=slab_command(ctx,g,QG_SLAB_OUTPUT,&p,NULL,0,NULL,0);
         } else {
             if (g->pc>=g->plan_count) return -1;
             qg_instruction *ins=g->plan+g->pc;
+            if (s->pair==SLAB_PAIR_SUFFIX && !slab_pair_suffix(ins)) {
+                s->pair=SLAB_PAIR_FIRST;
+                s->pair_next_pc=g->pc;
+            }
             p=ins->p;
             if (ins->op==QG_PLE_ROWS) {
+                QX_PROFILE_START(ctx,ple);
                 rc=slab_ple(g,reply);
+                QX_PROFILE_END(ctx,ple,QX_DSP_PLE);
                 if (!rc && reply->step.kind==QG_NEED_PLE) return 0;
             } else {
                 if (ins->op==QG_COMPACT_EXPERT) return -1;
@@ -167,17 +223,19 @@ static int slab_step(qx_dsp_context *ctx,graph *g,qg_slab_reply *reply) {
                     if (p.id==QG_BANKS) return suspend_decode(g,QG_NEED_BANK,&key,1,&reply->step);
                     ins->p.id=p.id;
                 }
+                s->dense_pair_done=0;
                 rc=slab_instruction(ctx,g,ins->op,&p,slab_rows(g));
-                if (!rc && s->pair==SLAB_PAIR_PREFIX) {
-                    if (ins->op==QG_COMPACT_PARAM && p.src==QG_GDN) {
-                        /* Both panels now have GDN output. Finish the first panel. */
-                        s->pair=SLAB_PAIR_FIRST;
-                        s->pair_next_pc=g->pc+1;
-                    } else {
-                        int uses_position=ins->op==QG_COMPACT_PARAM && p.src==QG_PLE;
+                if (!rc && (s->pair==SLAB_PAIR_PREFIX || s->pair==SLAB_PAIR_SUFFIX)) {
+                    unsigned param=ins->op==QG_COMPACT_PARAM?p.src:0;
+                    if (param==QG_GDN) {
+                        s->pair=SLAB_PAIR_SUFFIX;
+                    } else if (!s->dense_pair_done) {
+                        /* The second QSA panel reads the cache that the first panel updates. */
+                        int uses_position=param==QG_PLE || param==QG_QSA;
                         if (uses_position) slab_position(g,s->cursor+QG_CHUNK);
                         rc=slab_instruction(ctx,g,ins->op,&p,s->pair_rows);
                         if (uses_position) slab_position(g,s->cursor);
+                        if (!rc && param==QG_QSA) s->pair=SLAB_PAIR_SUFFIX;
                     }
                 }
                 if (!rc) ++g->pc;
@@ -198,6 +256,9 @@ static int slab_graph_command(qx_dsp_context *ctx,graph *g,unsigned op,qg_reques
     if (op==QG_SLAB_START) {
         if (g->running || s->stage!=SLAB_PANELS || s->layer || s->cursor ||
             p.flag>1 || p.src || p.dst || p.cols || p.id || bytes) return -1;
+#ifdef QX_PREFILL_PROFILE
+        if (g->capture && (s->base || s->count!=QG_PREFILL_CAPTURE_ROWS || !p.flag)) return -1;
+#endif
         s->want_head=p.flag;
         start_plan(g,op);
     } else {
@@ -212,6 +273,7 @@ static int slab_graph_command(qx_dsp_context *ctx,graph *g,unsigned op,qg_reques
         if (w->kind==QG_NEED_PLE) {
             if (bytes!=136*w->count) return -1;
             token_row *rows=slab_ple_buffer(g);
+            QX_PROFILE_START(ctx,ple);
             for (unsigned i=0;i<w->count;++i) {
                 unsigned slot=s->ple_slots[i];
                 int rc=qx_dsp_decode_f32(8,data+136*i,128,rows[slot/16].mixed+128*(slot%16));
@@ -219,6 +281,7 @@ static int slab_graph_command(qx_dsp_context *ctx,graph *g,unsigned op,qg_reques
                 remember_ple(g,s->ple_keys[i],data+136*i);
             }
             slab_ple_advance(g);
+            QX_PROFILE_END(ctx,ple,QX_DSP_PLE);
         } else {
             if (bytes) return -1;
             if (w->kind==QG_NEED_EXPERTS) {
@@ -229,6 +292,8 @@ static int slab_graph_command(qx_dsp_context *ctx,graph *g,unsigned op,qg_reques
         }
     }
     g->wait.kind=0;
+    /* Each RPC acquires its own VTCM. Keep only the FP16 input across a wait. */
+    s->head_panel.input=NULL;
     memset(reply,0,sizeof(*reply));
     int rc=slab_step(ctx,g,reply);
     if (rc) g->poisoned=1;

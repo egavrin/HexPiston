@@ -24,6 +24,11 @@ void qx_pack_close(qx_pack *pack);
    Record starts are 4096-byte aligned. bytes excludes trailing alignment padding. */
 int qx_pack_get(const qx_pack *pack, unsigned layer, unsigned expert, qx_pack_record *out);
 int qx_pack_read(const qx_pack *pack, unsigned layer, unsigned expert, void *out, size_t capacity);
+enum { QX_PACK_RUN_MAX = 4 };
+/* Read consecutive routed records into separate buffers of at least capacity bytes.
+   Return 1 without reading if padding separates the records, or -1 on error. */
+int qx_pack_read_adjacent(const qx_pack *pack, unsigned layer, unsigned first, unsigned count,
+                          void *const out[], size_t capacity);
 #ifdef __cplusplus
 }
 #endif

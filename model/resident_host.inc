@@ -17,12 +17,14 @@ static int refill_fixed(qx_model *m,const qg_instruction *ins,unsigned key) {
             unsigned ordinal=m->param_ordinals[key/256][i];
             if (!ordinal) break;
             t=qx_weights_at(m->trunk,ordinal-1);
-            if (!t || t->bytes>QX_HMX_SLOT_BYTES-sizeof(*p)-sizeof(spec)-bytes) return -1;
-            TRY(compact_read(m,m->trunk,t,0,0,bank_data(m)+bytes,t->bytes));
+            if (!t) return -1;
+            uint64_t length=t->bytes;
+            if (length>QX_HMX_SLOT_BYTES-sizeof(*p)-sizeof(spec)-bytes) return -1;
+            TRY(compact_read(m,m->trunk,t,0,0,bank_data(m)+bytes,length));
             unsigned elements=t->dims[0]*t->dims[1];
             spec.rows+=elements;
             if (t->type==0) spec.cols+=elements;
-            bytes+=t->bytes;
+            bytes+=length;
         }
     } else return -1;
     return upload(m,spec,bytes,&slot);
@@ -96,7 +98,7 @@ static int resident_plan(qx_model *m,unsigned start,const uint32_t *ids,unsigned
             TRY(compact_read(m,m->trunk,t,(uint64_t)token*bytes,0,payload(m),bytes));
         } else if (reply.kind==QG_NEED_EXPERTS) {
             qg_request publish={.layer=m->epoch,.start=m->position,.id=ticket};
-            TRY(refill_layer(m,&reply,ordinary,publish,NULL));
+            TRY(refill_layer(m,&reply,ordinary,publish,NULL,NULL));
         } else if (reply.kind==QG_NEED_BANK) {
             unsigned key=reply.value[0];
             if (reply.count!=1 || key>=qg_expert_key(40,0) || find_bank(m,key)!=QG_BANKS) return -1;

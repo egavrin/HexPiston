@@ -6,6 +6,9 @@
 
 enum { QG_H = 2048, QG_X = 8192, QG_VOCAB = 248320, QG_CONTEXT = 4096,
        QG_CHUNK = 32, QG_SLAB_MAX=2048, QG_EXPERTS = 256, QG_TOP = 8, QG_EOS = 248044 };
+enum { QG_ROUTER_VALUES=(QG_EXPERTS+1)*QG_H };
+/* Inline QG_ROUTER selects the weight format in qg_request.dst. */
+enum { QG_ROUTER_FP32=0, QG_ROUTER_BF16=1 };
 /* Keep the request numbers of supported operations stable. */
 enum qg_opcode {
     QG_INIT = QX_HMX_GRAPH_BASE, QG_BEGIN, QG_RESERVED_MATRIX, QG_HC_NORM, QG_HC_DOWN,
@@ -19,7 +22,10 @@ enum qg_opcode {
     QG_MTP_REWIND, QG_VERIFY_MARK, QG_VERIFY_COMMIT, QG_VERIFY_REWIND, QG_FIXED_WINDOW, QG_ROUTED_READY, QG_ROUTED_PUBLISH,
     QG_VERIFY_START, QG_VERIFY_RESUME, QG_REPLAY_START, QG_REPLAY_RESUME,
     QG_DRAFT_HEAD_BATCH=314, QG_VERIFY_PREFIX_COMMIT=315,
-    QG_SLAB_START=316, QG_SLAB_RESUME=317
+    QG_SLAB_START=316, QG_SLAB_RESUME=317,
+#ifdef QX_PREFILL_PROFILE
+    QG_PREFILL_CAPTURE=318,
+#endif
 };
 enum { QG_HEAD_ROWS=1024, QG_DENSE_KEYS=911*256, QG_FIXED_SLOTS=2048, QG_ROUTED_SLOTS=512,
        QG_BANKS=QG_FIXED_SLOTS+QG_ROUTED_SLOTS, QG_FIXED_LIMIT=1800u<<20, QG_ROUTED_LIMIT=512u<<20 };
@@ -27,6 +33,13 @@ enum { QG_BANK_MATRIX, QG_BANK_EXPERT, QG_BANK_PARAM, QG_BANK_HEAD };
 typedef struct {
     uint32_t key,kind,type[3],rows,cols;
 } qg_bank_spec;
+/* A router with zero FP32 values keeps its BF16 payload in the bank. */
+static inline int qg_router_bf16(const qg_bank_spec *s) {
+    return s->kind==QG_BANK_PARAM && s->type[0]==QG_ROUTER && s->cols==0;
+}
+static inline int qg_param_expands(const qg_bank_spec *s) {
+    return s->kind==QG_BANK_PARAM && s->cols!=s->rows && !qg_router_bf16(s);
+}
 enum { QG_STAGE_UNAVAILABLE=2 };
 enum { QG_WINDOWS=28, QG_WINDOW_ALIGN=128, QG_ROUTED_STAGE=12u<<20 };
 /* The record kind selects its layout descriptor. Version zero preserves raw GGUF bytes. */
@@ -47,6 +60,8 @@ static inline unsigned qg_copy_group(const qg_bank_spec *s) {
 static inline unsigned qg_copy_limit(unsigned group) {
     return group==QG_COPY_HEAD?QG_COPY_HEAD_LIMIT:group==QG_COPY_FIXED?QG_COPY_FIXED_LIMIT:QG_COPY_ROUTED_LIMIT;
 }
+/* Append uses rows for the expected block 40 cache cursor. */
+enum { QG_QSA_APPEND=2 };
 enum qg_register { HYPER, NORMAL, DOWN, MIX_UP, MIXED, QKV, BETA_ALPHA, KEY, VALUE,
                    INDEX_Q, INDEX_K, CORE, RESULT, REGISTER_COUNT };
 /* All fields and payloads are native little-endian. Payload starts at byte 32. */
@@ -84,6 +99,32 @@ typedef struct {
     uint32_t prefetch_count,prefetch[QG_TOP];
     uint32_t ple_ids[QG_CHUNK*16];
 } qg_slab_reply;
+#ifdef QX_PREFILL_PROFILE
+/* QG_DONE uses this prefetch array entry when prefetch_count is zero. */
+enum { QG_SLAB_DENSE_STAGED=0, QG_SLAB_WIDE_EXPERT_TILES=1 };
+enum { QG_PREFILL_CAPTURE_MAGIC=0x31435051, QG_PREFILL_CAPTURE_ROWS=128 };
+/* QPC1 stores one prefill in native little-endian order.
+   Group index QG_EXPERTS and scale index QG_TOP refer to the shared expert.
+   The inputs contain FP16 bits. */
+typedef struct {
+    uint32_t magic,layer,rows,vocab;
+    uint16_t groups[40][QG_EXPERTS+1];
+    uint32_t tokens[QG_PREFILL_CAPTURE_ROWS];
+    uint8_t experts[QG_PREFILL_CAPTURE_ROWS][QG_TOP];
+    float scales[QG_PREFILL_CAPTURE_ROWS][QG_TOP+1];
+    uint16_t inputs[QG_PREFILL_CAPTURE_ROWS][QG_H];
+    float logits[QG_VOCAB];
+} qg_prefill_capture;
+#ifdef __cplusplus
+extern "C" {
+#endif
+struct qx_model;
+/* Pass NULL to select a layer before prefill. Pass layer zero to read the result. */
+int qx_model_prefill_capture(struct qx_model *model,unsigned layer,qg_prefill_capture *out);
+#ifdef __cplusplus
+}
+#endif
+#endif
 /* Inline publish packets and shared spans contain repeated [uint32 bytes, qg_bank_spec, raw bytes].
    A shared acknowledgment uses QG_BANKS for each accepted record. */
 typedef struct {

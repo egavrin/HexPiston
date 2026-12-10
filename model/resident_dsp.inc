@@ -43,6 +43,21 @@ static unsigned resident_slot(const graph *g,unsigned key,unsigned hint) {
     for (unsigned i=first;i<end;++i) if (g->bank[i].data && g->bank[i].spec.key==key) return i;
     return QG_BANKS;
 }
+static int resident_inject_norm(graph *g,unsigned end_pc) {
+    if (!g->active || g->pc+1==end_pc) return 0;
+    qg_instruction *next=g->plan+g->pc+1;
+    if (next->op!=QG_COMPACT_PARAM || next->p.src!=QG_HC_NORM) return 0;
+    unsigned slot=resident_slot(g,next->p.start,next->p.id);
+    if (slot==QG_BANKS) return 0;
+    compact_bank *b=g->bank+slot;
+    /* A miss or invalid bank must take the original path after injection. */
+    if (b->spec.kind!=QG_BANK_PARAM || b->spec.type[0]!=QG_HC_NORM || b->bytes!=QG_X*sizeof(float)) return 0;
+    next->p.id=slot;
+    b->used=++g->bank_clock;
+    inject_norm(g,(const float *)b->data);
+    g->expert_cursor=0; g->pc+=2;
+    return 1;
+}
 static int suspend_decode(graph *g,unsigned kind,const uint32_t *ids,unsigned count,qg_reply *reply) {
     if (g->ticket==UINT32_MAX || !count || count>16) return -1;
     g->wait=(qg_reply){.kind=kind,.ticket=++g->ticket,.count=count,.pc=g->pc};
@@ -71,18 +86,50 @@ static unsigned instruction_timer(unsigned op,const qg_request *p) {
     return QG_TIME_COUNT;
 }
 static int execute_instruction(qx_dsp_context *ctx,graph *g,unsigned op,const qg_request *p,
-                               void *output,size_t bytes) {
+                               void *output,size_t bytes,qsa_input *shared_input) {
     void *state=g;
     unsigned timer=instruction_timer(op,p);
     uint64_t start=timer<QG_TIME_COUNT?QG_CLOCK_US():0;
-    int rc=command_impl(ctx,&state,op,p,sizeof(*p),output,bytes);
-    if (!rc && timer<QG_TIME_COUNT) g->service_us[timer]+=QG_CLOCK_US()-start;
+    QX_PROFILE_COMPUTE_BEGIN(ctx,timer<QG_TIME_COUNT,details);
+    int rc=command_impl(ctx,&state,op,p,sizeof(*p),output,bytes,shared_input);
+    if (!rc && timer<QG_TIME_COUNT) {
+        uint64_t elapsed=QG_CLOCK_US()-start;
+        g->service_us[timer]+=elapsed;
+        QX_PROFILE_COMPUTE_END(ctx,details,elapsed);
+    }
     return rc;
 }
-static int step_plan(qx_dsp_context *ctx,graph *g,qg_reply *reply) {
+/* A resume can start inside a split Q projection or at a later QSA projection. */
+static unsigned qsa_input_end(const graph *g,unsigned end_pc) {
+    static const unsigned dst[]={QKV,KEY,VALUE,INDEX_Q,INDEX_K};
+    static const unsigned rows[]={8192,512,512,512,128};
+    unsigned pc=g->pc,projection=0;
+    const qg_instruction *ins=g->plan+pc;
+    if (g->count!=1 || ins->op!=QG_COMPACT_MATRIX || ins->p.src!=MIXED) return pc;
+    while (projection<sizeof(dst)/sizeof(*dst) && dst[projection]!=ins->p.dst) ++projection;
+    unsigned start=ins->p.start;
+    if (start%QX_DENSE_PANEL) return pc;
+    for (;projection<sizeof(dst)/sizeof(*dst);++projection) {
+        do {
+            if (pc>=end_pc || start>=rows[projection]) return g->pc;
+            ins=g->plan+pc;
+            const qg_request *p=&ins->p;
+            if (ins->op!=QG_COMPACT_MATRIX || p->flag || p->src!=MIXED || p->cols!=QG_H ||
+                p->dst!=dst[projection] || p->start!=start || !p->rows || p->rows%QX_DENSE_PANEL ||
+                p->rows>rows[projection]-start) return g->pc;
+            start+=p->rows;
+            ++pc;
+        } while (start<rows[projection]);
+        start=0;
+    }
+    if (pc<end_pc && g->plan[pc].op==QG_COMPACT_PARAM && g->plan[pc].p.src==QG_QSA) return pc;
+    return g->pc;
+}
+
+static int step_plan(qx_dsp_context *ctx,graph *g,qg_reply *reply,qsa_input *qsa) {
     void *state=g;
     uint64_t start=QG_CLOCK_US();
-    unsigned progressed=0;
+    unsigned progressed=0,qsa_end=0;
     unsigned end_pc=g->running==QG_REPLAY_START?g->trunk_count:g->plan_count;
     while (g->pc<end_pc) {
         if (progressed && QG_CLOCK_US()-start>=UINT64_C(4000000)) {
@@ -91,9 +138,17 @@ static int step_plan(qx_dsp_context *ctx,graph *g,qg_reply *reply) {
             *reply=g->wait; return 0;
         }
         progressed=1;
+        if (g->pc>=qsa_end) {
+            if (qsa->input) {
+                free(qsa->input);
+                *qsa=(qsa_input){0};
+            }
+            qsa_end=qsa_input_end(g,end_pc);
+        }
         qg_instruction *ins=g->plan+g->pc;
         qg_request p=ins->p;
         unsigned op=ins->op; uint32_t key=0;
+        if (op==QG_INJECT && resident_inject_norm(g,end_pc)) continue;
         int with_bank=0,rc=0;
         if (op==QG_PLE_ROWS) {
             if (!g->ple_row) ple_rows(g,g->ple_ids);
@@ -144,7 +199,8 @@ static int step_plan(qx_dsp_context *ctx,graph *g,qg_reply *reply) {
         }
         uint32_t router_ids[QG_MTP_RESIDENT_ROWS*QG_TOP];
         int router=op==QG_COMPACT_PARAM && p.src==QG_ROUTER;
-        rc=execute_instruction(ctx,g,op,&p,router?router_ids:NULL,router?g->count*QG_TOP*sizeof(*router_ids):0);
+        rc=execute_instruction(ctx,g,op,&p,router?router_ids:NULL,router?g->count*QG_TOP*sizeof(*router_ids):0,
+                               g->pc<qsa_end?qsa:NULL);
         if (rc) return rc;
         if (op==QG_COMPACT_EXPERT) {
             ++g->resident_experts;
@@ -155,7 +211,7 @@ static int step_plan(qx_dsp_context *ctx,graph *g,qg_reply *reply) {
     }
     if (g->stage_lease.held || (g->running!=QG_REPLAY_START && g->logit_rows!=QG_VOCAB)) return -1;
     qg_request end={0};
-    int rc=command_impl(ctx,&state,QG_END,&end,sizeof(end),NULL,0);
+    int rc=command_impl(ctx,&state,QG_END,&end,sizeof(end),NULL,0,NULL);
     if (rc) return rc;
     *reply=(qg_reply){.kind=QG_DONE};
     if (g->running==QG_DECODE_START) {
@@ -244,7 +300,9 @@ static int decode_command(qx_dsp_context *ctx,graph *g,unsigned op,qg_request p,
         ctx->release_optional_heap=mtp_release_prefix;
     }
 #endif
-    int rc=step_plan(ctx,g,reply);
+    qsa_input qsa={0};
+    int rc=step_plan(ctx,g,reply,&qsa);
+    free(qsa.input);
 #ifdef __hexagon__
     ctx->release_optional_heap=NULL;
     ctx->heap_owner=NULL;
@@ -288,5 +346,5 @@ int qx_dsp_graph_command(qx_dsp_context *ctx,void **state,uint32_t op,const void
             if (spec.key!=g->wait.value[0]) return -1;
         }
     }
-    return command_impl(ctx,state,op,input,ni,output,no);
+    return command_impl(ctx,state,op,input,ni,output,no,NULL);
 }

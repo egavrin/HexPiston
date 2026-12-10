@@ -10,11 +10,12 @@ case "$(uname -s)" in Darwin) host=darwin-x86_64;; Linux) host=linux-x86_64;; *)
 bin="$ndk/toolchains/llvm/prebuilt/$host/bin"
 mkdir -p "$build/gen"
 docker run --rm --platform linux/amd64 -v "$QX_TOOLS_ROOT:/job:ro" -v "$PWD:/src" -w /src \
-    -e LD_LIBRARY_PATH=/job/tool-deps/usr/lib/x86_64-linux-gnu ubuntu:24.04 \
+    -e QX_PREFILL_PROFILE -e LD_LIBRARY_PATH=/job/tool-deps/usr/lib/x86_64-linux-gnu ubuntu:24.04 \
     bash hx/build-dsp.sh "$build" "$@"
 sdk="$QX_TOOLS_ROOT/$sdk"
 includes=(-Iinclude -Ihx -I"$build/gen" -I"$sdk/incs" -I"$sdk/incs/stddef" -I"$sdk/ipc/fastrpc/rpcmem/inc")
 if [[ ${1:-} == --bench ]]; then includes+=(-DQX_BUILD_BENCH); fi
+if [[ ${QX_PREFILL_PROFILE:-0} == 1 ]]; then includes+=(-DQX_PREFILL_PROFILE); fi
 cc="$bin/aarch64-linux-android31-clang"
 "$cc" -O2 -Wall -Wextra "${includes[@]}" -c hx/host.c -o "$build/host.o"
 "$cc" -O2 "${includes[@]}" -c "$build/gen/qx_rpc_stub.c" -o "$build/stub.o"

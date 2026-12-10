@@ -54,22 +54,47 @@ int matrix(qx_dsp_context *ctx,unsigned op,const uint8_t *in,size_t ni,uint8_t *
     qb_shape s;
     memcpy(&s,in,sizeof(s));
     Format f=format(s.type);
-    bool dense=(op==QB_DENSE_HVX || op==QB_DENSE_DIRECT || op==QB_PACKED) && qx_dense_bytes(QX_DENSE_V1,s.type,s.n,s.k);
-    if (!f.block || !s.m || s.m>64 || !s.n || s.n>1024 || (!dense && s.k!=512 && s.k!=2048))
+    bool dense64=op==QB_DENSE64_REFERENCE || op==QB_DENSE64 || op==QB_DENSE64_PAIR;
+    bool dense=(dense64 || op==QB_DENSE_HVX || op==QB_DENSE_DIRECT || op==QB_PACKED) &&
+               qx_dense_bytes(QX_DENSE_V1,s.type,s.n,s.k);
+    if (!f.block || !s.m || s.m>(dense64?128u:64u) || !s.n || (dense64 ? !dense : s.n>1024) ||
+        (!dense && s.k!=512 && s.k!=2048))
         return AEE_EBADPARM;
+    if (op==QB_DENSE64_PAIR && s.m<=64) return AEE_EBADPARM;
     size_t activations=op==QB_DECODE?0:s.m*s.k*2;
     size_t stride=op==QB_FP16?s.k*2:s.k/256*f.block;
     size_t payload=op==QB_DECODE?s.n*s.k*2:s.n*s.m*4;
-    if (ni!=sizeof(s)+activations+s.n*stride || no!=sizeof(qb_result)+payload)
+    size_t header=dense64?sizeof(qb_dense64_result):sizeof(qb_result);
+    if (ni!=sizeof(s)+activations+s.n*stride || no!=header+payload)
         return AEE_EBADPARM;
     const auto *a=(const uint16_t *)(in+sizeof(s));
     const auto *w=in+sizeof(s)+activations;
-    auto *y=(float *)(out+sizeof(qb_result));
+    auto *y=(float *)(out+header);
     auto *decoded=(uint16_t *)y;
     if (op==QB_PROD_SERIAL || op==QB_PROD_WORKERS) {
         if (s.m>32) return AEE_EBADPARM;
         ctx->worker_probe=op==QB_PROD_SERIAL?-1:1;
         op=QB_PACKED;
+    }
+    if (dense64) {
+        qb_dense64_result result={};
+        uint64_t start=HAP_perf_get_time_us();
+        int rc=0;
+        if (op==QB_DENSE64_PAIR) {
+            rc=qx_dsp_dense_matmul64(ctx,QX_DENSE_V1,s.type,64,s.n,s.k,a,w,s.n*stride,y,1,&result.prep_tiles);
+            if (!rc) {
+                uint32_t tail=0;
+                rc=qx_dsp_dense_matmul64(ctx,QX_DENSE_V1,s.type,s.m-64,s.n,s.k,a+64*s.k,w,s.n*stride,y+64*s.n,1,&tail);
+                result.prep_tiles+=tail;
+            }
+        } else {
+            auto matmul=s.m>64?qx_dsp_dense_matmul128:qx_dsp_dense_matmul64;
+            rc=matmul(ctx,QX_DENSE_V1,s.type,s.m,s.n,s.k,a,w,s.n*stride,y,op==QB_DENSE64,&result.prep_tiles);
+        }
+        result.loop_us=HAP_perf_get_time_us()-start;
+        result.grant_bytes=qx_dsp_workspace_bytes(ctx);
+        memcpy(out,&result,sizeof(result));
+        return rc;
     }
     if (op==QB_DENSE_HVX) {
         if (s.m!=1 || !dense) return AEE_EBADPARM;
@@ -305,28 +330,49 @@ extern "C" int qb_dsp(qx_dsp_context *ctx,uint32_t op,const void *in,size_t ni,v
         memcpy(&tag,in,sizeof(tag));
         if (tag==0x51505733u) return parallel_probe(ctx,op,in,ni,out,no);
     }
-    if (op==QB_EXPERT_REFERENCE || op==QB_EXPERT_PIPELINE) {
+    bool wide=op==QB_EXPERT_WIDE_REFERENCE || op==QB_EXPERT_WIDE || op==QB_EXPERT_WIDE_FALLBACK;
+    if (wide || op==QB_EXPERT_REFERENCE || op==QB_EXPERT_PIPELINE || op==QB_EXPERT_AUTO) {
         qb_expert_shape s;
-        if (ni<sizeof(s)) return AEE_EBADPARM;
+        uint32_t shared=0;
+        size_t header=wide?sizeof(qb_wide_expert_shape):sizeof(s);
+        if (ni<header) return AEE_EBADPARM;
         memcpy(&s,in,sizeof(s));
-        if (!s.m || s.m>32 || no!=sizeof(qb_expert_result)+s.m*2048*4) return AEE_EBADPARM;
-        size_t pos=sizeof(s)+s.m*2048*2,bytes=pos;
+        if (wide) memcpy(&shared,(const uint8_t *)in+offsetof(qb_wide_expert_shape,shared),sizeof(shared));
+        if (!s.m || (wide?(s.m<=32 || s.m>64 || shared>1):s.m>32) ||
+            no!=sizeof(qb_expert_result)+s.m*2048*4) return AEE_EBADPARM;
+        size_t pos=header+s.m*2048*2,bytes=pos;
         for (unsigned i=0;i<3;++i) {
             unsigned stride=qx_dsp_row_bytes(s.types[i],i==2?512:2048);
             if (!stride) return AEE_EBADPARM;
             bytes+=stride*(i==2?2048:512);
         }
         if (ni!=bytes) return AEE_EBADPARM;
-        ctx->expert_pipeline_mode=op==QB_EXPERT_REFERENCE?QX_EXPERT_REFERENCE:QX_EXPERT_FORCE;
+        if (op==QB_EXPERT_REFERENCE) ctx->expert_pipeline_mode=QX_EXPERT_REFERENCE;
+        if (op==QB_EXPERT_PIPELINE) ctx->expert_pipeline_mode=QX_EXPERT_FORCE;
+        const auto *input=(const uint16_t *)((const uint8_t *)in+header);
+        const auto *weights=(const uint8_t *)in+pos;
+        auto *output=(float *)((uint8_t *)out+sizeof(qb_expert_result));
+        if (op==QB_EXPERT_WIDE_FALLBACK) {
+            qx_activation_panel panel;
+            int rc=qx_dsp_prepare_panel(ctx,32,2048,input,&panel);
+            if (rc) return rc;
+        }
+        uint32_t prep=0;
         uint64_t start=HAP_perf_get_time_us();
-        int rc=qx_dsp_compact_expert(ctx,s.m,(const uint16_t *)((const uint8_t *)in+sizeof(s)),
-                                     (const uint8_t *)in+pos,s.types,(float *)((uint8_t *)out+sizeof(qb_expert_result)));
-        qb_expert_result result={HAP_perf_get_time_us()-start,ctx->expert_packed_panels,ctx->vtcm_bytes,ctx->workers_used,0};
+        int rc=wide ? qx_dsp_wide_expert(ctx,s.m,shared,input,weights,s.types,output,op!=QB_EXPERT_WIDE_REFERENCE,&prep) :
+                      qx_dsp_compact_expert(ctx,s.m,input,weights,s.types,output);
+        qb_expert_result result={HAP_perf_get_time_us()-start,ctx->expert_packed_panels,ctx->vtcm_bytes,ctx->workers_used,prep};
         memcpy(out,&result,sizeof(result));
         return rc;
     }
     if (op==QB_DMA) return qb_dma_probe(in,ni,out,no);
     if (op==QB_MAP_READ || op==QB_MAP_OWNED) return map_read(op==QB_MAP_OWNED,in,ni,out,no);
+    if (op==QB_POISON_REFERENCE || op==QB_POISON_CANDIDATE) {
+        if (ni || !no) return AEE_EBADPARM;
+        int byte=op==QB_POISON_REFERENCE?QB_REFERENCE_BYTE:QB_CANDIDATE_BYTE;
+        memset(out,byte,no);
+        return 0;
+    }
     if (op==QB_EMPTY) return ni || no?AEE_EBADPARM:0;
     if (op==QB_COPY) {
         if (ni!=no || (ni!=4096 && ni!=(1u<<20))) return AEE_EBADPARM;

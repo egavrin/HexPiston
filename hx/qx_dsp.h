@@ -19,6 +19,9 @@ enum { QX_GDN_TOKENS=64, QX_GDN_WIDTH=128, QX_GDN_HMX_WORKSPACE=112*1024 };
 int qx_dsp_gdn_workspace(qx_dsp_context *ctx,int *enabled);
 void qx_dsp_gdn_matmul(qx_dsp_context *ctx,unsigned m,unsigned n,unsigned k,
                         const float *a,const float *b,float *dst);
+/* Compute both products with one packing of the shared right input b. */
+void qx_dsp_gdn_matmul_pair(qx_dsp_context *ctx,unsigned m,unsigned n,unsigned k,
+                            const float *a0,const float *a1,const float *b,float *dst0,float *dst1);
 
 /* These functions run on the DSP during a synchronous graph or matrix command. */
 /* Prepare at most 32 activation rows. Consume the panel before another prepare on this context. */
@@ -43,12 +46,29 @@ int qx_dsp_compact_matmul(qx_dsp_context *ctx, unsigned type, unsigned m, unsign
 int qx_dsp_compact_panel_matmul(qx_dsp_context *ctx,const qx_activation_panel *activations,
                                 unsigned type,unsigned n,const void *weights,float *y);
 /* Project m rows (1..32) from a versioned Q5_K head window. Logits are contiguous
-   float[m][window->rows]. logit_count is the available output element count. */
+   float[m][window->rows]. logit_count is the available output element count.
+   Pass NULL or reuse an initially empty panel within one command with unchanged input. */
+typedef struct { float logit; uint32_t token; } qx_q5_head_pick;
 int qx_dsp_q5_head_matmul(qx_dsp_context *ctx, const qx_q5_head_window *window,
                           unsigned m, const uint16_t *input, const void *encoded,
-                          size_t encoded_bytes, float *logits, size_t logit_count);
+                          size_t encoded_bytes, float *logits, size_t logit_count,
+                          qx_activation_panel *panel,qx_q5_head_pick *pick);
 int qx_dsp_dense_matmul(qx_dsp_context *ctx,unsigned version,unsigned type,unsigned m,unsigned n,unsigned k,
                         const uint16_t *input,const void *encoded,size_t bytes,float *out);
+/* Prepare shared activations with optional workspace for eight IQ4_XS weight tiles. */
+int qx_dsp_prepare_dense_panel(qx_dsp_context *ctx,unsigned rows,unsigned k,const uint16_t *a,qx_activation_panel *panel);
+/* Consume a panel prepared on this context in the same graph command. */
+int qx_dsp_dense_panel_matmul(qx_dsp_context *ctx,const qx_activation_panel *panel,
+                              unsigned version,unsigned type,unsigned n,const void *encoded,size_t bytes,float *out);
+/* Acquire or check the staging workspace for a valid versioned dense input width. */
+int qx_dsp_dense64_workspace(qx_dsp_context *ctx,unsigned k,int *enabled);
+int qx_dsp_dense_matmul64(qx_dsp_context *ctx,unsigned version,unsigned type,unsigned m,unsigned n,unsigned k,
+                          const uint16_t *input,const void *encoded,size_t bytes,float *out,
+                          int stage_weights,uint32_t *prepared);
+/* Benchmark-only extension for 65 to 128 activation rows. */
+int qx_dsp_dense_matmul128(qx_dsp_context *ctx,unsigned version,unsigned type,unsigned m,unsigned n,unsigned k,
+                           const uint16_t *input,const void *encoded,size_t bytes,float *out,
+                           int stage_weights,uint32_t *prepared);
 int qx_dsp_dense_hvx(unsigned version,unsigned type,unsigned n,unsigned k,const uint16_t *input,
                      const uint8_t *encoded,size_t bytes,float *out);
 void qx_dsp_dense_tile(unsigned type,const uint8_t *block,unsigned lanes,unsigned group,uint16_t *out);
@@ -58,6 +78,14 @@ typedef struct { unsigned panels,handoffs; } qx_expert_dma_counts;
 /* The caller holds a mapped bank lease until this call and its DMA transfers finish. */
 int qx_dsp_staged_expert(qx_dsp_context *ctx,unsigned m,const uint16_t *x,
                          const uint8_t *weights,const uint32_t types[3],float *y,qx_expert_dma_counts *counts);
+/* Pass counts when the slab holds a mapped bank lease and can use staged DMA.
+   For a qualified wide batch, wide_tiles counts the weight tiles prepared once for both panels. */
+int qx_dsp_slab_expert(qx_dsp_context *ctx,unsigned m,int shared,const uint16_t *x,
+                       const uint8_t *weights,const uint32_t types[3],float *y,qx_expert_dma_counts *counts,
+                       uint32_t *wide_tiles);
+/* Benchmark-only prototype for two activation panels of one compact expert. */
+int qx_dsp_wide_expert(qx_dsp_context *ctx,unsigned m,int shared,const uint16_t *x,const uint8_t *weights,
+                       const uint32_t types[3],float *y,int stage_weights,uint32_t *prepared);
 unsigned qx_dsp_row_bytes(unsigned type,unsigned cols);
 int qx_dsp_decode_f32(unsigned type,const void *src,unsigned count,float *out);
 

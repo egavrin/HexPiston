@@ -162,11 +162,11 @@ static int routed_command(qx_dsp_context *ctx,graph *g,unsigned op,qg_request p,
     if (p.flag==QG_PUBLISH_INLINE) return publish_layer(g,p,layer,data,bytes,out);
     if (p.flag!=QG_PUBLISH_SHARED || bytes!=sizeof(qx_bank_span) || p.src || p.rows!=g->wait.count) return -1;
     qx_bank_span span;memcpy(&span,data,sizeof(span));
-    int rc=acquire_stage(g,data,bytes);
+    int rc=acquire_stage(ctx,g,data,bytes);
     if (rc) return rc;
     if (!g->stage_lease.held) { memset(out,0,no);return 0; }
     rc=publish_layer(g,p,layer,g->stage_lease.data,span.length,out);
-    return rc?finish_stage(g,rc):0;
+    return rc?finish_stage(ctx,g,rc):0;
 }
 
 static routed_stage_record *stage_expert(graph *g,unsigned key) {
@@ -177,15 +177,15 @@ static routed_stage_record *stage_expert(graph *g,unsigned key) {
         }
     return NULL;
 }
-static int stage_consumed(graph *g,routed_stage_record *record) {
+static int stage_consumed(qx_dsp_context *ctx,graph *g,routed_stage_record *record) {
     record->data=NULL;
-    return --g->batch->stage_remaining?0:finish_stage(g,0);
+    return --g->batch->stage_remaining?0:finish_stage(ctx,g,0);
 }
 static int consume_stage_expert(qx_dsp_context *ctx,graph *g,routed_stage_record *record,unsigned expert_id) {
     uint64_t start=QG_CLOCK_US();
     int rc=expert(ctx,g,expert_id,record->data,record->spec.type);
     if (rc) return rc;
-    rc=stage_consumed(g,record);
+    rc=stage_consumed(ctx,g,record);
     if (rc) return rc;
     g->service_us[QG_TIME_MOE]+=QG_CLOCK_US()-start;
     ++g->resident_experts;

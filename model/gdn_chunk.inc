@@ -1,9 +1,14 @@
 enum { GDN_TOKENS=QX_GDN_TOKENS, GDN_WIDTH=QX_GDN_WIDTH };
 _Static_assert(GDN_TOKENS==2*QG_CHUNK,"GDN chunk must contain two graph panels");
 typedef struct {
-    float q[GDN_TOKENS][GDN_WIDTH],k[GDN_TOKENS][GDN_WIDTH],kt[GDN_WIDTH][GDN_TOKENS];
+    /* The state update runs after the final use of q and k. */
+    union {
+        struct { float q[GDN_TOKENS][GDN_WIDTH],k[GDN_TOKENS][GDN_WIDTH]; };
+        float update[GDN_WIDTH][GDN_WIDTH];
+    };
+    float kt[GDN_WIDTH][GDN_TOKENS];
     float kk[GDN_TOKENS][GDN_TOKENS],qk[GDN_TOKENS][GDN_TOKENS];
-    float delta[GDN_TOKENS][GDN_WIDTH],out[GDN_TOKENS][GDN_WIDTH],update[GDN_WIDTH][GDN_WIDTH];
+    float delta[GDN_TOKENS][GDN_WIDTH],out[GDN_TOKENS][GDN_WIDTH];
 } gdn_chunk_scratch;
 
 /* The chunk form follows MobiInfer e5ecac58707e3ba709070632a5fe7495dff0f381.
@@ -29,10 +34,8 @@ static void gdn_update_chunk(delta_cache *cache,const float *w,unsigned pos,toke
             for (unsigned d=0;d<GDN_WIDTH;++d) s->kt[d][j]=k[d];
         }
         float *state=cache->memory[h][0];
-        qx_dsp_gdn_matmul(ctx,GDN_TOKENS,GDN_TOKENS,GDN_WIDTH,s->k[0],s->kt[0],s->kk[0]);
-        qx_dsp_gdn_matmul(ctx,GDN_TOKENS,GDN_TOKENS,GDN_WIDTH,s->q[0],s->kt[0],s->qk[0]);
-        qx_dsp_gdn_matmul(ctx,GDN_TOKENS,GDN_WIDTH,GDN_WIDTH,s->k[0],state,s->delta[0]);
-        qx_dsp_gdn_matmul(ctx,GDN_TOKENS,GDN_WIDTH,GDN_WIDTH,s->q[0],state,s->out[0]);
+        qx_dsp_gdn_matmul_pair(ctx,GDN_TOKENS,GDN_TOKENS,GDN_WIDTH,s->k[0],s->q[0],s->kt[0],s->kk[0],s->qk[0]);
+        qx_dsp_gdn_matmul_pair(ctx,GDN_TOKENS,GDN_WIDTH,GDN_WIDTH,s->k[0],s->q[0],state,s->delta[0],s->out[0]);
         for (unsigned j=0;j<GDN_TOKENS;++j) {
             const float *v=rows[j]->qkv+4096+h*GDN_WIDTH;
             float *delta=s->delta[j];
