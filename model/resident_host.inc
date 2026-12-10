@@ -71,9 +71,6 @@ static int resident_decode(qx_model *m,unsigned token,uint32_t *next) {
             }
             const qx_tensor *t=m->embedding;
             if (reply.count!=1 || reply.value[0]!=token) return -1;
-#ifndef QX_OPPO_PRODUCTION
-            if (!t || t->row_bytes!=2*QG_H || token>=t->dims[1]) return -1;
-#endif
             bytes=2*QG_H;
             TRY(compact_read(m,m->trunk,t,(uint64_t)token*bytes,0,payload(m),bytes));
         } else if (reply.kind==QG_NEED_EXPERTS) {

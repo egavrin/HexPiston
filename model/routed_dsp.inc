@@ -51,7 +51,7 @@ static int drop_unselected(graph *g,unsigned layer,qg_layer_ack *ack) {
     unsigned best=QG_BANKS;
     for (unsigned i=QG_FIXED_SLOTS;i<QG_BANKS;++i) {
         compact_bank *b=g->bank+i;
-        if (!b->data || b->lease.held || (best!=QG_BANKS && g->bank[best].used<=b->used)) continue;
+        if (!b->data || (best!=QG_BANKS && g->bank[best].used<=b->used)) continue;
         unsigned k=0;
         while (k<QG_TOP && b->spec.key!=qg_expert_key(layer,g->rows[0].experts[k])) ++k;
         if (k==QG_TOP) best=i;
@@ -60,7 +60,8 @@ static int drop_unselected(graph *g,unsigned layer,qg_layer_ack *ack) {
     compact_bank *b=g->bank+best;unsigned i=ack->dropped++;
     ack->drop[i].slot=best;ack->drop[i].key=b->spec.key;
     g->bank_bytes[1]-=b->bytes;g->copy_bytes[QG_COPY_ROUTED]-=b->bytes;
-    return release_bank(b);
+    release_bank(b);
+    return 0;
 }
 static int publish_layer(graph *g,qg_request p,unsigned layer,const uint8_t *data,size_t bytes,qg_layer_ack *ack) {
     routed_batch *b=g->batch;
@@ -85,7 +86,7 @@ static int publish_layer(graph *g,qg_request p,unsigned layer,const uint8_t *dat
                 int rc=drop_unselected(g,layer,ack); if (rc) {g->poisoned=1;return rc;}
                 slot=QG_FIXED_SLOTS;continue;
             }
-            int rc=upload(g,slot,record[j],sizeof(qg_bank_spec)+lengths[j],&accepted,0);
+            int rc=upload(g,slot,record[j],sizeof(qg_bank_spec)+lengths[j],&accepted);
             if (rc) {g->poisoned=1;return rc;}
             if (!accepted) { rc=drop_unselected(g,layer,ack);if (rc) {g->poisoned=1;return rc;} }
         }

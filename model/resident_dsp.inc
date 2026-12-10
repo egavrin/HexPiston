@@ -1,6 +1,6 @@
 /* One plan entry reuses the same graph operation as prefill. The cursor advances only after success. */
 static int install_plan(graph *g,qg_request p,const uint8_t *data,size_t bytes) {
-    if (g->active || g->plan || p.flag>1 || !p.id || !p.rows || p.rows>QG_PLAN_LIMIT ||
+    if (g->active || g->plan || p.flag!=1 || !p.id || !p.rows || p.rows>QG_PLAN_LIMIT ||
         bytes!=p.rows*sizeof(qg_instruction) || g->first || g->last!=39) return -1;
     qg_instruction *plan=malloc(bytes);
     if (!plan) return -2;
@@ -19,7 +19,7 @@ static int install_plan(graph *g,qg_request p,const uint8_t *data,size_t bytes) 
         default: goto invalid;
         }
     }
-    if (p.flag && !(g->batch=calloc(1,sizeof(*g->batch)))) { free(plan); return -2; }
+    if (!(g->batch=calloc(1,sizeof(*g->batch)))) { free(plan); return -2; }
     g->plan=plan; g->plan_count=p.rows; g->epoch=p.id; record_peak(g,0); return 0;
 invalid:
     free(plan); return -1;
@@ -173,7 +173,7 @@ int qx_dsp_graph_command(qx_dsp_context *ctx,void **state,uint32_t op,const void
     if (g && g->poisoned) return -1;
     if (op>=QG_SLAB_OPEN && op<=QG_SLAB_CLOSE)
         return !g || g->running?-1:slab_command(ctx,g,op,&p,data,bytes,output,no);
-    if (g && g->slab && op!=QG_MEMORY && op!=QG_COMPACT_DROP && op!=QG_COMPACT_UPLOAD && op!=QG_COMPACT_MAP) {
+    if (g && g->slab && op!=QG_MEMORY && op!=QG_COMPACT_DROP && op!=QG_COMPACT_UPLOAD) {
         if (g->slab->stage!=SLAB_PANEL_ACTIVE && g->slab->stage!=SLAB_OUTPUT) return -1;
         if (op!=QG_COMPACT_MATRIX && op!=QG_COMPACT_PARAM && op!=QG_HC_DOWN && op!=QG_HC_MIX &&
             op!=QG_INJECT && op!=QG_PLE_ROWS && op!=QG_PLE_EMBED && op!=QG_ARGMAX) return -1;
@@ -186,7 +186,7 @@ int qx_dsp_graph_command(qx_dsp_context *ctx,void **state,uint32_t op,const void
     if (g && g->running && op!=QG_MEMORY) {
         if (g->poisoned || g->wait.kind!=QG_NEED_BANK) return -1;
         if (op!=QG_COMPACT_DROP) {
-            if ((op!=QG_COMPACT_UPLOAD && op!=QG_COMPACT_MAP) || bytes<sizeof(qg_bank_spec)) return -1;
+            if (op!=QG_COMPACT_UPLOAD || bytes<sizeof(qg_bank_spec)) return -1;
             qg_bank_spec spec; memcpy(&spec,data,sizeof(spec));
             if (spec.key!=g->wait.value[0]) return -1;
         }

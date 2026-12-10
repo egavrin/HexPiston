@@ -64,7 +64,7 @@ static inline void dense_pairs(unsigned type,const uint8_t *block,unsigned lanes
         consume(d,pair);
     }
 }
-#if defined(__HVX__) && QX_DENSE_Q8_HF_FAST == 1
+#if defined(__HVX__)
 static void dense_q8_half_tile(const uint8_t *block,uint16_t *out) {
     WordLanes scale=dense_plane(block,32,0)|(dense_plane(block,32,1)<<8);
     HVX_Vector scales=(HVX_Vector)(scale|(scale<<16));
@@ -82,7 +82,7 @@ static void dense_q8_half_tile(const uint8_t *block,uint16_t *out) {
 }
 #endif
 static void dense_tile(unsigned type,const uint8_t *block,unsigned lanes,unsigned group,uint16_t *out) {
-#if defined(__HVX__) && QX_DENSE_Q8_HF_FAST == 1
+#if defined(__HVX__)
     if (type==8 && lanes==32) {
         dense_q8_half_tile(block,out);
         return;

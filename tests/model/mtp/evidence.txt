@@ -1,3 +1,19 @@
+Public baseline d94664436effd5ff1770b32f804a8b8726ca9992 includes the historical MTP fixture.
+Extract it into a new directory:
+    archive=$(mktemp -d)
+    git archive d94664436effd5ff1770b32f804a8b8726ca9992 | tar -xf - -C "$archive"
+
+Restore the archived inputs at build/activation-panel, build/compact-first,
+build/direct-head-guarded-mtp, build/mtp, and build/prefill-slab. Set QX_TOOLS_ROOT
+to the archived mock GGUF directory with its layer-fixture inputs. Run these
+commands from the extracted source tree:
+    bash tests/model/mtp/check.sh first:2 middle:4 all:3 eos:4 numerical:2
+    QX_TEST_MTP_STAGE=1 bash tests/model/mtp/check.sh first:2
+    QX_TEST_MTP_STAGE=1 STAGE_FAIL_GET=1 bash tests/model/mtp/check.sh first:2
+    QX_TEST_MTP_STAGE=1 QX_TEST_MTP_PUT_FAIL=1 bash tests/model/mtp/check.sh first:2
+
+The results below are from an earlier fixture revision. Its source hashes follow.
+
 Expected: each committed anchor produces one draft KV cell. Each rewind restores its KV, index and tail.
 Expected: all six post-prefill IDs and target states match greedy execution, including the next ordinary step.
 Expected: a full context rejects another step. The EOS fixture returns one stop token per step.

@@ -28,9 +28,6 @@ typedef struct {
     float qkv[12288], ba[64], key[512], value[2048], iq[512], ik[128], core[4096], result[QG_H];
     uint32_t token, experts[QG_TOP];
     float route[QG_TOP], shared;
-#ifndef QX_OPPO_PRODUCTION
-    uint16_t ranked[512];
-#endif
 } token_row;
 
 typedef struct { float conv[4][8192], memory[32][128][128]; } delta_cache;
@@ -46,7 +43,6 @@ typedef struct {
     unsigned bytes,window;
     qx_q5_head_window head;
     unsigned dense_version;
-    qx_bank_lease lease;
     uint64_t used;
 } compact_bank;
 
@@ -93,7 +89,7 @@ typedef struct {
     uint64_t stage_id,stage_generation;
     unsigned nwindow,window_records,window_expanded;
     uint64_t bank_bytes[2], mapped_bytes, bank_clock, copy_bytes[QG_COPY_GROUPS];
-    unsigned row_capacity, map_attempts[QG_COPY_GROUPS];
+    unsigned row_capacity;
     qg_instruction *plan;
     unsigned plan_count, epoch, pc, expert_cursor, ticket, token;
     int running, poisoned;
@@ -109,10 +105,6 @@ typedef struct {
     attention_cache attn[41];
     mtp_state *mtp;
     routed_batch *batch;
-#ifndef QX_OPPO_PRODUCTION
-    int profile_dense;
-    qx_dense_profile dense;
-#endif
     uint64_t service_us[QG_TIME_COUNT];
     float (*ple_history)[8192]; /* Nine preceding values for dilation three. */
     uint32_t indexed[41];
@@ -162,13 +154,9 @@ static void rms(const float *in, float *out, const float *weight, unsigned n) {
     for (unsigned i=0; i<n; ++i) out[i] = in[i]*scale*weight[i];
 }
 
-static int release_bank(compact_bank *b) {
-    if (b->lease.held) {
-        int rc=qx_bank_release(&b->lease);
-        if (rc) return rc;
-    } else if (!b->window || (b->spec.kind==QG_BANK_PARAM && b->spec.rows!=b->spec.cols)) free(b->data);
+static void release_bank(compact_bank *b) {
+    if (!b->window || (b->spec.kind==QG_BANK_PARAM && b->spec.rows!=b->spec.cols)) free(b->data);
     *b=(compact_bank){0};
-    return 0;
 }
 static void free_slab(prefill_slab *slab) {
     if (!slab) return;
@@ -179,9 +167,7 @@ int qx_dsp_graph_close(void *state) {
     graph *g=state;
     if (!g) return 0;
     g->poisoned=1;
-    for (unsigned i=0;i<QG_BANKS;++i) {
-        int rc=release_bank(&g->bank[i]); if (rc) return rc;
-    }
+    for (unsigned i=0;i<QG_BANKS;++i) release_bank(&g->bank[i]);
     if (g->stage_lease.held) { int rc=qx_bank_release(&g->stage_lease);if (rc) return rc; }
     for (unsigned i=0;i<QG_WINDOWS;++i) if (g->window[i].held) {
         int rc=qx_bank_release(&g->window[i]); if (rc) return rc;
@@ -243,33 +229,15 @@ static void copy_record(qg_bank_spec s,uint8_t *buffer,const uint8_t *data,unsig
 #include "fixed_dsp.inc"
 
 /* Upload copies transient FastRPC input. Only this graph owns the retained bytes. */
-static int upload(graph *g,unsigned slot,const uint8_t *data,size_t bytes,uint32_t *accepted,int mapped) {
-    if (slot>=QG_BANKS || g->bank[slot].lease.held || g->bank[slot].data || bytes<=sizeof(qg_bank_spec)) return -1;
+static int upload(graph *g,unsigned slot,const uint8_t *data,size_t bytes,uint32_t *accepted) {
+    if (slot>=QG_BANKS || g->bank[slot].data || bytes<=sizeof(qg_bank_spec)) return -1;
     qg_bank_spec s; memcpy(&s,data,sizeof(s)); data+=sizeof(s); bytes-=sizeof(s);
-    qx_bank_span span={0};
-    if (mapped) {
-        if (bytes!=sizeof(span)) return -1;
-        memcpy(&span,data,sizeof(span)); bytes=span.length;
-        /* Each model bank owns one payload at its page-aligned base. */
-        if (span.offset || !bytes || bytes>QX_HMX_SLOT_BYTES-sizeof(qg_request)-sizeof(s)) return -1;
-    }
     unsigned size;
     if (validate_record(g,s,slot,bytes,&size)) return -1;
     int routed=slot>=QG_FIXED_SLOTS;
     if (g->bank_bytes[routed]+size>(routed?QG_ROUTED_LIMIT:QG_FIXED_LIMIT)) return -1;
     *accepted=0;
     unsigned group=qg_copy_group(&s);
-    if (mapped) {
-        if (size!=bytes) return -1;
-        if (g->map_attempts[group]>=qg_map_limit(group)) return 0;
-        ++g->map_attempts[group];
-        compact_bank *b=&g->bank[slot];
-        int rc=qx_bank_acquire(&span,&b->lease);
-        if (rc) return b->lease.held ? rc : 0;
-        b->spec=s; b->bytes=size; b->data=(uint8_t *)b->lease.data;
-        g->bank_bytes[routed]+=size; g->mapped_bytes+=size; b->used=++g->bank_clock; record_peak(g,0); *accepted=1;
-        return 0;
-    }
     if (g->copy_bytes[group]+size>qg_copy_limit(group)) return -1;
     uint8_t *buffer=malloc(size);
     if (!buffer) return 0;
@@ -312,7 +280,7 @@ static int staged_upload(graph *g,unsigned slot,const uint8_t *data,size_t bytes
     if (rc) return rc;
     if (!g->stage_lease.held) { *accepted=QG_STAGE_UNAVAILABLE;return 0; }
     const uint8_t *record=g->stage_lease.data;
-    rc=memcmp(data,record,sizeof(qg_bank_spec))?-1:upload(g,slot,record,span.length,accepted,0);
+    rc=memcmp(data,record,sizeof(qg_bank_spec))?-1:upload(g,slot,record,span.length,accepted);
     return finish_stage(g,rc);
 }
 
@@ -352,14 +320,10 @@ static void remember_ple(graph *g,uint32_t id,const uint8_t *raw) {
 }
 
 static int begin(graph *g,const qg_request *p,const uint8_t *data,size_t bytes) {
-#ifdef QX_OPPO_PRODUCTION
     if (p->flag!=2) return -1;
     unsigned m=p->rows,k=QG_H,row_bytes=2*QG_H;
-#else
-    unsigned m=p->rows,k=p->flag==1 ? QG_X : QG_H, row_bytes=k*(p->flag==2?2:4);
-#endif
     if ((g->mtp && (g->mtp->marked || (g->mtp->verifying && m!=g->mtp->verifying))) ||
-        g->active || !m || m>QG_CHUNK || m>g->limit-g->pos || p->flag>2 ||
+        g->active || !m || m>QG_CHUNK || m>g->limit-g->pos ||
         bytes!=m*(4+row_bytes)) return -1;
     if (prepare_rows(g,m)) return -2;
     token_row *rows=g->rows;
@@ -369,47 +333,35 @@ static int begin(graph *g,const qg_request *p,const uint8_t *data,size_t bytes) 
         memcpy(&r->token,data+4*j,4);
         if (r->token>=QG_VOCAB) return -1;
         const void *input=data+4*m+j*row_bytes;
-#ifndef QX_OPPO_PRODUCTION
-        if (p->flag!=2) memcpy(r->hyper,input,k*4);
-        else
-#endif
-        {
-            if (qx_dsp_decode_f32(30,input,k,r->hyper)) return -1;
-            remember_token(g,r->token,input);
-        }
+        if (qx_dsp_decode_f32(30,input,k,r->hyper)) return -1;
+        remember_token(g,r->token,input);
         for (unsigned i=k;i<QG_X;i+=k) memcpy(r->hyper+i,r->hyper,k*4);
     }
     g->count=m; g->active=1; g->logit_rows=0; record_peak(g,0);
     return 0;
 }
 
-static int matrix(qx_dsp_context *ctx,graph *g,const qg_request *p,const void *weights,size_t bytes,void *output,size_t no,int compact,const qx_q5_head_window *head,unsigned dense_version) {
-#ifdef QX_OPPO_PRODUCTION
-    if (p->flag&1) return -1;
-#endif
+static int matrix(qx_dsp_context *ctx,graph *g,const qg_request *p,const void *weights,size_t bytes,unsigned type,const qx_q5_head_window *head,unsigned dense_version) {
+    if (p->flag!=0 && p->flag!=2) return -1;
     int batch=p->flag==2 && g->mtp && g->mtp->verifying;
     unsigned k=p->cols, n=p->rows, m=p->flag && !batch ? 1 : g->count;
-    if (batch && m>5) return -1;
-    if (!k || !n || k>reg_width(p->src) || n>QG_VOCAB || p->flag>(compact>=0?3u:1u) ||
-        (compact>=0 ? (uint64_t)n*qx_dsp_row_bytes(compact,k) : (uint64_t)n*k*2)!=bytes ||
-        no!=((p->flag&1)?n*4:0) || (!p->flag && (p->start>reg_width(p->dst) || n>reg_width(p->dst)-p->start)) ||
+    if (batch && m>QX_OPPO_MTP_WIDTH+1) return -1;
+    if (!k || !n || k>reg_width(p->src) || n>QG_VOCAB ||
+        (uint64_t)n*qx_dsp_row_bytes(type,k)!=bytes ||
+        (!p->flag && (p->start>reg_width(p->dst) || n>reg_width(p->dst)-p->start)) ||
         ((p->flag&2) && p->start!=g->logit_rows)) return -1;
-#ifndef QX_OPPO_PRODUCTION
-    int profile=g->profile_dense && !p->flag;
-    uint64_t start=profile?QG_CLOCK_US():0;
-#endif
     uint16_t *a=malloc(2*m*k);
-    float *y=(p->flag&1) ? output : malloc(4*m*n);
+    float *y=malloc(4*m*n);
     int rc=-2;
     if (a && y) {
-        record_peak(g,m*k*2u+((p->flag&1) ? 0u : m*n*4u)+(compact>=0 && !head && !dense_version ? 32*k*2 : 0));
+        record_peak(g,m*k*2u+m*n*4u+(!head && !dense_version ? 32*k*2 : 0));
         for (unsigned j=0; j<m; ++j) {
             float *x=reg(g->rows+(p->flag && !batch ? g->count-1 : j),p->src);
             for (unsigned i=0; i<k; ++i) a[j*k+i]=half_bits(x[i]);
         }
         if (head) rc=qx_dsp_q5_head_matmul(ctx,head,m,a,weights,bytes,y,(size_t)m*n);
-        else if (dense_version) rc=qx_dsp_dense_matmul(ctx,dense_version,compact,m,n,k,a,weights,bytes,y);
-        else rc=compact>=0 ? qx_dsp_compact_matmul(ctx,compact,m,n,k,a,weights,y) : qx_dsp_matmul(ctx,m,n,k,a,weights,y);
+        else if (dense_version) rc=qx_dsp_dense_matmul(ctx,dense_version,type,m,n,k,a,weights,bytes,y);
+        else rc=qx_dsp_compact_matmul(ctx,type,m,n,k,a,weights,y);
         unsigned workspace=qx_dsp_workspace_bytes(ctx);
         if (workspace>g->peak_vtcm) g->peak_vtcm=workspace;
         if (!rc && (p->flag&2)) {
@@ -425,18 +377,7 @@ static int matrix(qx_dsp_context *ctx,graph *g,const qg_request *p,const void *w
         }
         if (!rc && !p->flag) for (unsigned j=0; j<m; ++j) memcpy(reg(g->rows+j,p->dst)+p->start,y+j*n,n*4);
     }
-    free(a); if (!(p->flag&1)) free(y);
-#ifndef QX_OPPO_PRODUCTION
-    if (!rc && profile) {
-        qx_dense_counter *counter=g->dense.by_type+(compact<0?32:compact);
-        ++counter->calls;
-        counter->direct_calls+=(dense_version!=0);
-        counter->us+=QG_CLOCK_US()-start;
-        counter->input_rows+=m;
-        counter->output_channels+=n;
-        counter->weight_bytes+=bytes;
-    }
-#endif
+    free(a); free(y);
     return rc;
 }
 
@@ -464,10 +405,7 @@ static void hyper(graph *g,unsigned op,const float *w) {
     }
 }
 
-#ifndef QX_GDN_HVX_ENABLE
-#define QX_GDN_HVX_ENABLE 0
-#endif
-#if QX_GDN_HVX_ENABLE && __HVX_LENGTH__ == 128 && __HEXAGON_ARCH__ >= 81
+#if __HVX_LENGTH__ == 128 && __HEXAGON_ARCH__ >= 81
 #include "gdn_recurrence.h"
 #define QG_GDN_HVX 1
 #endif
@@ -533,10 +471,19 @@ static int rank_group(const void *av,const void *bv) {
     if (a->score != b->score) return a->score>b->score ? -1 : 1;
     return (a->group>b->group)-(a->group<b->group);
 }
-static int qsa(graph *g,unsigned layer,const float *w,int trace) {
-#ifdef QX_OPPO_PRODUCTION
-    (void)trace;
-#endif
+static void select_groups(const float *query,const float *index,unsigned full,ranked_group *groups,uint8_t *keep) {
+    memset(keep,1,full);
+    if (full>512) {
+        for (unsigned b=0; b<full; ++b) {
+            float sum=0;
+            for (unsigned h=0; h<4; ++h) sum+=fmaxf(0,dot(query+h*128,index+b*128,128));
+            groups[b].score=sum; groups[b].group=b;
+        }
+        qsort(groups,full,sizeof(*groups),rank_group);
+        for (unsigned b=512; b<full; ++b) keep[groups[b].group]=0;
+    }
+}
+static int qsa(graph *g,unsigned layer,const float *w) {
     if (prepare_cache(g,layer)) return -2;
     attention_cache *c=g->attn+layer;
     float *scores=malloc(8*g->limit*sizeof(*scores));
@@ -558,23 +505,7 @@ static int qsa(graph *g,unsigned layer,const float *w,int trace) {
             float *key=c->index+(full-1)*128;
             rms(c->tail,key,w+640,128); rotate(key,pos-3); memset(c->tail,0,sizeof(c->tail));
         }
-        memset(keep,1,full);
-#ifdef QX_OPPO_PRODUCTION
-        if (full>512) {
-#else
-        if (full>512 || trace) {
-#endif
-            for (unsigned b=0; b<full; ++b) {
-                float sum=0;
-                for (unsigned h=0; h<4; ++h) sum+=fmaxf(0,dot(r->iq+h*128,c->index+b*128,128));
-                groups[b].score=sum; groups[b].group=b;
-            }
-            qsort(groups,full,sizeof(*groups),rank_group);
-            for (unsigned b=512; b<full; ++b) keep[groups[b].group]=0;
-#ifndef QX_OPPO_PRODUCTION
-            if (trace) for (unsigned b=0;b<full && b<512;++b) r->ranked[b]=(uint16_t)groups[b].group;
-#endif
-        }
+        select_groups(r->iq,c->index,full,groups,keep);
         for (unsigned base=0;base<16;base+=8) {
             float maxima[8], denominators[8]={0}, decoded[256];
             for (unsigned lane=0;lane<8;++lane) {
@@ -677,7 +608,7 @@ static void route(graph *g,const float *w,uint32_t *ids) {
         memset(r->result,0,sizeof(r->result));
     }
 }
-static int expert(qx_dsp_context *ctx,graph *g,unsigned id,const uint16_t *w,const uint32_t *types) {
+static int expert(qx_dsp_context *ctx,graph *g,unsigned id,const uint8_t *w,const uint32_t *types) {
     unsigned picked[QG_CHUNK], m=0;
     float scales[QG_CHUNK];
     for (unsigned j=0; j<g->count; ++j) {
@@ -690,7 +621,7 @@ static int expert(qx_dsp_context *ctx,graph *g,unsigned id,const uint16_t *w,con
     int rc=-2;
     if (a && y) {
         for (unsigned j=0; j<m; ++j) for (unsigned i=0; i<QG_H; ++i) a[j*QG_H+i]=half_bits(g->rows[picked[j]].mixed[i]);
-        rc=types ? qx_dsp_compact_expert(ctx,m,a,(const uint8_t *)w,types,y) : qx_dsp_expert(ctx,m,QG_H,512,a,w,w+512*QG_H,w+1024*QG_H,y);
+        rc=qx_dsp_compact_expert(ctx,m,a,w,types,y);
         unsigned workspace=qx_dsp_workspace_bytes(ctx);
         if (workspace>g->peak_vtcm) g->peak_vtcm=workspace;
         if (!rc) record_peak(g,m*6u*QG_H+qx_dsp_expert_heap_bytes(ctx));
@@ -699,58 +630,6 @@ static int expert(qx_dsp_context *ctx,graph *g,unsigned id,const uint16_t *w,con
     free(a); free(y); return rc;
 }
 
-#ifndef QX_OPPO_PRODUCTION
-static int diagnostic(graph *g,const qg_request *p,void *output,size_t no) {
-    if (p->layer<g->first || p->layer>g->last) return -1;
-    unsigned total=g->pos+g->count;
-    float *out=output;
-    delta_cache *dc=g->delta[p->layer]; attention_cache *ac=g->attn+p->layer;
-    switch (p->id) {
-    case QG_VECTOR:
-        if (!p->cols || p->start>reg_width(p->src) || p->cols>reg_width(p->src)-p->start || no!=g->count*p->cols*4) return -1;
-        for (unsigned j=0; j<g->count; ++j) memcpy(out+j*p->cols,reg(g->rows+j,p->src)+p->start,p->cols*4);
-        return 0;
-    case QG_SCORES:
-        if (no!=g->count*QG_TOP*4) return -1;
-        for (unsigned j=0; j<g->count; ++j) memcpy(out+j*QG_TOP,g->rows[j].route,QG_TOP*4);
-        return 0;
-    case QG_RECURRENT:
-        if (!dc || no!=sizeof(dc->memory)) return -1;
-        for (unsigned h=0; h<32; ++h) memcpy(out+h*128*128,dc->memory[h/2+16*(h%2)],128*128*4);
-        return 0;
-    case QG_CONV:
-        if (!dc || no!=sizeof(dc->conv)) return -1;
-        for (unsigned c=0; c<8192; ++c) {
-            unsigned h=(c%4096)/128, source=c<4096 ? c : 4096+(h/2+16*(h%2))*128+c%128;
-            for (unsigned k=0; k<4; ++k) out[c*4+k]=dc->conv[(total+k)%4][source];
-        }
-        return 0;
-    case QG_LEXICAL_CONV:
-        if (p->layer!=1 || !g->ple_history || no!=9*8192*4) return -1;
-        for (unsigned c=0; c<8192; ++c) for (unsigned k=0; k<9; ++k) out[c*9+k]=g->ple_history[(total+k)%9][c];
-        return 0;
-    case QG_SELECTION:
-        if (!ac->kv || no!=g->count*2051*4) return -1;
-        for (unsigned j=0; j<g->count; ++j) {
-            int32_t *ids=(int32_t *)out+j*2051;
-            unsigned visible=g->pos+j+1, full=visible/4;
-            for (unsigned i=0;i<2048;++i) ids[i]=i/4<full ? (int32_t)(4*g->rows[j].ranked[i/4]+i%4) : -1;
-            for (unsigned i=0;i<3;++i) ids[2048+i]=i<visible%4 ? (int32_t)(4*full+i) : -1;
-        }
-        return 0;
-    case QG_KEYS: case QG_VALUES:
-        if (!ac->kv || no!=total*512*4) return -1;
-        for (unsigned h=0; h<2; ++h) for (unsigned t=0; t<total; ++t) for (unsigned d=0; d<256; ++d)
-            out[(h*total+t)*256+d]=from_half(ac->kv[t*1024+(p->id==QG_VALUES ? 512 : 0)+h*256+d]);
-        return 0;
-    case QG_COMPRESSED:
-        if (!ac->index || no!=total/4*128*4) return -1;
-        if (no) memcpy(out,ac->index,no);
-        return 0;
-    default: return -1;
-    }
-}
-#endif
 
 #include "mtp_dsp.inc"
 
@@ -761,41 +640,19 @@ static int command_impl(qx_dsp_context *ctx,void **state,uint32_t op,const void 
     size_t bytes=ni-sizeof(p);
     const float *w=(const float *)data;
     graph *g=*state;
-#ifndef QX_OPPO_PRODUCTION
-    if (op==QG_EXPERT_ACTIVATION) {
-        if (!p.rows || p.rows>QG_CHUNK || bytes!=p.rows*512*8 || no!=p.rows*512*4) return -1;
-        unsigned n=p.rows*512;
-        for (unsigned i=0; i<n; ++i) ((float *)output)[i]=qx_silu(w[i])*w[n+i];
-        return 0;
-    }
-#endif
     if (op==QG_INIT) {
-#ifdef QX_OPPO_PRODUCTION
         if (g || bytes || no || p.flag!=1 || p.rows!=QG_CONTEXT || p.layer || p.id!=39) return -1;
-#else
-        if (g || bytes || no || p.flag>1 || !p.rows || p.rows>QG_CONTEXT || p.layer>p.id || p.id>=40) return -1;
-#endif
         g=calloc(1,sizeof(*g)); if (!g) return -2;
         g->limit=p.rows; g->first=p.layer; g->last=p.id; g->previous[0]=g->previous[1]=QG_EOS;
         /* Claim graph memory before optional resident banks compete for the PD heap. */
-        if (p.flag) {
-            int rc=prepare_rows(g,g->limit<QG_CHUNK ? g->limit : QG_CHUNK);
-            for (unsigned layer=g->first;!rc && layer<=g->last;++layer) rc=prepare_cache(g,layer);
-            if (rc) { qx_dsp_graph_close(g); return rc; }
-            record_peak(g,0);
-        }
+        int rc=prepare_rows(g,QG_CHUNK);
+        for (unsigned layer=g->first;!rc && layer<=g->last;++layer) rc=prepare_cache(g,layer);
+        if (rc) { qx_dsp_graph_close(g); return rc; }
+        record_peak(g,0);
         *state=g;
         return 0;
     }
     if (!g) return -1;
-#ifndef QX_OPPO_PRODUCTION
-    if (op==QG_DENSE_PROFILE) {
-        if (bytes || no!=sizeof(g->dense)) return -1;
-        g->profile_dense=1;
-        memcpy(output,&g->dense,no);
-        return 0;
-    }
-#endif
     if (op==QG_MEMORY) {
         if (!bytes && no==sizeof(g->peak_vtcm)) {
             memcpy(output,&g->peak_vtcm,no); return 0;
@@ -807,11 +664,11 @@ static int command_impl(qx_dsp_context *ctx,void **state,uint32_t op,const void 
     if (op>=QG_MTP_ENABLE && op<=QG_VERIFY_REWIND) return mtp_command(g,op,&p,data,bytes,no);
     if (op==QG_FIXED_WINDOW) return no==sizeof(uint32_t)?fixed_window(g,p,data,bytes,output):-1;
     if (op==QG_BEGIN) return no ? -1 : begin(g,&p,data,bytes);
-    if (!g->active && op!=QG_COMPACT_DROP && op!=QG_COMPACT_UPLOAD && op!=QG_COMPACT_MAP) return -1;
-    if (op==QG_COMPACT_UPLOAD || op==QG_COMPACT_MAP) {
-        if (no!=sizeof(uint32_t) || p.flag>1 || (op==QG_COMPACT_MAP && p.flag)) return -1;
+    if (!g->active && op!=QG_COMPACT_DROP && op!=QG_COMPACT_UPLOAD) return -1;
+    if (op==QG_COMPACT_UPLOAD) {
+        if (no!=sizeof(uint32_t) || p.flag>1) return -1;
         if (p.flag) return staged_upload(g,p.id,data,bytes,output);
-        return upload(g,p.id,data,bytes,output,op==QG_COMPACT_MAP);
+        return upload(g,p.id,data,bytes,output);
     }
     if (op==QG_COMPACT_DROP && p.id==QG_BANKS) {
         if (p.flag>=2+QG_COPY_GROUPS || no!=2*sizeof(uint32_t) || bytes) return -1;
@@ -819,7 +676,7 @@ static int command_impl(qx_dsp_context *ctx,void **state,uint32_t op,const void 
         unsigned first=routed?QG_FIXED_SLOTS:0,end=routed?QG_BANKS:QG_FIXED_SLOTS;
         for (unsigned i=first;i<end;++i) {
             compact_bank *b=&g->bank[i];
-            if (!b->data || b->window || (p.flag>=2 && (b->lease.held || qg_copy_group(&b->spec)!=p.flag-2))) continue;
+            if (!b->data || b->window || (p.flag>=2 && qg_copy_group(&b->spec)!=p.flag-2)) continue;
             if (p.id==QG_BANKS || b->used<g->bank[p.id].used) p.id=i;
         }
         if (p.id==QG_BANKS) return -2;
@@ -832,26 +689,24 @@ static int command_impl(qx_dsp_context *ctx,void **state,uint32_t op,const void 
         if (op==QG_COMPACT_DROP) {
             if (no || b->window || p.start!=b->spec.key) return -1;
             unsigned released=b->bytes;
-            int mapped=b->lease.held;
             unsigned group=qg_copy_group(&b->spec);
-            int rc=release_bank(b); if (rc) { g->poisoned=1; return rc; }
-            if (mapped) g->mapped_bytes-=released;
-            else g->copy_bytes[group]-=released;
+            release_bank(b);
+            g->copy_bytes[group]-=released;
             g->bank_bytes[p.id>=QG_FIXED_SLOTS]-=released;
             return 0;
         }
         b->used=++g->bank_clock;
         if (op==QG_COMPACT_MATRIX) {
-            if (b->spec.kind!=(p.flag?QG_BANK_HEAD:QG_BANK_MATRIX) || b->spec.key!=p.layer || b->spec.rows!=p.rows ||
+            if (no || b->spec.kind!=(p.flag?QG_BANK_HEAD:QG_BANK_MATRIX) || b->spec.key!=p.layer || b->spec.rows!=p.rows ||
                 b->spec.cols!=p.cols || (p.flag && (p.src!=MIXED || p.cols!=QG_H ||
                 p.start>QG_VOCAB || p.rows>QG_VOCAB-p.start))) return -1;
             if (b->head.version && (!p.flag || p.start!=b->head.first_row)) return -1;
-            return matrix(ctx,g,&p,b->data,b->bytes,output,no,b->spec.type[0],b->head.version?&b->head:NULL,b->dense_version);
+            return matrix(ctx,g,&p,b->data,b->bytes,b->spec.type[0],b->head.version?&b->head:NULL,b->dense_version);
         }
         if (op==QG_COMPACT_EXPERT) {
             if (b->spec.kind!=QG_BANK_EXPERT || no || p.layer<g->first || (p.layer>g->last && !(p.layer==40 && g->mtp && g->mtp->drafting==4)) ||
                 p.src>QG_EXPERTS || b->spec.key!=qg_expert_key(p.layer,p.src)) return -1;
-            return expert(ctx,g,p.src,(const uint16_t *)b->data,b->spec.type);
+            return expert(ctx,g,p.src,b->data,b->spec.type);
         }
         if (b->spec.kind!=QG_BANK_PARAM || b->spec.key!=p.start || b->spec.type[0]!=p.src) return -1;
         op=p.src; bytes=b->bytes; w=(const float *)b->data;
@@ -866,36 +721,27 @@ static int command_impl(qx_dsp_context *ctx,void **state,uint32_t op,const void 
             memcpy(g->rows[c].qkv+QG_H,g->rows[0].norm+c*QG_H,QG_H*4);
         }
         g->count=4;g->mtp->drafting=2;return 0;
-#ifndef QX_OPPO_PRODUCTION
-    case QG_MATRIX: return matrix(ctx,g,&p,data,bytes,output,no,-1,NULL,0);
-#endif
     case QG_HC_NORM: case QG_HC_DOWN: case QG_HC_MIX: case QG_INJECT:
         if (no || bytes!=(op==QG_HC_NORM ? QG_X*4 : 0)) return -1;
         hyper(g,op,w); return 0;
     case QG_GDN: case QG_QSA:
         if (p.layer==40 && g->mtp && g->mtp->drafting==3) {
             if (op!=QG_QSA || no || bytes!=768*4 || g->indexed[40]>=g->limit) return -1;
-            int rc=qsa(g,40,w,0); if (!rc) { ++g->indexed[40];g->mtp->drafting=4; } return rc;
+            int rc=qsa(g,40,w); if (!rc) { ++g->indexed[40];g->mtp->drafting=4; } return rc;
         }
         if (no || p.layer<g->first || p.layer>g->last || g->indexed[p.layer]!=g->pos ||
             (op==QG_QSA)!=(p.layer%4==3) || bytes!=(op==QG_QSA ? 768u : (8192*4+32+32+128))*4u) return -1;
-        { int rc=op==QG_QSA ? qsa(g,p.layer,w,p.flag!=0) : gdn(g,p.layer,w); if (!rc) g->indexed[p.layer]+=g->count; return rc; }
+        { int rc=op==QG_QSA ? qsa(g,p.layer,w) : gdn(g,p.layer,w); if (!rc) g->indexed[p.layer]+=g->count; return rc; }
     case QG_PLE_ROWS:
         if (bytes || no!=g->count*16*4) return -1;
         ple_rows(g,output); return 0;
     case QG_PLE_EMBED: {
         uint32_t ids[QG_CHUNK*16];
-#ifdef QX_OPPO_PRODUCTION
         if (no || p.flag!=1 || bytes!=g->count*16*136) return -1;
-#else
-        if (no || p.flag>1 || bytes!=g->count*(p.flag?16*136:QG_H*4)) return -1;
-#endif
-        if (p.flag) ple_rows(g,ids);
+        ple_rows(g,ids);
         for (unsigned j=0;j<g->count;++j) {
-            if (p.flag) {
-                if (qx_dsp_decode_f32(8,data+j*16*136,QG_H,g->rows[j].mixed)) return -1;
-                for (unsigned h=0;h<16;++h) remember_ple(g,ids[j*16+h],data+(j*16+h)*136);
-            } else memcpy(g->rows[j].mixed,w+j*QG_H,QG_H*4);
+            if (qx_dsp_decode_f32(8,data+j*16*136,QG_H,g->rows[j].mixed)) return -1;
+            for (unsigned h=0;h<16;++h) remember_ple(g,ids[j*16+h],data+(j*16+h)*136);
         }
         return 0;
     }
@@ -908,25 +754,13 @@ static int command_impl(qx_dsp_context *ctx,void **state,uint32_t op,const void 
         route(g,w,no?output:NULL);
         if (g->slab) g->slab->stage=SLAB_ROUTED;
         return 0;
-#ifndef QX_OPPO_PRODUCTION
-    case QG_EXPERT:
-        if (no || p.id>256 || bytes!=3u*2*512*QG_H) return -1;
-        return expert(ctx,g,p.id,(const uint16_t *)data,0);
-    case QG_DIAGNOSTIC: return bytes ? -1 : diagnostic(g,&p,output,no);
-#endif
     case QG_ARGMAX:
         if (g->mtp && g->mtp->verifying) {
-            if (bytes || no!=4*g->count || g->count>5 || g->logit_rows!=QG_VOCAB) return -1;
+            if (bytes || no!=4*g->count || g->count>QX_OPPO_MTP_WIDTH+1 || g->logit_rows!=QG_VOCAB) return -1;
             memcpy(output,g->mtp->picks,no);return 0;
         }
         if (bytes || no!=sizeof(uint32_t) || g->logit_rows!=QG_VOCAB) return -1;
         memcpy(output,&g->next_token,no); return 0;
-#ifndef QX_OPPO_PRODUCTION
-    case QG_READ:
-        if (bytes || no!=g->count*QG_X*4) return -1;
-        for (unsigned j=0; j<g->count; ++j) memcpy((float *)output+j*QG_X,g->rows[j].hyper,QG_X*4);
-        return 0;
-#endif
     case QG_END:
         if (bytes || no) return -1;
         for (unsigned layer=g->first; layer<=g->last; ++layer) if (g->indexed[layer]!=g->pos+g->count) return -1;

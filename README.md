@@ -65,7 +65,7 @@ adb -t "$ANDROID_TRANSPORT_ID" shell 'cd /data/local/tmp/qwen4-hexagon-runtime/e
 
 The arguments after the trunk select the zero-based layer, expert, row count, input file, and output file. Each row has 2,048 little-endian FP16 input values and 2,048 FP32 output values.
 
-For intermediate values, use `qx-expert` and its matching DSP module from `build/android-diagnostic/`. Append an existing writable trace directory after the output filename. The command writes `gate.f32`, `up.f32`, and `swiglu.f32` there.
+For intermediate values, use `qx-expert` and its matching DSP module from `build/android-expert/`. Append an existing writable trace directory after the output filename. The command writes `gate.f32`, `up.f32`, and `swiglu.f32` there.
 
 ## Build and run the text graph
 
@@ -85,7 +85,7 @@ tools/build-android.sh full
 
 For an existing Android tokenizer archive, run `tools/build-android.sh full /absolute/path/to/libqx_tokenizer.a`. The full build checks for all three graph sources and the archive before compilation.
 
-The full build uses ARM64 Android API 31 and cDSP v81. It fixes context at 4,096 tokens, prefill panels at 32 rows, and slabs at up to 2,048 tokens. It uses greedy generation with legacy block-40 MTP width two, mapped expert staging, and a 1,024 MiB routed expert cache. It enables packed Q8_0 and IQ4_XS dense weights, the packed Q5_K head, `QX_DENSE_Q8_HF_FAST`, `QX_MOE_VTCM_PIPELINE`, and `QX_GDN_HVX_ENABLE`.
+The full build uses ARM64 Android API 31 and cDSP v81. It fixes context at 4,096 tokens, prefill panels at 32 rows, and slabs at up to 2,048 tokens. It uses greedy generation with legacy block-40 MTP width two, mapped expert staging, and a 1,024 MiB routed expert cache. It uses packed Q8_0 and IQ4_XS dense weights, a packed Q5_K head, VTCM for single-row expert scratch, and HVX for gated delta recurrence.
 
 Place both GGUF files and the expert pack in `/data/local/tmp/qwen4-hexagon-weights/`. Use `qx-run` and its DSP module from the same build. Before timing, run `qx-run verify` to check the pinned GGUF hashes and `qx-pack check` to compare pack records with the trunk.
 
@@ -112,19 +112,3 @@ QX_EXPERT_PACK=VERIFIED_PACK qx-run benchmark VERIFIED_TRUNK VERIFIED_PLE TIKTOK
 ```
 
 `qx-pack build VERIFIED_TRUNK EXPERT_PACK` writes lossless expert records. Both production commands require `QX_EXPERT_PACK` and use the original GGUF trunk and Q8_0 Engram shard.
-
-## Diagnostic text graph
-
-Run `tools/build-android.sh diagnostic [ANDROID_TOKENIZER_ARCHIVE]` for ordinary greedy generation, full logits, layer traces, MTP width experiments, and `qx-hmx-check` fault tests. This target writes to `build/android-diagnostic/`. Use its matched `qx-run` and `libqx_rpc_skel.so` pair. Its DSP defaults match the production kernels and support explicit build overrides.
-
-For compact prompts longer than 32 tokens, the runtime processes a slab one layer at a time. A `CHUNK` from 1 to 32 selects the inner panel size with slabs of up to 2,048 tokens. A `CHUNK` from 33 to 2,048 selects the slab size with 32-token inner panels. Set `QX_PREFILL_SLAB=0` to measure the original panel schedule.
-
-Set `QX_MTP_WIDTH` to `2`, `3`, or `4` to test embedded block 40 drafting with target verification. Ordinary greedy decode is the default. Each `mtp_round` reports how many draft IDs the target accepted, how many IDs it emitted, and how many input rows it replayed. Compare emitted IDs and elapsed time with the same runtime and `QX_MTP_WIDTH` unset.
-
-Use `QX_MTP_MAP_STAGING=1` to stage expert reads in mapped memory. Use `QX_COMPACT=0` to exercise the expanded full-logit path. A diagnostic `generate` call accepts an optional final directory for a prefill trace.
-
-For an inclusive layer range, supply little-endian token IDs. Use `-` for the real token embedding or supply 8,192 FP32 values per input token. For layer diagnostics, supply an existing writable trace directory as the last argument.
-
-```text
-qx-run layer TRUNK PLE FIRST_LAYER LAST_LAYER CHUNK IDS.u32 HYPER_IN.f32|- HYPER_OUT.f32 [TRACE_DIR]
-```

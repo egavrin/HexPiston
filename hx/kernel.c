@@ -299,7 +299,6 @@ static int expert_impl(qx_dsp_context *ctx, uint32_t m, uint32_t h, uint32_t f,
     size_t scratch_bytes=count*bytes_per_value;
     void *scratch=NULL,*heap=NULL;
     int rc=0;
-#ifdef QX_MOE_VTCM_PIPELINE
     int use_pipeline=ctx->expert_pipeline_mode==QX_EXPERT_FORCE ||
                      (ctx->expert_pipeline_mode==QX_EXPERT_AUTO && m==1);
     if (use_pipeline && types && h==2048 && f==512 && m<=WIDTH) {
@@ -313,7 +312,6 @@ static int expert_impl(qx_dsp_context *ctx, uint32_t m, uint32_t h, uint32_t f,
                 ctx->expert_banks=(uint16_t *)(ctx->vtcm+offset);
         }
     }
-#endif
     if (!scratch) scratch=heap=malloc(scratch_bytes);
     if (!scratch) return AEE_ENOMEMORY;
     ctx->expert_heap_peak=0;

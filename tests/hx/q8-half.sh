@@ -13,7 +13,7 @@ docker run --rm --platform linux/amd64 -v "$QX_TOOLS_ROOT:/job:ro" -v "$PWD:/src
         sdk=/job/Hexagon_SDK/6.4.0.2
         flags=(-std=c++14 -O2 -mv81 -mhvx -mhvx-length=128B -mhmx -ffp-contract=off -fno-exceptions -fno-rtti
                -I/src/include -I/src/hx -I"$sdk/incs" -I"$sdk/incs/stddef")
-        /job/Tools/bin/hexagon-clang++ "${flags[@]}" -DQX_DENSE_Q8_HF_FAST=1 -ffunction-sections -fPIC \
+        /job/Tools/bin/hexagon-clang++ "${flags[@]}" -ffunction-sections -fPIC \
             -c /src/hx/compact.cpp -o compact.o
         /job/Tools/bin/hexagon-clang++ "${flags[@]}" -Wl,--gc-sections /src/tests/hx/q8-half.cpp compact.o -o check
         /job/Tools/bin/hexagon-sim -mv81 --simulated_returnval check -- golden.bin'

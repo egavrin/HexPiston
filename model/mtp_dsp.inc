@@ -60,11 +60,7 @@ static int mtp_command(graph *g,unsigned op,const qg_request *p,const uint8_t *r
         g->indexed[40]=s->draft_mark;memcpy(g->attn[40].tail,s->draft_tail,sizeof(s->draft_tail));s->marked=0;return 0;
     }
     if (op==QG_VERIFY_MARK) {
-#ifdef QX_OPPO_PRODUCTION
         const unsigned max_rows=QX_OPPO_MTP_WIDTH+1;
-#else
-        const unsigned max_rows=5;
-#endif
         if (s->marked || s->verifying || !p->rows || p->rows>max_rows || p->rows>g->limit-g->pos) return -1;
         s->mark_pos=g->pos;memcpy(s->previous,g->previous,sizeof(s->previous));
         for (unsigned l=0;l<40;++l) {
