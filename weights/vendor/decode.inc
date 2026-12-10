@@ -22,6 +22,14 @@ typedef struct {
 QZ_STATIC_ASSERT(sizeof(qz_blk_q8_0) == 2 + QZ_QK8_0, "q8_0 block layout");
 
 typedef struct {
+    uint8_t   scales[QZ_K / 16];
+    uint8_t   qs[QZ_K / 4];
+    qz_fp16_t d;
+    qz_fp16_t dmin;
+} qz_blk_q2_k;
+QZ_STATIC_ASSERT(sizeof(qz_blk_q2_k) == 4 + QZ_K / 16 + QZ_K / 4, "q2_K block layout");
+
+typedef struct {
     qz_fp16_t d;
     qz_fp16_t dmin;
     uint8_t   scales[QZ_K_SCALE_SIZE];
@@ -103,6 +111,12 @@ typedef struct {
     uint8_t   qs[QZ_K / 2];
 } qz_blk_iq4_xs;
 QZ_STATIC_ASSERT(sizeof(qz_blk_iq4_xs) == 2 + 2 + QZ_K / 64 + QZ_K / 2, "iq4_xs block layout");
+
+typedef struct {
+    qz_fp16_t d;
+    uint8_t   qs[QZ_QK8_0 / 2];
+} qz_blk_iq4_nl;
+QZ_STATIC_ASSERT(sizeof(qz_blk_iq4_nl) == 2 + QZ_QK8_0 / 2, "iq4_nl block layout");
 
 static inline float qz_float_of(uint32_t b) {
     float f;
@@ -211,6 +225,28 @@ void qz_decode_q8_0(const void * src, float * dst, int64_t k) {
         const float d = qz_h2f(block.d);
         for (int i = 0; i < QZ_QK8_0; ++i) {
             dst[b * QZ_QK8_0 + i] = d * (float) block.qs[i];
+        }
+    }
+}
+
+void qz_decode_q2_k(const void * src, float * dst, int64_t k) {
+    const auto *encoded = static_cast<const uint8_t *>(src);
+
+    for (int64_t b = 0; b < k / QZ_K; ++b) {
+        qz_blk_q2_k block;
+        memcpy(&block, encoded + b * sizeof(block), sizeof(block));
+        const float d    = qz_h2f(block.d);
+        const float dmin = qz_h2f(block.dmin);
+
+        for (int g = 0; g < QZ_K / 16; ++g) {
+            const float dl = d * (float) (block.scales[g] & 0xf);
+            const float ml = dmin * (float) (block.scales[g] >> 4);
+            const uint8_t * q = block.qs + (g / 8) * 32 + (g % 2) * 16;
+            const int shift = 2 * ((g % 8) / 2);
+
+            for (int i = 0; i < 16; ++i) {
+                *dst++ = dl * (float) ((q[i] >> shift) & 3) - ml;
+            }
         }
     }
 }
@@ -528,5 +564,21 @@ void qz_decode_iq4_xs(const void * src, float * dst, int64_t k) {
             }
             dst += 32;
         }
+    }
+}
+
+void qz_decode_iq4_nl(const void * src, float * dst, int64_t k) {
+    const auto *encoded = static_cast<const uint8_t *>(src);
+
+    for (int64_t b = 0; b < k / QZ_QK8_0; ++b) {
+        qz_blk_iq4_nl block;
+        memcpy(&block, encoded + b * sizeof(block), sizeof(block));
+        const float d = qz_h2f(block.d);
+
+        for (int i = 0; i < QZ_QK8_0 / 2; ++i) {
+            dst[i]      = d * (float) qz_iq4_values[block.qs[i] & 0xf];
+            dst[i + 16] = d * (float) qz_iq4_values[block.qs[i] >> 4];
+        }
+        dst += QZ_QK8_0;
     }
 }

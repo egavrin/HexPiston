@@ -160,11 +160,11 @@ extern "C" int qx_dsp_compact_panel_matmul(qx_dsp_context *ctx,const qx_activati
     unsigned stride=qx_dsp_row_bytes(type,k);
     if (!stride || !n || n>248320 || !weights || !y) return AEE_EBADPARM;
     auto *raw=(const uint8_t *)weights;
-    /* One to three rows of Q4_K, Q5_K, Q6_K, IQ2_XXS or IQ2_S take the integer HVX path, and F32 or BF16 rows take
+    /* One to three rows of Q2_K, Q4_K, Q5_K, Q6_K, IQ2_XXS or IQ2_S take the integer HVX path, and F32 or BF16 rows take
        float32 HVX dot products. The output is not bit-equal to the HMX path.
        A non-finite row (integer path only) or a failed allocation leaves all rows to the HMX path. */
     bool real=type==0 || type==30, iq2=type==16 || type==22;
-    if (activations->rows<=3 && (real || iq2 || type==12 || type==13 || type==14)) {
+    if (activations->rows<=3 && (real || iq2 || type==10 || type==12 || type==13 || type==14)) {
         unsigned m=activations->rows,done=0;
         void *rows=memalign(128,m*(real?k*sizeof(float):iq2?sizeof(qx_iq2_int_row):sizeof(qx_k_int_row)));
         auto *row=real?nullptr:(qx_int_row *)memalign(128,sizeof(qx_int_row));
@@ -240,7 +240,7 @@ extern "C" int qx_dsp_compact_matmul(qx_dsp_context *ctx,unsigned type,unsigned 
 extern "C" unsigned qx_dsp_row_bytes(unsigned type,unsigned cols) {
     Format f=format(type);
     if (!f.block || cols>8192 || !cols) return 0;
-    unsigned width=(type==0 || type==30) ? 1 : type==8 ? 32 : 256;
+    unsigned width=(type==0 || type==30) ? 1 : type==8 || type==20 ? 32 : 256;
     return cols%width ? 0 : (cols*f.block)/256;
 }
 

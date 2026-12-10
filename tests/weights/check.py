@@ -69,6 +69,8 @@ def check(lib, tmp):
         (12, 256, one + bytes(2) + bytes([1]) * 4 + bytes(4) + bytes([1]) * 4 + bytes([0x33]) * 128, 3),
         (13, 256, one + bytes(2) + bytes([1]) * 4 + bytes(4) + bytes([1]) * 4 + bytes([255]) * 32 + bytes([0x33]) * 128, 19),
         (14, 256, bytes(192) + bytes([2]) * 16 + one, -64),
+        (10, 256, bytes([0x13]) * 16 + bytes([0xaa]) * 64 + one + one, 5),
+        (20, 32, one + bytes(16), -127),
         (16, 256, one + bytes(64), 1), (17, 256, one + bytes(72), 1),
         (18, 256, one + bytes(96), 1), (19, 256, one + bytes(48), -0.875),
         (21, 256, one + bytes(108), 1), (22, 256, one + bytes(80), 1),

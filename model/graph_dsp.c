@@ -280,7 +280,7 @@ static int validate_record(const graph *g,qg_bank_spec s,unsigned slot,unsigned 
     } else {
         if (s.key>=QG_DENSE_KEYS) return -1;
         if (s.kind==QG_BANK_MATRIX || s.kind==QG_BANK_HEAD) {
-            if (s.kind==QG_BANK_HEAD && (s.rows>QG_HEAD_ROWS || s.cols!=QG_H || s.type[0]!=13)) return -1;
+            if (s.kind==QG_BANK_HEAD && (s.rows>QG_HEAD_ROWS || s.cols!=QG_H || (s.type[0]!=13 && s.type[0]!=8))) return -1;
             unsigned stride=qx_dsp_row_bytes(s.type[0],s.cols);
             if (!stride || !s.rows || s.cols%256 || (uint64_t)stride*s.rows!=bytes) return -1;
         } else if (s.kind==QG_BANK_PARAM) {

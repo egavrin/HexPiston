@@ -1,3 +1,8 @@
+/* The entry union holds a dense layout for these records and a Q5_K head window for a Q5_K head. */
+static int fixed_dense(qg_bank_spec s) {
+    return s.kind==QG_BANK_MATRIX || (s.kind==QG_BANK_HEAD && s.type[0]!=13);
+}
+
 /* One held lease covers every record in a published window. Only reset releases it. */
 static int fixed_window(qx_dsp_context *ctx,graph *g,qg_request p,const uint8_t *data,size_t bytes,uint32_t *accepted) {
     unsigned n=p.rows,first=p.start;
@@ -16,7 +21,7 @@ static int fixed_window(qx_dsp_context *ctx,graph *g,qg_request p,const uint8_t 
             !e->bytes || e->bytes>QX_HMX_SLOT_BYTES-sizeof(qg_request)-sizeof(e->spec) ||
             e->offset>span.length || e->bytes>span.length-e->offset ||
             validate_record(g,e->spec,first+i,e->bytes,&size)) return -1;
-        if (e->spec.kind==QG_BANK_MATRIX && e->dense.version) {
+        if (fixed_dense(e->spec) && e->dense.version) {
             if (e->dense.type!=e->spec.type[0] || e->dense.rows!=e->spec.rows ||
                 qx_dense_bytes(e->dense.version,e->dense.type,e->dense.rows,e->spec.cols)!=e->bytes) return -1;
         } else if (e->head.version) {
@@ -49,8 +54,8 @@ static int fixed_window(qx_dsp_context *ctx,graph *g,qg_request p,const uint8_t 
             }
             copy_record(spec,buf,raw,e->bytes);
         }
-        g->bank[first+i]=(compact_bank){.data=buf,.spec=spec,.bytes=size,.window=p.id+1,.head=spec.kind==QG_BANK_HEAD?e->head:(qx_q5_head_window){0},
-            .dense_version=spec.kind==QG_BANK_MATRIX?e->dense.version:0};
+        g->bank[first+i]=(compact_bank){.data=buf,.spec=spec,.bytes=size,.window=p.id+1,.head=spec.kind==QG_BANK_HEAD && !fixed_dense(spec)?e->head:(qx_q5_head_window){0},
+            .dense_version=fixed_dense(spec)?e->dense.version:0};
     }
     g->bank_bytes[0]+=alloc;g->mapped_bytes+=alloc-expanded;g->window_expanded+=expanded;
     ++g->nwindow;g->window_records+=n;record_peak(g,0);*accepted=1;return 0;

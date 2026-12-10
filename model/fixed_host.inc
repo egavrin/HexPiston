@@ -82,7 +82,7 @@ static void *read_fixed_lane(void *arg) {
             dst+=src->bytes;
         }
         unsigned version=0,type=r->spec.type[0];
-        if (lane->scratch.dense && r->parts==1 && r->spec.kind==QG_BANK_MATRIX &&
+        if (lane->scratch.dense && r->parts==1 && (r->spec.kind==QG_BANK_MATRIX || r->spec.kind==QG_BANK_HEAD) &&
             qx_dense_bytes(QX_DENSE_V1,type,r->spec.rows,r->spec.cols)==r->bytes &&
             qx_dense_finite(type,raw,r->bytes)) {
             unsigned stride=r->bytes/r->spec.rows;

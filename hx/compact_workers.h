@@ -4,7 +4,8 @@
 #ifdef __cplusplus
 extern "C" {
 #endif
-enum { QX_WORKER_PANEL=128, QX_WORKER_COUNT=4 };
+/* The FP16 decode paths use QX_WORKER_COUNT threads. qx_workers_run uses one thread for each HVX context. */
+enum { QX_WORKER_PANEL=128, QX_WORKER_COUNT=4, QX_WORKER_MAX=8 };
 typedef struct qx_compact_workers qx_compact_workers;
 typedef void (*qx_decode_rows)(unsigned type,const uint8_t *raw,unsigned rows,unsigned k,uint16_t *out);
 void qx_compact_decode_rows(unsigned type,const uint8_t *raw,unsigned rows,unsigned k,uint16_t *out);

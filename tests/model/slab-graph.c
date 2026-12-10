@@ -19,7 +19,7 @@ int qx_dsp_decode_f32(unsigned type,const void *src,unsigned count,float *out) {
     memset(out,0,count*sizeof(*out));
     return 0;
 }
-unsigned qx_dsp_row_bytes(unsigned type,unsigned cols) { (void)type; return cols; }
+unsigned qx_dsp_row_bytes(unsigned type,unsigned cols) { return type==8 ? cols/32*34 : cols; }
 size_t qx_dsp_expert_heap_bytes(const qx_dsp_context *ctx) { (void)ctx; return 0; }
 unsigned qx_dsp_workspace_bytes(const qx_dsp_context *ctx) { (void)ctx; return 0; }
 int qx_dsp_compact_expert(qx_dsp_context *ctx,unsigned rows,const uint16_t *input,
@@ -81,7 +81,13 @@ int qx_dsp_q5_head_matmul(qx_dsp_context *ctx,const qx_q5_head_window *window,un
     (void)window; (void)bytes; (void)count; (void)panel; (void)pick;
     return qx_dsp_compact_matmul(ctx,13,m,0,0,input,weights,out);
 }
-int qx_bank_acquire(const qx_bank_span *span,qx_bank_lease *lease) { (void)span; (void)lease; return -7; }
+static const uint8_t *acquire_data;
+int qx_bank_acquire(const qx_bank_span *span,qx_bank_lease *lease) {
+    (void)span;
+    if (!acquire_data) return -7;
+    lease->data=acquire_data; lease->held=1;
+    return 0;
+}
 int qx_bank_release(qx_bank_lease *lease) { lease->held=0; ++releases; return 0; }
 
 typedef struct {
@@ -249,12 +255,36 @@ static void check_next_group_and_order(void) {
     assert(qx_dsp_graph_close(g)==0);
 }
 
+/* A Q8_0 head window arrives as a dense record. A head of another type than Q8_0 or Q5_K fails. */
+static void check_dense_head(void) {
+    enum { ROWS=32, BYTES=ROWS*QG_H/32*34 };
+    static uint8_t weights[BYTES];
+    const unsigned types[]={8,12};
+    for (unsigned t=0;t<2;++t) {
+        graph *g=calloc(1,sizeof(*g));
+        uint8_t packet[sizeof(qx_bank_span)+sizeof(qg_fixed_entry)];
+        qx_bank_span span={.length=BYTES};
+        qg_fixed_entry e={.spec={.key=5*256,.kind=QG_BANK_HEAD,.type={types[t]},.rows=ROWS,.cols=QG_H},.bytes=BYTES};
+        e.dense=(qg_dense_window){QX_DENSE_V1,types[t],ROWS};
+        memcpy(packet,&span,sizeof(span));
+        memcpy(packet+sizeof(span),&e,sizeof(e));
+        uint32_t accepted=0;
+        acquire_data=weights;
+        int rc=fixed_window(NULL,g,(qg_request){.rows=1},packet,sizeof(packet),&accepted);
+        acquire_data=NULL;
+        if (t) assert(rc==-1 && !g->bank[0].data);
+        else assert(!rc && accepted==1 && g->bank[0].data==weights &&
+                    g->bank[0].dense_version==QX_DENSE_V1 && !g->bank[0].head.version);
+    }
+}
+
 int main(void) {
     check_partial_ple();
     check_expert_widths();
     check_yield_with_lease(0);
     check_yield_with_lease(1);
     check_next_group_and_order();
-    puts("PASS slab expert widths, stale resumes, expert yield, lease release, next group, and accumulation order");
+    check_dense_head();
+    puts("PASS slab expert widths, stale resumes, expert yield, lease release, next group, accumulation order, and Q8_0 head");
     return 0;
 }

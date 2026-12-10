@@ -3,6 +3,8 @@
 #include <qurt_thread.h>
 #include <qurt_sem.h>
 #include <qurt_error.h>
+#include <qurt_event.h>
+#include <qurt_hvx.h>
 #pragma weak qurt_thread_create
 #pragma weak qurt_thread_join
 #pragma weak qurt_thread_exit
@@ -12,6 +14,8 @@
 #pragma weak qurt_sem_down
 #pragma weak qurt_sem_add
 #pragma weak qurt_sem_destroy
+#pragma weak qurt_hvx_get_units
+#pragma weak qurt_sysenv_get_max_hw_threads
 
 enum { WORKERS=QX_WORKER_COUNT, MAX_K=2048, STACK_BYTES=32768 };
 struct compact_thread {
@@ -22,14 +26,14 @@ struct compact_thread {
     void *stack;
 };
 struct qx_compact_workers {
-    struct compact_thread threads[WORKERS];
+    struct compact_thread threads[QX_WORKER_MAX];
     qurt_sem_t done;
     uint16_t *buffers,*out,*bank;
     const uint8_t *raw;
     qx_decode_rows decode;
     qx_worker_job job;
     void *arg;
-    unsigned type,rows,k,stride,stopping;
+    unsigned type,rows,k,stride,stopping,count;
 };
 static void pack_dense_tiles(struct compact_thread *w) {
     qx_compact_workers *p=w->pool;
@@ -49,7 +53,7 @@ static void compact_worker_entry(void *arg) {
         qurt_sem_down(&w->wake);
         if (p->stopping) break;
         if (p->job) {
-            p->job(p->arg,w->index,WORKERS);
+            p->job(p->arg,w->index,p->count);
         } else if (p->decode) {
             unsigned begin=p->rows*w->index/WORKERS,end=p->rows*(w->index+1)/WORKERS;
             p->decode(p->type,p->raw+begin*p->stride,end-begin,p->k,p->out+begin*p->k);
@@ -66,11 +70,11 @@ static int compact_workers_close(qx_compact_workers **slot) {
     if (!p) return 0;
     if (!p->stopping) {
         p->stopping=1;
-        for (unsigned i=0;i<WORKERS;++i)
+        for (unsigned i=0;i<QX_WORKER_MAX;++i)
             if (p->threads[i].stack) qurt_sem_up(&p->threads[i].wake);
     }
     int error=0;
-    for (unsigned i=0;i<WORKERS;++i) {
+    for (unsigned i=0;i<QX_WORKER_MAX;++i) {
         struct compact_thread *w=&p->threads[i];
         if (!w->stack) continue;
         int status=0;
@@ -87,6 +91,16 @@ static int compact_workers_close(qx_compact_workers **slot) {
     *slot=NULL;
     return 0;
 }
+/* One worker for each 128-byte HVX context, with one hardware thread left for the caller. */
+static unsigned worker_count(void) {
+    qurt_sysenv_max_hthreads_t threads;
+    unsigned count=0;
+    if (qurt_hvx_get_units && qurt_sysenv_get_max_hw_threads && !qurt_sysenv_get_max_hw_threads(&threads)) {
+        count=((unsigned)qurt_hvx_get_units()>>8)&255u;
+        if (threads.max_hthreads && count>threads.max_hthreads-1) count=threads.max_hthreads-1;
+    }
+    return count<WORKERS ? WORKERS : count>QX_WORKER_MAX ? QX_WORKER_MAX : count;
+}
 static int compact_workers_open(qx_compact_workers **slot) {
     if (!qurt_thread_create || !qurt_thread_join || !qurt_thread_exit || !qurt_thread_get_id ||
         !qurt_thread_get_priority || !qurt_sem_init_val || !qurt_sem_down || !qurt_sem_add ||
@@ -97,11 +111,13 @@ static int compact_workers_open(qx_compact_workers **slot) {
     qurt_sem_init_val(&p->done,0);
     p->buffers=memalign(128,2*QX_WORKER_PANEL*MAX_K*sizeof(uint16_t));
     if (!p->buffers) return AEE_ENOMEMORY;
-    for (unsigned i=0;i<WORKERS;++i) {
+    unsigned count=worker_count();
+    int rc=0;
+    for (unsigned i=0;i<count;++i) {
         struct compact_thread *w=&p->threads[i];
         w->pool=p; w->index=i;
         void *stack=memalign(128,STACK_BYTES);
-        if (!stack) return AEE_ENOMEMORY;
+        if (!stack) { rc=AEE_ENOMEMORY; break; }
         qurt_sem_init_val(&w->wake,0);
         qurt_thread_attr_t attr;
         qurt_thread_attr_init(&attr);
@@ -110,11 +126,15 @@ static int compact_workers_open(qx_compact_workers **slot) {
         qurt_thread_attr_set_stack_size(&attr,STACK_BYTES);
         qurt_thread_attr_set_priority(&attr,qurt_thread_get_priority(qurt_thread_get_id()));
         qurt_thread_attr_set_name(&attr,"qx_iq_decode");
-        int rc=qurt_thread_create(&w->tid,&attr,compact_worker_entry,w);
-        if (rc) { qurt_sem_destroy(&w->wake); free(stack); return rc; }
+        rc=qurt_thread_create(&w->tid,&attr,compact_worker_entry,w);
+        if (rc) { qurt_sem_destroy(&w->wake); free(stack); break; }
         w->stack=stack;
+        p->count=i+1;
     }
-    return 0;
+    FARF(ALWAYS,"QX_V81 cDSP workers=%u of %u hvx_units=0x%x rc=%d",p->count,count,
+         qurt_hvx_get_units?qurt_hvx_get_units():0,rc);
+    /* The FP16 decode paths need QX_WORKER_COUNT threads. Extra threads only widen qx_workers_run. */
+    return p->count<WORKERS ? (rc?rc:AEE_EFAILED) : 0;
 }
 static qx_compact_workers *compact_workers_get(session *s) {
     if (!s->workers && compact_workers_open(&s->workers)) {
@@ -153,8 +173,8 @@ void qx_workers_run(qx_dsp_context *ctx,qx_worker_job job,void *arg) {
     qx_compact_workers *p=qx_workers_for_dense(ctx);
     if (!p) { job(arg,0,1); return; }
     p->job=job; p->arg=arg;
-    for (unsigned i=0;i<WORKERS;++i) qurt_sem_up(&p->threads[i].wake);
-    for (unsigned i=0;i<WORKERS;++i) qurt_sem_down(&p->done);
+    for (unsigned i=0;i<p->count;++i) qurt_sem_up(&p->threads[i].wake);
+    for (unsigned i=0;i<p->count;++i) qurt_sem_down(&p->done);
     p->job=NULL;
 }
 void qx_workers_finish(qx_compact_workers *p) {

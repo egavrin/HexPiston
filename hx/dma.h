@@ -17,6 +17,10 @@ int qx_dma_open(qx_dma *dma);
 int qx_dma_start(qx_dma *dma,const void *source,size_t source_bytes,size_t source_offset,
                  void *vtcm,size_t grant_bytes,size_t vtcm_offset,size_t length);
 int qx_dma_wait(qx_dma *dma,unsigned timeout_us);
+static inline int qx_dma_any_active(const qx_dma *dma,unsigned count) {
+    for (unsigned i=0;i<count;++i) if (dma[i].active) return 1;
+    return 0;
+}
 #ifdef __cplusplus
 }
 #endif

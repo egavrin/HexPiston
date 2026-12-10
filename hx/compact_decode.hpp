@@ -19,6 +19,7 @@ Format format(unsigned type) {
     switch (type) {
     case 0: return {1024,decode_f32};
     case 8: return {8*sizeof(qz_blk_q8_0),qz_decode_q8_0};
+    case 10: return {sizeof(qz_blk_q2_k),qz_decode_q2_k};
     case 12: return {sizeof(qz_blk_q4_k),qz_decode_q4_k};
     case 13: return {sizeof(qz_blk_q5_k),qz_decode_q5_k};
     case 14: return {sizeof(qz_blk_q6_k),qz_decode_q6_k};
@@ -26,6 +27,7 @@ Format format(unsigned type) {
     case 17: return {sizeof(qz_blk_iq2_xs),qz_decode_iq2_xs};
     case 18: return {sizeof(qz_blk_iq3_xxs),qz_decode_iq3_xxs};
     case 19: return {sizeof(qz_blk_iq1_s),qz_decode_iq1_s};
+    case 20: return {8*sizeof(qz_blk_iq4_nl),qz_decode_iq4_nl};
     case 21: return {sizeof(qz_blk_iq3_s),qz_decode_iq3_s};
     case 22: return {sizeof(qz_blk_iq2_s),qz_decode_iq2_s};
     case 23: return {sizeof(qz_blk_iq4_xs),qz_decode_iq4_xs};
