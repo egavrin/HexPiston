@@ -82,3 +82,32 @@ static int mtp_command(graph *g,unsigned op,const qg_request *p,const uint8_t *r
     } else if (op!=QG_VERIFY_COMMIT) return -1;
     s->verifying=s->resident_verified=0;return 0;
 }
+
+static int draft_head_batch(qx_dsp_context *ctx,graph *g,const qg_request *p,const uint8_t *data,size_t bytes,size_t no) {
+    if (!g->mtp || g->mtp->drafting!=4 || !g->mtp->marked || g->mtp->verifying || g->count!=1 ||
+        g->stage_lease.held || no || p->src || p->dst || p->cols || p->id || p->flag ||
+        !p->rows || p->rows>QG_DRAFT_HEAD_WINDOWS || bytes!=p->rows*sizeof(uint32_t) ||
+        p->start!=g->logit_rows || p->start>=QG_VOCAB || p->start%QG_HEAD_ROWS ||
+        p->rows>(QG_VOCAB-1-p->start)/QG_HEAD_ROWS+1 ||
+        p->layer>=QG_DENSE_KEYS || p->layer%256!=p->start/QG_HEAD_ROWS) return -1;
+
+    uint32_t slots[QG_DRAFT_HEAD_WINDOWS];
+    memcpy(slots,data,bytes);
+    for (unsigned i=0;i<p->rows;++i) {
+        unsigned start=p->start+i*QG_HEAD_ROWS, rows=QG_VOCAB-start;
+        if (rows>QG_HEAD_ROWS) rows=QG_HEAD_ROWS;
+        if (slots[i]>=g->window_records) return -1;
+        const compact_bank *b=&g->bank[slots[i]];
+        if (!b->data || b->spec.kind!=QG_BANK_HEAD || b->spec.type[0]!=13 ||
+            b->spec.key!=p->layer+i || b->spec.rows!=rows || b->spec.cols!=QG_H ||
+            b->bytes!=rows*QX_Q5_HEAD_ROW_BYTES) return -1;
+    }
+    for (unsigned i=0;i<p->rows;++i) {
+        compact_bank *b=&g->bank[slots[i]];
+        qg_request tile={.src=MIXED,.dst=RESULT,.start=g->logit_rows,.rows=b->spec.rows,.cols=QG_H,.flag=2};
+        b->used=++g->bank_clock;
+        int rc=matrix(ctx,g,&tile,b->data,b->bytes,13,b->head.version?&b->head:NULL,0);
+        if (rc) { g->poisoned=1;return rc; }
+    }
+    return 0;
+}

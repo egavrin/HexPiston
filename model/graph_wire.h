@@ -17,7 +17,8 @@ enum qg_opcode {
     QG_SLAB_ADVANCE, QG_SLAB_OUTPUT, QG_SLAB_CLOSE,
     QG_MTP_ENABLE, QG_MTP_CELL, QG_MTP_NORM, QG_MTP_MERGE, QG_MTP_END, QG_MTP_MARK,
     QG_MTP_REWIND, QG_VERIFY_MARK, QG_VERIFY_COMMIT, QG_VERIFY_REWIND, QG_FIXED_WINDOW, QG_ROUTED_READY, QG_ROUTED_PUBLISH,
-    QG_VERIFY_START, QG_VERIFY_RESUME, QG_REPLAY_START, QG_REPLAY_RESUME
+    QG_VERIFY_START, QG_VERIFY_RESUME, QG_REPLAY_START, QG_REPLAY_RESUME,
+    QG_DRAFT_HEAD_BATCH=314
 };
 enum { QG_HEAD_ROWS=1024, QG_DENSE_KEYS=911*256, QG_FIXED_SLOTS=2048, QG_ROUTED_SLOTS=512,
        QG_BANKS=QG_FIXED_SLOTS+QG_ROUTED_SLOTS, QG_FIXED_LIMIT=1800u<<20, QG_ROUTED_LIMIT=512u<<20 };
@@ -49,6 +50,10 @@ enum qg_register { HYPER, NORMAL, DOWN, MIX_UP, MIXED, QKV, BETA_ALPHA, KEY, VAL
                    INDEX_Q, INDEX_K, CORE, RESULT, REGISTER_COUNT };
 /* All fields and payloads are native little-endian. Payload starts at byte 32. */
 typedef struct { uint32_t src, dst, start, rows, cols, layer, id, flag; } qg_request;
+/* A draft head batch carries rows fixed slot IDs in weight key order.
+   Start is the first logit row. Layer is the first weight key.
+   All other request fields are zero. */
+enum { QG_DRAFT_HEAD_WINDOWS=16 };
 /* A plan contains only bounded, synchronous graph operations. Weight keys survive slot replacement. */
 enum { QG_PLAN_LIMIT=4096, QG_TOKEN_CACHE=64, QG_PLE_CACHE=512 };
 typedef struct { uint32_t op; qg_request p; } qg_instruction;

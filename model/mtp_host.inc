@@ -22,9 +22,9 @@ static int draft_cell(qx_model *m,uint32_t token,unsigned cell,int chain,uint32_
         TRY(mixture(m));
         TRY(rpc(m,QG_INJECT,(qg_request){0},0,NULL,0));
         TRY(mixer(m,"nextn.hc_head",1));
-        m->next=pick;
-        int rc=projection(m,"output.weight",1,MIXED,RESULT,QG_VOCAB,QG_H);
-        m->next=NULL;if (rc) return rc;
+        const qx_tensor *head=tensor(m,"output.weight",1);
+        if (!head || head->rank!=2 || head->dims[0]!=QG_H || head->dims[1]!=QG_VOCAB) return -1;
+        TRY(compact_matrix(m,head,MIXED,RESULT,QG_VOCAB,QG_H,1,1));
         TRY(rpc(m,QG_ARGMAX,(qg_request){0},0,pick,sizeof(*pick)));
     }
     return rpc(m,QG_MTP_END,(qg_request){.flag=pick && !chain},0,NULL,0);

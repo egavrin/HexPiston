@@ -667,6 +667,7 @@ static int command_impl(qx_dsp_context *ctx,void **state,uint32_t op,const void 
     if (op==QG_FIXED_WINDOW) return no==sizeof(uint32_t)?fixed_window(g,p,data,bytes,output):-1;
     if (op==QG_BEGIN) return no ? -1 : begin(g,&p,data,bytes);
     if (!g->active && op!=QG_COMPACT_DROP && op!=QG_COMPACT_UPLOAD) return -1;
+    if (op==QG_DRAFT_HEAD_BATCH) return draft_head_batch(ctx,g,&p,data,bytes,no);
     if (op==QG_COMPACT_UPLOAD) {
         if (no!=sizeof(uint32_t) || p.flag>1) return -1;
         if (p.flag) return staged_upload(g,p.id,data,bytes,output);
