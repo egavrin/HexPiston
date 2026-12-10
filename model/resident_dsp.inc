@@ -98,6 +98,13 @@ static int step_plan(qx_dsp_context *ctx,graph *g,qg_reply *reply) {
             unsigned e=g->expert_cursor;
             while (e<QG_EXPERTS && !resident_expert_selected(g,e)) ++e;
             g->expert_cursor=e; p.src=e; key=qg_expert_key(p.layer,e); with_bank=1;
+            routed_stage_record *staged=stage_expert(g,key);
+            if (staged) {
+                rc=consume_stage_expert(ctx,g,staged,e);
+                if (rc) return rc;
+                ++g->expert_cursor;
+                continue;
+            }
             if (g->running!=QG_DECODE_START && g->batch && e<QG_EXPERTS &&
                 resident_slot(g,key,p.id)==QG_BANKS)
                 return suspend_expert_group(g,p.layer,reply);
@@ -129,7 +136,7 @@ static int step_plan(qx_dsp_context *ctx,graph *g,qg_reply *reply) {
         if (op==QG_COMPACT_EXPERT && g->batch) g->batch->checked=0;
         g->expert_cursor=0; ++g->pc;
     }
-    if (g->running!=QG_REPLAY_START && g->logit_rows!=QG_VOCAB) return -1;
+    if (g->stage_lease.held || (g->running!=QG_REPLAY_START && g->logit_rows!=QG_VOCAB)) return -1;
     qg_request end={0};
     int rc=command_impl(ctx,&state,QG_END,&end,sizeof(end),NULL,0);
     if (rc) return rc;
@@ -207,6 +214,7 @@ static int decode_command(qx_dsp_context *ctx,graph *g,unsigned op,qg_request p,
     g->wait.kind=0;
     int rc=step_plan(ctx,g,reply);
     if (rc) g->poisoned=1;
+    else if (g->stage_lease.held) reply->pc|=QG_REPLY_STAGE_HELD;
     return rc;
 }
 int qx_dsp_graph_command(qx_dsp_context *ctx,void **state,uint32_t op,const void *input,size_t ni,void *output,size_t no) {

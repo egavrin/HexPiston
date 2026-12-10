@@ -11,6 +11,8 @@
 #include <time.h>
 
 typedef struct { unsigned key, bytes, group; } host_bank;
+typedef struct routed_pool routed_pool;
+static void close_routed_pool(qx_model *m);
 typedef struct { const qx_tensor *tensor; uint64_t offset; unsigned bytes; } fixed_source;
 typedef struct {
     qg_bank_spec spec;
@@ -33,7 +35,9 @@ struct qx_model {
     unsigned fixed_prepared;
     fixed_catalog *catalog;
     qx_hmx_bank *windows[QG_WINDOWS], *route_stage;
-    int stage_disabled,mtp_map_staging;
+    int stage_disabled,mtp_map_staging,route_stage_pending;
+    routed_pool *readers;
+    int readers_disabled;
     uint32_t mtp_ids[QG_CONTEXT];
     qg_instruction *plan;
     unsigned param_ordinals[911][4];
@@ -139,7 +143,7 @@ static int evict(qx_model *m,unsigned scope) {
     return 0;
 }
 static int stage_fits(qx_model *m,unsigned bytes) {
-    return m->stats.fixed_windows && m->stats.fixed_windows<QG_WINDOWS &&
+    return !m->route_stage_pending && m->stats.fixed_windows && m->stats.fixed_windows<QG_WINDOWS &&
         m->stats.fixed_window_extent+4096+QG_ROUTED_STAGE<=UINT64_C(1792)*1024*1024 && bytes<=QG_ROUTED_STAGE;
 }
 static int begin_stage(qx_model *m,void **base) {
@@ -153,6 +157,7 @@ static int begin_stage(qx_model *m,void **base) {
     return qx_hmx_bank_begin(m->route_stage,base);
 }
 static int disable_stage(qx_model *m) {
+    if (m->route_stage_pending) return -1;
     if (m->route_stage) {
         TRY(qx_hmx_bank_close(&m->route_stage));
         --m->stats.weight_maps_live;m->stats.mapped_live_bytes-=QG_ROUTED_STAGE+4096;
@@ -466,6 +471,7 @@ int qx_model_open(qx_model **out,qx_weights *trunk,qx_weights *ple,qx_hmx *hmx,u
 int qx_model_close(qx_model *m) {
     if (!m) return 0;
     m->failed=1;
+    close_routed_pool(m);
     TRY(qx_hmx_reset(m->hmx));
     TRY(qx_hmx_bank_close(&m->route_stage));
     for (unsigned i=0;i<QG_WINDOWS;++i) TRY(qx_hmx_bank_close(&m->windows[i]));

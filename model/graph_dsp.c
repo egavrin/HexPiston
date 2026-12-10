@@ -75,9 +75,15 @@ typedef struct {
 } mtp_state;
 enum { QG_MTP_RESIDENT_ROWS=QX_OPPO_MTP_WIDTH+1 };
 typedef struct {
+    qg_bank_spec spec;
+    const uint8_t *data;
+} routed_stage_record;
+typedef struct {
     float ready[QG_TOP+1][QG_H];
     uint16_t input[QG_H];
     unsigned checked,ready_called,ready_mask,filled,group_end;
+    routed_stage_record stage[QG_TOP];
+    unsigned stage_remaining;
 } routed_batch;
 typedef struct {
     uint32_t limit, pos, count, previous[2], first, last;

@@ -130,6 +130,8 @@ void decode_row(Format f,const uint8_t *raw,unsigned k,uint16_t *out) {
         if (f.decode==qz_decode_q5_k && decode_q5_half(raw,out+i)) continue;
         if (f.decode==qz_decode_iq2_xxs && decode_iq_half<true>(raw,out+i)) continue;
         if (f.decode==qz_decode_iq3_s && decode_iq_half<false>(raw,out+i)) continue;
+        if (f.decode==qz_decode_iq1_m && decode_iq1_m_half(raw,out+i)) continue;
+        if (f.decode==qz_decode_iq2_xs && decode_iq2_xs_half(raw,out+i)) continue;
         f.decode(raw,block,256);
         for (unsigned j=0;j<256;j+=32) pack_half(block+j,out+i+j);
     }

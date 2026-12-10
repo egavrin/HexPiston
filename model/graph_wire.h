@@ -61,10 +61,14 @@ typedef struct { uint32_t op; qg_request p; } qg_instruction;
    Verify and replay append the expert execution count. Replay returns zero IDs. */
 enum { QG_TIME_HEAD,QG_TIME_DENSE,QG_TIME_MOE,QG_TIME_GDN,QG_TIME_QSA,QG_TIME_COUNT };
 enum { QG_DONE, QG_NEED_TOKEN, QG_NEED_PLE, QG_NEED_BANK, QG_YIELD, QG_NEED_EXPERTS };
+/* A reply PC carries this bit while the DSP holds the routed stage lease. */
+enum { QG_REPLY_READY=QG_TOP, QG_REPLY_STAGE_HELD=1u<<15 };
+enum { QG_PUBLISH_INLINE=0, QG_PUBLISH_SHARED=2 };
 typedef struct {
     uint32_t kind, ticket, count, pc, value[16];
 } qg_reply;
-/* A publish packet holds repeated [uint32 bytes, qg_bank_spec, raw bytes]. */
+/* Inline publish packets and shared spans contain repeated [uint32 bytes, qg_bank_spec, raw bytes].
+   A shared acknowledgment uses QG_BANKS for each accepted record. */
 typedef struct {
     uint32_t dropped,count,slot[QG_TOP];
     struct { uint32_t slot,key; } drop[QG_ROUTED_SLOTS];
