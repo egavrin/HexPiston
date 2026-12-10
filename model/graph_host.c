@@ -232,22 +232,48 @@ static int upload(qx_model *m,qg_bank_spec spec,unsigned raw_bytes,unsigned *slo
     return 0;
 }
 
-static int compact_matrix(qx_model *m,const qx_tensor *t,unsigned src,unsigned dst,unsigned rows,unsigned cols,int head) {
+static int compact_matrix(qx_model *m,const qx_tensor *t,unsigned src,unsigned dst,unsigned rows,unsigned cols,
+                          int head,int draft_head) {
     if (!t->row_bytes || t->ordinal>=911) return -1;
     unsigned cap=((QX_HMX_SLOT_BYTES-sizeof(qg_request)-sizeof(qg_bank_spec))/t->row_bytes)/32*32;
     if (head && cap>QG_HEAD_ROWS) cap=QG_HEAD_ROWS;
     if (!cap || (rows-1)/cap>=256) return -1;
-    for (unsigned start=0;start<rows;start+=cap) {
+    unsigned batch_end=0;
+    for (unsigned start=0;start<rows;) {
         unsigned n=rows-start<cap?rows-start:cap, key=t->ordinal*256+start/cap;
+        if (draft_head && t->type==13 && t->row_bytes==QX_Q5_HEAD_ROW_BYTES &&
+            cap==QG_HEAD_ROWS && m->stats.fixed_records && start==batch_end) {
+            unsigned count=(rows-1-start)/cap+1;
+            if (count>QG_DRAFT_HEAD_WINDOWS) count=QG_DRAFT_HEAD_WINDOWS;
+            /* A missing mapping sends this full group through the legacy path. */
+            batch_end=start+count*cap;
+            uint32_t *slots=payload(m);
+            unsigned i=0;
+            for (;i<count;++i) {
+                unsigned slot=find_bank(m,key+i),remaining=rows-start-i*cap;
+                unsigned bytes=(remaining<cap?remaining:cap)*t->row_bytes;
+                if (slot>=m->stats.fixed_records || m->bank[slot].bytes!=bytes) break;
+                slots[i]=slot;
+            }
+            if (i==count) {
+                TRY(rpc(m,QG_DRAFT_HEAD_BATCH,(qg_request){.layer=key,.start=start,.rows=count},
+                        count*sizeof(*slots),NULL,0));
+                m->stats.compact_head_windows+=count;
+                start=batch_end;
+                continue;
+            }
+        }
         unsigned bytes=n*t->row_bytes,slot=find_bank(m,key);
         if (slot==QG_BANKS) {
             qg_bank_spec spec={.key=key,.kind=head?QG_BANK_HEAD:QG_BANK_MATRIX,.type={t->type},.rows=n,.cols=cols};
             TRY(compact_read(m,m->trunk,t,(uint64_t)start*t->row_bytes,0,bank_data(m),bytes));
             TRY(upload(m,spec,bytes,&slot));
         }
-        qg_request p={.id=slot,.layer=key,.src=src,.dst=dst,.start=start,.rows=n,.cols=cols,.flag=head && m->next?2:0};
+        qg_request p={.id=slot,.layer=key,.src=src,.dst=dst,.start=start,.rows=n,.cols=cols,
+                      .flag=head && (m->next || draft_head)?2:0};
         TRY(rpc(m,QG_COMPACT_MATRIX,p,0,NULL,0));
         if (head) ++m->stats.compact_head_windows;
+        start+=cap;
     }
     return 0;
 }
@@ -311,7 +337,7 @@ static int projection(qx_model *m,const char *name,int global,unsigned src,unsig
                       unsigned rows,unsigned cols) {
     const qx_tensor *t=tensor(m,name,global);
     if (!t || t->rank!=2 || t->dims[0]!=cols || t->dims[1]!=rows) return -1;
-    return compact_matrix(m,t,src,dst,rows,cols,global && rows==QG_VOCAB);
+    return compact_matrix(m,t,src,dst,rows,cols,global && rows==QG_VOCAB,0);
 }
 
 typedef struct { const char *name; unsigned rows,cols; } part;
