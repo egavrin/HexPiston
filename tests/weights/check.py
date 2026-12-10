@@ -129,7 +129,7 @@ def check(lib, tmp):
     buf = C.create_string_buffer(2)
     assert meta_read(h, key, size.value - 2, buf, 2) == 0 and buf.raw == b"cd"
     assert meta_read(h, key, size.value - 1, buf, 2)
-    assert verify(h, 0, err, len(err)) and verify(h, 1, err, len(err))
+    assert all(verify(h, role, err, len(err)) for role in range(6))
     close(h2)
     close(h)
     # Cases cover truncation, hostile lengths, offset overlap, invalid type, width, rank and alignment.
@@ -146,7 +146,43 @@ def check(lib, tmp):
     for sample in invalid:
         path.write_bytes(sample)
         assert open_path() != 0 and not h and err.value
-    return {"types": len(blocks), "rejected_inputs": len(invalid), "fixture_sha256": hashlib.sha256(data).hexdigest()}
+    return {"types": len(blocks), "rejected_inputs": len(invalid), "fixture_sha256": hashlib.sha256(data).hexdigest(),
+            "rejected_split_sets": check_split(lib, tmp)}
+
+def check_split(lib, tmp):
+    open_split = bind(lib, "open_split", [C.POINTER(S), N, C.POINTER(P), P, N])
+    find_split = bind(lib, "find_split", [C.POINTER(P), N, S, C.POINTER(P)], C.POINTER(Tensor))
+    close = bind(lib, "close", [P], None)
+    def shard(no, count, total, tensors, no_type=2):
+        meta = (string(b"split.no") + pack("I", no_type) + (pack("H", no) if no_type == 2 else pack("I", no)) +
+                string(b"split.count") + pack("IH", 2, count) + string(b"split.tensors.count") + pack("Ii", 5, total))
+        return fixture([(name, [1], 0, pack("f", value)) for name, value in tensors], meta, 3)
+    good = [shard(0, 3, 3, []), shard(1, 3, 3, [(b"a", 1), (b"b", 2)]), shard(2, 3, 3, [(b"c", 3)])]
+    def attempt(samples):
+        paths = []
+        for i, data in enumerate(samples):
+            path = tmp / f"split-{i}.gguf"
+            path.write_bytes(data)
+            paths.append(os.fsencode(path))
+        handles, err = (P * len(paths))(), C.create_string_buffer(256)
+        rc = open_split((S * len(paths))(*paths), len(paths), handles, err, len(err))
+        assert rc == 0 or (not any(handles) and err.value)
+        return rc, handles
+    rc, shards = attempt(good)
+    assert rc == 0
+    owner = P()
+    for name, index, value in ((b"a", 1, 1), (b"b", 1, 2), (b"c", 2, 3)):
+        t = find_split(shards, 3, name, C.byref(owner))
+        assert t and owner.value == shards[index] and t.contents.bytes == 4
+    assert not find_split(shards, 3, b"missing", C.byref(owner)) and not find_split(shards, 1, b"a", None)
+    for h in shards:
+        close(h)
+    bad = [good[:2], [good[1], good[0], good[2]], good[:2] + [shard(2, 3, 4, [(b"c", 3)])],
+           good[:2] + [shard(2, 3, 3, [(b"a", 3)])], good[:2] + [shard(2, 3, 3, [(b"c", 3)], no_type=4)],
+           good[:2] + [shard(2, 3, 2, [])]]
+    for samples in bad:
+        assert attempt(samples)[0] != 0
+    return len(bad)
 
 def main():
     with tempfile.TemporaryDirectory() as name:

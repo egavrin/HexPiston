@@ -809,7 +809,7 @@ static int slab_expert_panel(qx_dsp_context *ctx,unsigned m,int shared,const uin
                              const uint8_t *weights,const uint32_t types[3],float *y,qx_expert_dma_counts *counts) {
     if (!ctx || !m || m>WIDTH || !x || !weights || !types || !y) return AEE_EBADPARM;
     int packed=shared ? m==WIDTH && types[0]==8 && types[1]==8 && types[2]==8 :
-                        m>=4 && m<WIDTH && types[0]==16 && types[1]==16 && types[2]==21;
+                        m>=4 && m<WIDTH && qx_dsp_routed_tile_types(types);
     int previous=ctx->expert_pipeline_mode;
     if (packed) ctx->expert_pipeline_mode=QX_EXPERT_FORCE;
     int rc=counts ? qx_dsp_staged_expert(ctx,m,x,weights,types,y,counts) :

@@ -148,7 +148,7 @@ qx_compact_workers *qx_workers_for_matrix(qx_dsp_context *ctx,unsigned type,unsi
     session *s=ctx->worker_owner;
     int packed=ctx->expert_banks && n%QX_WORKER_PANEL==0;
     if (!s || s->workers_disabled || n<512 || (k!=512 && k!=2048) || ctx->worker_probe<0) return NULL;
-    if (!packed && ((type!=16 && type!=21) || (m!=32 && !ctx->worker_probe))) return NULL;
+    if (!packed && ((type!=16 && type!=21 && type!=10 && type!=12) || (m!=32 && !ctx->worker_probe))) return NULL;
     qx_compact_workers *p=compact_workers_get(s);
     if (p) ctx->workers_used=WORKERS;
     return p;

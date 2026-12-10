@@ -16,7 +16,8 @@ typedef struct {
 
 /* Open verifies the pinned trunk, format header and exact pack length.
    Keep the trunk handle and both immutable files alive until close.
-   The reader reconstructs the layout from the verified original GGUF descriptors.
+   The reader takes the shared layout from the verified trunk descriptors and the routed
+   layout from the build-B formats that the header pins. Open does not read build B.
    The offline check command compares packed contents against the source. */
 int qx_pack_open(const char *path, const qx_weights *trunk, qx_pack **out, char *error, size_t capacity);
 void qx_pack_close(qx_pack *pack);

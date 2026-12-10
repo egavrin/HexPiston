@@ -207,6 +207,9 @@ static void check_expert_widths(void) {
     assert(slab_expert_width(63,QG_EXPERTS,shared)==32 && slab_expert_width(64,QG_EXPERTS,shared)==64);
     assert(slab_expert_width(128,QG_EXPERTS,shared)==64 && slab_expert_width(64,0,shared)==32);
     assert(slab_expert_width(65,QG_EXPERTS,routed)==32);
+    const uint32_t q2k[]={10,10,12},mixed[]={10,10,21};
+    assert(slab_expert_width(33,0,q2k)==33 && slab_expert_width(63,0,q2k)==63 && slab_expert_width(64,0,q2k)==32);
+    assert(slab_expert_width(33,0,mixed)==32 && slab_expert_width(33,QG_EXPERTS,q2k)==32);
 }
 
 static void check_next_group_and_order(void) {

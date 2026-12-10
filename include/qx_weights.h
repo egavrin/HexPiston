@@ -9,7 +9,8 @@ extern "C" {
 #endif
 
 typedef struct qx_weights qx_weights;
-typedef enum { QX_TRUNK = 0, QX_PLE = 1 } qx_weight_role;
+/* QX_ROUTED_1..3 are the build-B Q2_K shards that supply routed experts to the expert pack. */
+typedef enum { QX_TRUNK = 0, QX_PLE = 1, QX_ROUTED_1 = 2, QX_ROUTED_2 = 3, QX_ROUTED_3 = 4 } qx_weight_role;
 typedef struct {
     uint64_t io_bytes, io_us, decode_us;
 } qx_weight_stats;
@@ -36,6 +37,12 @@ void qx_weights_stats(const qx_weights *file, qx_weight_stats *stats);
 size_t qx_weights_count(const qx_weights *file);
 const qx_tensor *qx_weights_at(const qx_weights *file, size_t ordinal);
 const qx_tensor *qx_weights_find(const qx_weights *file, const char *name);
+/* Open a GGUF split set in shard order. Each shard must carry split.no, split.count and
+   split.tensors.count, and the shards must hold that many distinct tensors in total. */
+int qx_weights_open_split(const char *const paths[], size_t count, qx_weights *out[], char *error, size_t error_capacity);
+/* Search the shards in order. On success, owner receives the shard that holds the tensor. */
+const qx_tensor *qx_weights_find_split(const qx_weights *const shards[], size_t count, const char *name,
+                                       const qx_weights **owner);
 
 /* Byte ranges are relative to the tensor. Metadata ranges contain the GGUF-encoded value,
    including length fields for strings and element type/count fields for arrays. */

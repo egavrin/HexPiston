@@ -81,8 +81,17 @@ struct Pin {
 
 constexpr Pin pins[] = {
     {13386391840, "d7d93422aa6c6dc9b98aec2e641f4d623c01345e51a7252056694c794e09af11"},
-    {21760487616, "537fac733dd303202d4d13e517fd27eb0726b4e6452a45ae6540fa5db067ba0e"}
+    {21760487616, "537fac733dd303202d4d13e517fd27eb0726b4e6452a45ae6540fa5db067ba0e"},
+    {10948256, "6461af7b5ba3b888925e85cfbd15834705e30e69234c528963170b1ee051efd1"},
+    {23459811904, "71b83f6501e5356adffa7ae5c4dbb485018e2c47b9c1784b44d903cc31af174f"},
+    {4393913760, "92caba995e51efe9f9ccca4752f14d4cf753d893e7ed57d5d171483f66a86f8f"}
 };
+
+constexpr uint64_t largest_pin() {
+    uint64_t bytes = 0;
+    for (const auto &pin : pins) bytes = std::max(bytes, pin.bytes);
+    return bytes;
+}
 
 void require(bool ok, const char *reason) {
     if (!ok) throw std::runtime_error(reason);
@@ -193,7 +202,8 @@ void scan(qx_weights &file) {
     require(header.scalar<uint32_t>() == 0x46554747 && header.scalar<uint32_t>() == 3, "expected GGUFv3");
     uint64_t count = header.scalar<uint64_t>();
     uint64_t keys = header.scalar<uint64_t>();
-    require(count && count <= 4096 && keys <= 4096, "invalid GGUF entry count");
+    // The first shard of a split set holds metadata only.
+    require(count <= 4096 && keys <= 4096, "invalid GGUF entry count");
     uint32_t alignment = 32;
     for (uint64_t i = 0; i < keys; ++i) {
         auto key = header.name();
@@ -328,7 +338,7 @@ int qx_weights_open(const char *path, qx_weights **out, char *error, size_t capa
         file->fd = open(path, O_RDONLY | O_CLOEXEC);
         require(file->fd >= 0, "cannot open GGUF file");
         file->size = file_size(file->fd);
-        require(file->size <= pins[QX_PLE].bytes, "GGUF file exceeds pinned size limit");
+        require(file->size <= largest_pin(), "GGUF file exceeds pinned size limit");
         scan(*file);
         *out = file.release();
         return 0;
@@ -339,7 +349,7 @@ int qx_weights_open(const char *path, qx_weights **out, char *error, size_t capa
 
 int qx_weights_verify(const qx_weights *file, qx_weight_role role, char *error, size_t capacity) {
     try {
-        require(file && (role == QX_TRUNK || role == QX_PLE), "invalid model role or handle");
+        require(file && role >= QX_TRUNK && role <= QX_ROUTED_3, "invalid model role or handle");
         const auto &pin = pins[role];
         require(file->size == pin.bytes && file_size(file->fd) == pin.bytes, "pinned size mismatch");
         if (file->verified_role.load() == role) return 0;
@@ -388,6 +398,50 @@ const qx_tensor *qx_weights_find(const qx_weights *file, const char *name) {
     if (!file || !name) return nullptr;
     auto it = file->names.find(name);
     return it == file->names.end() ? nullptr : &file->tensors[it->second];
+}
+
+static uint64_t split_value(const qx_weights &file, const char *key, uint32_t type, size_t bytes) {
+    auto it = file.metadata.find(key);
+    require(it != file.metadata.end() && it->second.type == type && it->second.bytes == bytes,
+            "missing or invalid GGUF split metadata");
+    uint64_t value = 0;
+    require(read_at(file.fd, it->second.offset, &value, bytes), "GGUF split metadata read failed");
+    return value;
+}
+
+int qx_weights_open_split(const char *const paths[], size_t count, qx_weights *out[], char *error, size_t capacity) {
+    if (!paths || !out || !count) return failure(error, capacity, "invalid GGUF split set");
+    std::fill_n(out, count, nullptr);
+    try {
+        uint64_t tensors = 0, expected = 0;
+        for (size_t i = 0; i < count; ++i) {
+            if (qx_weights_open(paths[i], &out[i], error, capacity)) throw std::runtime_error(error ? error : "");
+            const qx_weights &file = *out[i];
+            require(split_value(file, "split.no", 2, 2) == i && split_value(file, "split.count", 2, 2) == count,
+                    "GGUF split number or count mismatch");
+            uint64_t total = split_value(file, "split.tensors.count", 5, 4);
+            require(!i || total == expected, "GGUF split tensor count mismatch");
+            expected = total;
+            for (const auto &t : file.tensors)
+                require(!qx_weights_find_split(out, i, t.name, nullptr), "duplicate tensor across GGUF shards");
+            tensors += file.tensors.size();
+        }
+        require(tensors == expected, "GGUF split tensor count mismatch");
+        return 0;
+    } catch (const std::exception &e) {
+        for (size_t i = 0; i < count; ++i) qx_weights_close(out[i]), out[i] = nullptr;
+        return failure(error, capacity, e.what());
+    }
+}
+
+const qx_tensor *qx_weights_find_split(const qx_weights *const shards[], size_t count, const char *name,
+                                       const qx_weights **owner) {
+    for (size_t i = 0; shards && i < count; ++i)
+        if (const qx_tensor *t = qx_weights_find(shards[i], name)) {
+            if (owner) *owner = shards[i];
+            return t;
+        }
+    return nullptr;
 }
 
 int qx_weights_raw(const qx_weights *file, const qx_tensor *t, uint64_t offset, void *out, size_t bytes) {

@@ -78,6 +78,10 @@ typedef struct { unsigned panels,handoffs; } qx_expert_dma_counts;
 /* The caller holds a mapped bank lease until this call and its DMA transfers finish. */
 int qx_dsp_staged_expert(qx_dsp_context *ctx,unsigned m,const uint16_t *x,
                          const uint8_t *weights,const uint32_t types[3],float *y,qx_expert_dma_counts *counts);
+/* Routed experts of build A (IQ2_XXS, IQ2_XXS, IQ3_S) or build B (Q2_K, Q2_K, Q4_K) stream through worker tiles. */
+static inline int qx_dsp_routed_tile_types(const uint32_t types[3]) {
+    return (types[0]==16 && types[1]==16 && types[2]==21) || (types[0]==10 && types[1]==10 && types[2]==12);
+}
 /* Pass counts when the slab holds a mapped bank lease and can use staged DMA.
    For a qualified wide batch, wide_tiles counts the weight tiles prepared once for both panels. */
 int qx_dsp_slab_expert(qx_dsp_context *ctx,unsigned m,int shared,const uint16_t *x,

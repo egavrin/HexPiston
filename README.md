@@ -13,6 +13,14 @@ Use revision `5ad37d0645bfce69cab202c1077fad1243e25bed` of `ISTA-DASLab/Qwen4-35
 | `Qwen4-35B-A3B-GSQ-RCO-IQ2_S-00001-of-00002.gguf` | 13,386,391,840 | `d7d93422aa6c6dc9b98aec2e641f4d623c01345e51a7252056694c794e09af11` |
 | `ngram/Qwen4-35B-A3B-ngram-Q8_0.gguf` | 21,760,487,616 | `537fac733dd303202d4d13e517fd27eb0726b4e6452a45ae6540fa5db067ba0e` |
 
+The routed experts come from the Q2_K split set of `ggml-org/Qwen4-35B-A3B-GGUF`: Q2_K gate and up, Q4_K down. The trunk supplies all other weights, including the Q8_0 shared expert. Only `qx-pack` reads these shards. The runtime reads the expert pack, which pins all four source files in its header.
+
+| File in the Q2_K release | Bytes | SHA-256 |
+|---|---:|---|
+| `Qwen4-35B-A3B-Q2_K-00001-of-00003.gguf` | 10,948,256 | `6461af7b5ba3b888925e85cfbd15834705e30e69234c528963170b1ee051efd1` |
+| `Qwen4-35B-A3B-Q2_K-00002-of-00003.gguf` | 23,459,811,904 | `71b83f6501e5356adffa7ae5c4dbb485018e2c47b9c1784b44d903cc31af174f` |
+| `Qwen4-35B-A3B-Q2_K-00003-of-00003.gguf` | 4,393,913,760 | `92caba995e51efe9f9ccca4752f14d4cf753d893e7ed57d5d171483f66a86f8f` |
+
 ## Build the expert target
 
 Use Bash on macOS or Linux, Android NDK r28c (`28.2.13676358`), and Docker with the `linux/amd64` image `ubuntu:24.04`. The host compiler targets Android API 31. The DSP compiler targets v81 with 128-byte HVX and HMX.
@@ -89,7 +97,7 @@ The full build uses ARM64 Android API 31 and cDSP v81. It fixes context at 4,096
 
 After prefill installs the resident cDSP plan, the plan verifies two or three rows with the full Q5_K head. If verification accepts only a prefix, the plan replays that prefix. If the output or context limit leaves one row, the runtime uses ordinary decode.
 
-Place both GGUF files and the expert pack in `/data/local/tmp/qwen4-hexagon-weights/`. Use `qx-run` and its DSP module from the same build. Before timing, run `qx-run verify` to check the pinned GGUF hashes and `qx-pack check` to compare pack records with the trunk.
+Place both GGUF files and the expert pack in `/data/local/tmp/qwen4-hexagon-weights/`. Use `qx-run` and its DSP module from the same build. Before timing, run `qx-run verify` to check the pinned GGUF hashes. Run `qx-pack check` while the Q2_K shards are present: it compares pack records with the trunk and the shards.
 
 ```sh
 adir=/data/local/tmp/qwen4-hexagon-runtime
@@ -100,9 +108,8 @@ adb -t "$ANDROID_TRANSPORT_ID" shell 'cd /data/local/tmp/qwen4-hexagon-runtime &
     w=/data/local/tmp/qwen4-hexagon-weights &&
     trunk="$w/Qwen4-35B-A3B-GSQ-RCO-IQ2_S-00001-of-00002.gguf" &&
     ple="$w/Qwen4-35B-A3B-ngram-Q8_0.gguf" &&
-    pack="$w/Qwen4-35B-A3B-GSQ-RCO-experts.qxpack" &&
+    pack="$w/Qwen4-35B-A3B-hybrid-experts.qxpack" &&
     ./qx-run verify "$trunk" "$ple" > verified-shards.log &&
-    ./qx-pack check "$trunk" "$pack" > verified-pack.log &&
     ADSP_LIBRARY_PATH=$PWD QX_EXPERT_PACK="$pack" \
         ./qx-run generate "$trunk" "$ple" tiktoken.model 4096 32 8 "The capital of France is"'
 ```
@@ -113,11 +120,11 @@ The final arguments specify the required context and panel values, maximum new t
 QX_EXPERT_PACK=VERIFIED_PACK qx-run benchmark VERIFIED_TRUNK VERIFIED_PLE TIKTOKEN_MODEL 4096 32 33 RAW_TEXT
 ```
 
-`qx-pack build VERIFIED_TRUNK EXPERT_PACK` writes lossless expert records. Both production commands require `QX_EXPERT_PACK` and use the original GGUF trunk and Q8_0 Engram shard.
+`qx-pack build TRUNK Q2K_SHARD1 Q2K_SHARD2 Q2K_SHARD3 EXPERT_PACK` verifies all four pins and writes lossless expert records: routed records from the Q2_K shards and shared records from the trunk. `qx-pack check` takes the same arguments. With Q8_0 shared experts, the pack is 13,219,926,016 bytes. After the check, the Q2_K shards are not needed. Both production commands require `QX_EXPERT_PACK` and use the original GGUF trunk and Q8_0 Engram shard.
 
 ### Integer decode path
 
-A matrix command with one to three activation rows does not use HMX for these weights: the Q5_K vocabulary head, versioned Q8_0 and IQ4_XS matrices, and raw Q4_K, Q5_K, Q6_K, IQ2_XXS, IQ2_S, F32 and BF16 matrices. This includes the expert projections with these types. The quantized kernels multiply the weight codes by two 8-bit passes of each activation row. The F32 and BF16 kernel uses float32 dot products. Each kernel reads the weights one time for all rows, on the worker threads. The output is not bit-equal to the HMX path. For the quantized weights, a non-finite activation row uses the HMX path.
+A matrix command with one to three activation rows does not use HMX for these weights: the Q5_K vocabulary head, versioned Q8_0 and IQ4_XS matrices, and raw Q2_K, Q4_K, Q5_K, Q6_K, IQ2_XXS, IQ2_S, F32 and BF16 matrices. This includes the expert projections with these types. The quantized kernels multiply the weight codes by two 8-bit passes of each activation row. The F32 and BF16 kernel uses float32 dot products. Each kernel reads the weights one time for all rows, on the worker threads. The output is not bit-equal to the HMX path. For the quantized weights, a non-finite activation row uses the HMX path.
 
 `tests/model/q5-head-int.sh`, `tests/model/dense-int.sh`, `tests/model/k-int.sh`, `tests/model/iq2-int.sh`, and `tests/model/float-dot.sh` check the kernels in the v81 simulator. They need `QX_TOOLS_ROOT` and Docker.
 

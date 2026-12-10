@@ -10,10 +10,14 @@
 #include <sys/uio.h>
 #include <unistd.h>
 
-// Version 1 has a canonical header. Each layer stores 256 routed records and its shared record.
+// Version 2 has a canonical header. Each layer stores 256 routed records and its shared record.
+// The header pins the trunk, then build-B shards 1 to 3, which supply the routed records.
 const std::array<unsigned char, qxp_alignment> qxp_header = [] {
     std::array<unsigned char, qxp_alignment> bytes{};
-    constexpr char id[] = "QX-EXPERT-PACK-v1\nd7d93422aa6c6dc9b98aec2e641f4d623c01345e51a7252056694c794e09af11\n";
+    constexpr char id[] = "QX-EXPERT-PACK-v2\nd7d93422aa6c6dc9b98aec2e641f4d623c01345e51a7252056694c794e09af11\n"
+                          "6461af7b5ba3b888925e85cfbd15834705e30e69234c528963170b1ee051efd1\n"
+                          "71b83f6501e5356adffa7ae5c4dbb485018e2c47b9c1784b44d903cc31af174f\n"
+                          "92caba995e51efe9f9ccca4752f14d4cf753d893e7ed57d5d171483f66a86f8f\n";
     memcpy(bytes.data(),id,sizeof(id));
     return bytes;
 }();
@@ -28,6 +32,14 @@ void verify(const qx_weights *trunk) {
     char error[128];
     if (qx_weights_verify(trunk,QX_TRUNK,error,sizeof(error))) throw std::runtime_error(error);
 }
+}
+void verify_routed(const qx_weights *const routed[qxp_routed_shards]) {
+    char error[128];
+    for (unsigned i=0;i<qxp_routed_shards;++i)
+        if (qx_weights_verify(routed[i],qx_weight_role(QX_ROUTED_1+i),error,sizeof(error)))
+            throw std::runtime_error("build-B shard "+std::to_string(i+1)+": "+error);
+}
+namespace {
 bool read_all(int fd,uint64_t offset,void *out,size_t bytes) {
     auto *dst = static_cast<unsigned char *>(out);
     while (bytes) {
@@ -69,24 +81,38 @@ struct Temporary {
 };
 }
 
+namespace {
+// The pinned build-B shards hold Q2_K gate and up and Q4_K down projections in every layer.
+constexpr uint32_t routed_type[3]={10,10,12}, routed_row_bytes[3]={672,672,288};
+const qx_tensor *expert_tensor(const qx_weights *const files[],size_t count,unsigned layer,unsigned i,
+                               bool shared,const qx_weights **owner) {
+    const char *names[]={"gate","up","down"};
+    char name[96];
+    snprintf(name,sizeof(name),"blk.%u.ffn_%s_%s.weight",layer,names[i],shared?"shexp":"exps");
+    auto *t=qx_weights_find_split(files,count,name,owner);
+    uint32_t cols=i==2?512:2048, rows=i==2?2048:512;
+    require(t && t->rank==(shared?2u:3u) && t->dims[0]==cols && t->dims[1]==rows &&
+            t->dims[2]==(shared?1u:qxp_shared) && t->dims[3]==1,"unexpected expert shape");
+    return t;
+}
+}
+
 qx_pack::~qx_pack() { if (fd>=0) close(fd); }
 void qx_pack::init(const qx_weights *trunk) {
     size=qxp_header.size();
-    const char *names[]={"gate","up","down"};
     for (unsigned l=0;l<qxp_layers;++l) for (unsigned shared=0;shared<2;++shared) {
         auto &g=groups[l][shared];
         g.first.offset=size;
         for (unsigned i=0;i<3;++i) {
-            char name[96];
-            snprintf(name,sizeof(name),"blk.%u.ffn_%s_%s.weight",l,names[i],shared?"shexp":"exps");
-            auto *t=qx_weights_find(trunk,name);
             uint32_t cols=i==2?512:2048, rows=i==2?2048:512;
-            require(t && t->rank==(shared?2u:3u) && t->dims[0]==cols && t->dims[1]==rows &&
-                    t->dims[2]==(shared?1u:qxp_shared) && t->dims[3]==1,"unexpected expert shape");
-            uint64_t bytes=t->bytes/t->dims[2];
-            require(bytes && bytes<=UINT32_MAX-g.first.bytes && t->row_bytes==bytes/rows,"invalid expert extent");
-            g.tensor[i]=t;
-            g.first.projection[i]={uint32_t(g.first.bytes),uint32_t(bytes),t->type,rows,cols,uint32_t(t->row_bytes)};
+            uint64_t type=routed_type[i],row_bytes=routed_row_bytes[i];
+            if (shared) {
+                auto *t=expert_tensor(&trunk,1,l,i,true,nullptr);
+                g.tensor[i]=t; g.file[i]=trunk; type=t->type; row_bytes=t->row_bytes;
+            }
+            uint64_t bytes=row_bytes*rows;
+            require(bytes && bytes<=UINT32_MAX-g.first.bytes,"invalid expert extent");
+            g.first.projection[i]={uint32_t(g.first.bytes),uint32_t(bytes),uint32_t(type),rows,cols,uint32_t(row_bytes)};
             g.first.bytes+=bytes;
         }
         g.stride=(g.first.bytes+qxp_alignment-1)/qxp_alignment*qxp_alignment;
@@ -100,14 +126,25 @@ qx_pack_record qx_pack::record(unsigned layer,unsigned expert) const {
     if (!shared) r.offset+=g.stride*expert;
     return r;
 }
-std::vector<unsigned char> qx_pack::encode(const qx_weights *trunk,unsigned layer,unsigned expert) const {
+void qx_pack::source(const qx_weights *const shards[],size_t count) {
+    for (unsigned l=0;l<qxp_layers;++l) for (unsigned i=0;i<3;++i) {
+        auto &g=groups[l][0];
+        const qx_weights *owner=nullptr;
+        auto *t=expert_tensor(shards,count,l,i,false,&owner);
+        require(t->type==g.first.projection[i].type && t->row_bytes==g.first.projection[i].row_bytes,
+                "unexpected routed expert format");
+        g.tensor[i]=t; g.file[i]=owner;
+    }
+}
+std::vector<unsigned char> qx_pack::encode(unsigned layer,unsigned expert) const {
     bool shared=expert==qxp_shared;
     const auto &g=groups[layer][shared];
     std::vector<unsigned char> data(g.stride); // Zero record padding for reproducible output.
     for (unsigned i=0;i<3;++i) {
         const auto &p=g.first.projection[i];
         uint64_t src=shared?0:uint64_t(expert)*p.bytes;
-        require(!qx_weights_raw(trunk,g.tensor[i],src,data.data()+p.offset,p.bytes),"cannot read expert source");
+        require(g.tensor[i] && !qx_weights_raw(g.file[i],g.tensor[i],src,data.data()+p.offset,p.bytes),
+                "cannot read expert source");
     }
     return data;
 }
@@ -169,26 +206,34 @@ int qx_pack_read_adjacent(const qx_pack *pack,unsigned layer,unsigned first,unsi
     return 0;
 }
 
-int qxp_build(const qx_weights *trunk,const char *path,char *error,size_t capacity) {
+void qxp_write(const qx_weights *trunk,const qx_weights *const routed[],size_t count,const char *path) {
+    require(path,"missing pack path");
+    qx_pack layout;
+    layout.init(trunk);
+    layout.source(routed,count);
+    Temporary output(path);
+    picosha2::hash256_one_by_one hash;
+    append(output.fd,qxp_header.data(),qxp_header.size(),hash);
+    for (unsigned l=0;l<qxp_layers;++l) for (unsigned e=0;e<=qxp_shared;++e) {
+        auto data=layout.encode(l,e);
+        append(output.fd,data.data(),data.size(),hash);
+    }
+    struct stat st;
+    require(!fstat(output.fd,&st) && uint64_t(st.st_size)==layout.size,"incomplete pack");
+    require(!fsync(output.fd),"cannot sync pack");
+    output.publish(path);
+    hash.finish();
+    printf("bytes=%llu sha256=%s\n",(unsigned long long)layout.size,picosha2::get_hash_hex_string(hash).c_str());
+}
+int qxp_build(const qx_weights *trunk,const qx_weights *const routed[qxp_routed_shards],const char *path,
+              char *error,size_t capacity) {
     try {
         require(path,"missing pack path");
         struct stat st;
         require(lstat(path,&st)<0 && errno==ENOENT,"output pack already exists or is inaccessible");
         verify(trunk);
-        qx_pack layout;
-        layout.init(trunk);
-        Temporary output(path);
-        picosha2::hash256_one_by_one hash;
-        append(output.fd,qxp_header.data(),qxp_header.size(),hash);
-        for (unsigned l=0;l<qxp_layers;++l) for (unsigned e=0;e<=qxp_shared;++e) {
-            auto data=layout.encode(trunk,l,e);
-            append(output.fd,data.data(),data.size(),hash);
-        }
-        require(!fstat(output.fd,&st) && uint64_t(st.st_size)==layout.size,"incomplete pack");
-        require(!fsync(output.fd),"cannot sync pack");
-        output.publish(path);
-        hash.finish();
-        printf("bytes=%llu sha256=%s\n",(unsigned long long)layout.size,picosha2::get_hash_hex_string(hash).c_str());
+        verify_routed(routed);
+        qxp_write(trunk,routed,qxp_routed_shards,path);
         return 0;
     } catch (const std::exception &e) { return fail(error,capacity,e.what()); }
 }
