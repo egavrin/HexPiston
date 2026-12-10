@@ -9,6 +9,9 @@
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
+#ifdef QX_PREFILL_PROFILE
+#include "prefill_profile.h"
+#endif
 
 typedef struct { unsigned key, bytes, group; } host_bank;
 typedef struct routed_pool routed_pool;
@@ -49,7 +52,17 @@ struct qx_model {
     uint64_t bank_bytes[2], copy_bytes[QG_COPY_GROUPS];
     uint64_t rpc_count,matrix_rpc_count;
     qx_model_stats stats;
+#ifdef QX_PREFILL_PROFILE
+    qx_prefill_profile *profile;
+#endif
 };
+
+#ifdef QX_PREFILL_PROFILE
+void qx_model_set_prefill_profile(qx_model *model,qx_prefill_profile *profile) {
+    model->profile=profile;
+    qx_hmx_set_prefill_profile(model->hmx,profile);
+}
+#endif
 
 static double now(void) {
     struct timespec t; clock_gettime(CLOCK_MONOTONIC,&t);
@@ -66,20 +79,17 @@ static int send_rpc(qx_model *m,unsigned op,const void *in,size_t bytes,void *ou
     return rc;
 }
 static int rpc(qx_model *m,unsigned op,qg_request p,size_t bytes,void *out,size_t size) {
-    if (m->catalog) return 0;
-    memcpy(m->packet,&p,sizeof(p));
-    int rc=send_rpc(m,op,m->packet,sizeof(p)+bytes,out,size);
-    if (rc || !m->recording) return rc;
-    if (op==QG_SLAB_EXPERT) op=QG_COMPACT_EXPERT;
-    if (op==QG_SLAB_ADVANCE) op=QG_INJECT;
+    if (!m->catalog) {
+        memcpy(m->packet,&p,sizeof(p));
+        return send_rpc(m,op,m->packet,sizeof(p)+bytes,out,size);
+    }
+    if (!m->recording) return 0;
     switch (op) {
     case QG_COMPACT_MATRIX:
         if (p.flag) p.flag=2;
         break;
     case QG_COMPACT_PARAM: p.flag=0; break;
-    case QG_COMPACT_EXPERT:
-        if (m->plan_count && m->plan[m->plan_count-1].op==op) return 0;
-        p=(qg_request){.layer=p.layer}; break;
+    case QG_COMPACT_EXPERT: p=(qg_request){.layer=p.layer}; break;
     case QG_PLE_ROWS: case QG_HC_DOWN: case QG_HC_MIX: case QG_INJECT: break;
     default: return 0;
     }
@@ -87,6 +97,12 @@ static int rpc(qx_model *m,unsigned op,qg_request p,size_t bytes,void *out,size_
     m->plan[m->plan_count++]=(qg_instruction){op,p};
     return 0;
 }
+#ifdef QX_PREFILL_PROFILE
+int qx_model_prefill_capture(qx_model *m,unsigned layer,qg_prefill_capture *out) {
+    if (!m || m->failed) return -1;
+    return rpc(m,QG_PREFILL_CAPTURE,(qg_request){.layer=layer},0,out,out?sizeof(*out):0);
+}
+#endif
 #define TRY(expr) do { int rc_=(expr); if (rc_) return rc_; } while (0)
 
 static const qx_tensor *tensor(qx_model *m,const char *suffix,int global) {
@@ -97,26 +113,64 @@ static const qx_tensor *tensor(qx_model *m,const char *suffix,int global) {
     if (!t) fprintf(stderr,"missing tensor %s\n",name);
     return t;
 }
+static int read_compact_source(const qx_model *m,qx_model_stats *stats,const qx_weights *file,
+                               const qx_tensor *t,uint64_t offset,unsigned layer,unsigned expert,
+                               void *out,size_t bytes) {
+    double start=now();
+    int rc=t ? qx_weights_raw(file,t,offset,out,bytes) : qx_pack_read(m->pack,layer,expert,out,bytes);
+    if (!rc) {
+        stats->compact_read_seconds+=now()-start;
+        stats->compact_read_bytes+=bytes;
+        if (t?(file==m->trunk && t->rank!=3 && t!=m->embedding):expert==QG_EXPERTS)
+            stats->fixed_read_bytes+=bytes;
+    }
+    return rc;
+}
+
 static int compact_read(qx_model *m,qx_weights *file,const qx_tensor *t,uint64_t offset,unsigned expert,void *out,size_t bytes) {
     if (m->catalog) {
         fixed_record *r=&m->catalog->pending;
         if (r->parts>=4 || bytes>QX_HMX_SLOT_BYTES-r->bytes) return -1;
         r->source[r->parts++]=(fixed_source){t,offset,(unsigned)bytes};r->bytes+=bytes;return 0;
     }
-    double start=now();
-    int rc=t ? qx_weights_raw(file,t,offset,out,bytes) : qx_pack_read(m->pack,m->layer,expert,out,bytes);
-    if (!rc) {
-        m->stats.compact_read_seconds+=now()-start;
-        m->stats.compact_read_bytes+=bytes;
-        if (t?(file==m->trunk && t->rank!=3 && t!=m->embedding):expert==QG_EXPERTS)
-            m->stats.fixed_read_bytes+=bytes;
-    }
+#ifdef QX_PREFILL_PROFILE
+    double before=m->stats.compact_read_seconds;
+#endif
+    int rc=read_compact_source(m,&m->stats,file,t,offset,m->layer,expert,out,bytes);
+#ifdef QX_PREFILL_PROFILE
+    if (m->profile) m->profile->storage_s+=m->stats.compact_read_seconds-before;
+#endif
     return rc;
 }
+
+/* Parameter records put F32 values first and BF16 values last. */
+static unsigned pack_router(qg_bank_spec *spec,uint8_t *raw,unsigned bytes) {
+    if (spec->kind!=QG_BANK_PARAM || spec->type[0]!=QG_ROUTER || !spec->cols) return bytes;
+    for (unsigned i=0;i<spec->cols;++i) {
+        uint32_t bits;
+        memcpy(&bits,raw+4*i,4);
+        if (bits&0xffffu) return bytes;
+    }
+    for (unsigned i=0;i<spec->cols;++i) {
+        uint32_t bits;
+        memcpy(&bits,raw+4*i,4);
+        uint16_t high=bits>>16;
+        memcpy(raw+2*i,&high,2);
+    }
+    memmove(raw+2*spec->cols,raw+4*spec->cols,2*(spec->rows-spec->cols));
+    spec->cols=0;
+    return 2*spec->rows;
+}
+
 static int read_ple(qx_model *m,const qx_tensor *t,const uint32_t *ids,unsigned n,void *out) {
     qx_row_io io; double start=now();
-    int rc=qx_weights_ple_rows(m->ple,t,ids,n,out,136*n,&io);
-    m->stats.compact_read_seconds+=now()-start;m->stats.compact_read_bytes+=io.bytes;
+    int rc=n<=16 ? qx_weights_ple_rows(m->ple,t,ids,n,out,136*n,&io) :
+                   qx_weights_ple_panel(m->ple,t,ids,n,out,136*n,&io);
+    double elapsed=now()-start;
+    m->stats.compact_read_seconds+=elapsed;m->stats.compact_read_bytes+=io.bytes;
+#ifdef QX_PREFILL_PROFILE
+    if (m->profile) m->profile->storage_s+=elapsed;
+#endif
     m->stats.ple_read_ranges+=io.ranges;
     return rc;
 }
@@ -194,7 +248,8 @@ static int upload(qx_model *m,qg_bank_spec spec,unsigned raw_bytes,unsigned *slo
         pending->spec=spec;c->records[c->count++]=*pending;*pending=(fixed_record){0};*slot=0;return 0;
     }
     int routed=routed_key(spec.key);
-    unsigned allocation=spec.kind==QG_BANK_PARAM ? spec.rows*4 : raw_bytes;
+    raw_bytes=pack_router(&spec,bank_data(m),raw_bytes);
+    unsigned allocation=qg_param_expands(&spec)?spec.rows*4:raw_bytes;
     unsigned first=routed?QG_FIXED_SLOTS:0,end=routed?QG_BANKS:QG_FIXED_SLOTS;
     unsigned limit=routed?QG_ROUTED_LIMIT:QG_FIXED_LIMIT;
     if (!raw_bytes || raw_bytes>QX_HMX_SLOT_BYTES-sizeof(qg_request)-sizeof(spec)) return -1;
@@ -276,7 +331,7 @@ static int compact_matrix(qx_model *m,const qx_tensor *t,unsigned src,unsigned d
             TRY(upload(m,spec,bytes,&slot));
         }
         qg_request p={.id=slot,.layer=key,.src=src,.dst=dst,.start=start,.rows=n,.cols=cols,
-                      .flag=head && (m->next || draft_head)?2:0};
+                      .flag=head && (m->next || draft_head || m->catalog)?2:0};
         TRY(rpc(m,QG_COMPACT_MATRIX,p,0,NULL,0));
         if (head) ++m->stats.compact_head_windows;
         start+=cap;
@@ -347,7 +402,8 @@ static int projection(qx_model *m,const char *name,int global,unsigned src,unsig
 }
 
 typedef struct { const char *name; unsigned rows,cols; } part;
-static int parameters(qx_model *m,unsigned op,const part *parts,unsigned count,int global,void *out,size_t no) {
+static int parameter_request(qx_model *m,unsigned op,const part *parts,unsigned count,int global,
+                             qg_request p,void *out,size_t no) {
     const qx_tensor *first=tensor(m,parts[0].name,global);
     if (!first || first->ordinal>=911) return -1;
     unsigned key=first->ordinal*256,slot=find_bank(m,key);
@@ -368,7 +424,12 @@ static int parameters(qx_model *m,unsigned op,const part *parts,unsigned count,i
         }
         TRY(upload(m,spec,bytes,&slot));
     }
-    return rpc(m,QG_COMPACT_PARAM,(qg_request){.id=slot,.src=op,.start=key,.layer=m->layer},0,out,no);
+    p.id=slot;p.src=op;p.start=key;p.layer=m->layer;
+    return rpc(m,QG_COMPACT_PARAM,p,0,out,no);
+}
+
+static int parameters(qx_model *m,unsigned op,const part *parts,unsigned count,int global,void *out,size_t no) {
+    return parameter_request(m,op,parts,count,global,(qg_request){0},out,no);
 }
 static int mixer(qx_model *m,const char *kind,int final) {
     char norm[64],down[64],up[64];
@@ -390,26 +451,28 @@ static int linear_attention(qx_model *m) {
     TRY(parameters(m,QG_GDN,weights,4,0,NULL,0));
     return projection(m,"ssm_out.weight",0,CORE,RESULT,QG_H,4096);
 }
-static int sparse_attention(qx_model *m) {
+static int sparse_attention(qx_model *m,int append) {
     static const part weights[]={ {"attn_q_norm.weight",1,256},{"attn_k_norm.weight",1,256},
                                   {"indexer.q_norm.weight",1,128},{"indexer.k_norm.weight",1,128} };
-    TRY(projection(m,"attn_q.weight",0,MIXED,QKV,8192,QG_H));
+    if (!append) TRY(projection(m,"attn_q.weight",0,MIXED,QKV,8192,QG_H));
     TRY(projection(m,"attn_k.weight",0,MIXED,KEY,512,QG_H));
     TRY(projection(m,"attn_v.weight",0,MIXED,VALUE,512,QG_H));
-    TRY(projection(m,"indexer.q_proj.weight",0,MIXED,INDEX_Q,512,QG_H));
+    if (!append) TRY(projection(m,"indexer.q_proj.weight",0,MIXED,INDEX_Q,512,QG_H));
     TRY(projection(m,"indexer.k_proj.weight",0,MIXED,INDEX_K,128,QG_H));
-    TRY(parameters(m,QG_QSA,weights,4,0,NULL,0));
+    qg_request p={0};
+    if (append) { p.flag=QG_QSA_APPEND;p.rows=m->draft_pos; }
+    TRY(parameter_request(m,QG_QSA,weights,4,0,p,NULL,0));
+    if (append) return 0;
     return projection(m,"attn_output.weight",0,CORE,RESULT,QG_H,4096);
 }
 static int per_layer_embedding(qx_model *m) {
     static const part weights[]={ {"ple_norm_key.weight",1,QG_X},{"ple_norm_query.weight",1,QG_X},
                                   {"ple_norm_conv.weight",1,QG_X},{"ple_conv1d.weight",QG_X,4} };
-    if (!m->catalog) {
+    if (m->catalog) TRY(rpc(m,QG_PLE_ROWS,(qg_request){0},0,NULL,0));
+    else {
         uint32_t ids[QG_CHUNK*16];
         TRY(rpc(m,QG_PLE_ROWS,(qg_request){0},0,ids,m->count*16*4));
-        const qx_tensor *table=m->ple_table;
-        for (unsigned i=0;i<m->count;++i)
-            TRY(read_ple(m,table,ids+i*16,16,(uint8_t *)payload(m)+i*16*136));
+        TRY(read_ple(m,m->ple_table,ids,m->count*16,payload(m)));
         m->stats.ple_rows+=16*m->count;
         TRY(rpc(m,QG_PLE_EMBED,(qg_request){.flag=1},m->count*16*136,NULL,0));
     }
@@ -467,6 +530,7 @@ int qx_model_open(qx_model **out,qx_weights *trunk,qx_weights *ple,qx_hmx *hmx,u
     int rc=qx_hmx_reset(hmx);
     if (!rc) rc=rpc(m,QG_INIT,(qg_request){.rows=context,.layer=first,.id=last,.flag=1},0,NULL,0);
     if (rc) { free(m->cache.arena); qx_pack_close(m->pack); free(m->packet); free(m); return rc; }
+    qx_weights_advise_ple_random(ple);
     *out=m; return 0;
 }
 int qx_model_close(qx_model *m) {
@@ -493,7 +557,7 @@ qx_model_stats qx_model_get_stats(const qx_model *m) { return m ? m->stats : (qx
 static int layer_prefix(qx_model *m) {
     if (m->layer==1) TRY(per_layer_embedding(m));
     TRY(mixer(m,"hc_attn",0));
-    TRY(m->layer%4==3 ? sparse_attention(m) : linear_attention(m));
+    TRY(m->layer%4==3 ? sparse_attention(m,0) : linear_attention(m));
     TRY(rpc(m,QG_INJECT,(qg_request){0},0,NULL,0));
     return mixer(m,"hc_ffn",0);
 }
@@ -541,28 +605,17 @@ int qx_model_forward(qx_model *m,const uint32_t *ids,unsigned count,const float 
 
 #include "resident_host.inc"
 
-static int start_recording(qx_model *m) {
-    if (!m->first && !m->plan && !m->epoch) {
-        m->plan=calloc(QG_PLAN_LIMIT,sizeof(*m->plan));
-        if (!m->plan) return -2;
-        m->recording=1;
-    }
-    return 0;
-}
-static int finish_recording(qx_model *m,int rc) {
-    if (m->recording) {
-        m->recording=0;
-        if (!rc) {
-            unsigned epoch=atomic_load(&next_epoch);
-            do {
-                if (epoch==UINT32_MAX) { m->failed=1; return -1; }
-            } while (!atomic_compare_exchange_weak(&next_epoch,&epoch,epoch+1));
-            size_t bytes=m->plan_count*sizeof(*m->plan);
-            memcpy(payload(m),m->plan,bytes);
-            rc=rpc(m,QG_INSTALL_PLAN,(qg_request){.rows=m->plan_count,.id=epoch,.flag=1},bytes,NULL,0);
-            if (!rc) m->epoch=epoch; else m->failed=1;
-        }
-    }
+static int publish_plan(qx_model *m) {
+    if (m->epoch) return 0;
+    unsigned epoch=atomic_load(&next_epoch);
+    do {
+        if (epoch==UINT32_MAX) { m->failed=1; return -1; }
+    } while (!atomic_compare_exchange_weak(&next_epoch,&epoch,epoch+1));
+    size_t bytes=m->plan_count*sizeof(*m->plan);
+    memcpy(payload(m),m->plan,bytes);
+    int rc=rpc(m,QG_INSTALL_PLAN,(qg_request){.rows=m->plan_count,.id=epoch,.flag=1},bytes,NULL,0);
+    if (!rc) m->epoch=epoch;
+    else m->failed=1;
     return rc;
 }
 
@@ -583,11 +636,10 @@ int qx_model_predict(qx_model *m,const uint32_t *ids,unsigned count,float *trace
         else ++m->position;
         return rc;
     }
-    TRY(start_recording(m));
     m->next=next;
     int rc=qx_model_forward(m,ids,count,NULL,NULL,NULL);
     m->next=NULL;
-    return finish_recording(m,rc);
+    return rc?rc:publish_plan(m);
 }
 
 

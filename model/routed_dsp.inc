@@ -1,23 +1,35 @@
 static int resident_expert_selected(const graph *g,unsigned expert) {
+    if (g->running==QG_SLAB_START) return g->slab->counts[expert]!=0;
     for (unsigned j=0;j<g->count;++j)
         for (unsigned k=0;k<QG_TOP;++k)
             if (g->rows[j].experts[k]==expert) return 1;
     return 0;
 }
 
-static int suspend_expert_group(graph *g,unsigned layer,qg_reply *reply) {
-    uint32_t keys[QG_TOP];
+static unsigned expert_group(const graph *g,unsigned layer,unsigned first,uint32_t keys[QG_TOP],
+                             unsigned *end) {
     unsigned n=0,selected=0;
-    /* Protect only the next group, including cache hits between its misses. */
-    for (unsigned e=g->expert_cursor;e<QG_EXPERTS && selected<QG_TOP;++e) {
+    for (unsigned e=first;e<QG_EXPERTS && selected<QG_TOP;++e) {
         if (!resident_expert_selected(g,e)) continue;
         ++selected;
-        g->batch->group_end=e;
+        *end=e;
         unsigned key=qg_expert_key(layer,e);
         if (resident_slot(g,key,QG_BANKS)==QG_BANKS) keys[n++]=key;
     }
+    return n;
+}
+static int suspend_expert_group(graph *g,unsigned layer,qg_reply *reply) {
+    uint32_t keys[QG_TOP];
+    unsigned n=expert_group(g,layer,g->expert_cursor,keys,&g->batch->group_end);
     g->batch->filled=0;
     return suspend_decode(g,QG_NEED_EXPERTS,keys,n,reply);
+}
+static unsigned prefetch_expert_group(const graph *g,unsigned layer,uint32_t keys[QG_TOP]) {
+    unsigned next=g->batch->group_end+1;
+    while (next<QG_EXPERTS && (!resident_expert_selected(g,next) ||
+           resident_slot(g,qg_expert_key(layer,next),QG_BANKS)!=QG_BANKS)) ++next;
+    unsigned end;
+    return expert_group(g,layer,next,keys,&end);
 }
 
 static unsigned layer_misses(graph *g,unsigned layer,qg_reply *reply) {
@@ -134,7 +146,11 @@ static int publish_layer(graph *g,qg_request p,unsigned layer,const uint8_t *dat
 static int routed_command(qx_dsp_context *ctx,graph *g,unsigned op,qg_request p,
                           const uint8_t *data,size_t bytes,void *out,size_t no) {
     if (!g || !g->running || g->wait.kind!=QG_NEED_EXPERTS || !g->batch ||
-        p.id!=g->wait.ticket || p.start!=g->pos || p.layer!=g->epoch || g->pc!=g->wait.pc) return -1;
+        p.id!=g->wait.ticket || p.layer!=g->epoch || g->pc!=g->wait.pc) return -1;
+    if (g->running==QG_SLAB_START) {
+        prefill_slab *s=g->slab;
+        if (p.start!=s->base || p.dst!=s->layer || p.cols!=s->cursor || s->stage!=SLAB_GROUPED) return -1;
+    } else if (p.start!=g->pos) return -1;
     unsigned layer=g->plan[g->pc].p.layer;
     if (op==QG_ROUTED_READY) {
         if (g->running!=QG_DECODE_START || bytes || no!=4) return -1;
@@ -146,11 +162,11 @@ static int routed_command(qx_dsp_context *ctx,graph *g,unsigned op,qg_request p,
     if (p.flag==QG_PUBLISH_INLINE) return publish_layer(g,p,layer,data,bytes,out);
     if (p.flag!=QG_PUBLISH_SHARED || bytes!=sizeof(qx_bank_span) || p.src || p.rows!=g->wait.count) return -1;
     qx_bank_span span;memcpy(&span,data,sizeof(span));
-    int rc=acquire_stage(g,data,bytes);
+    int rc=acquire_stage(ctx,g,data,bytes);
     if (rc) return rc;
     if (!g->stage_lease.held) { memset(out,0,no);return 0; }
     rc=publish_layer(g,p,layer,g->stage_lease.data,span.length,out);
-    return rc?finish_stage(g,rc):0;
+    return rc?finish_stage(ctx,g,rc):0;
 }
 
 static routed_stage_record *stage_expert(graph *g,unsigned key) {
@@ -161,15 +177,16 @@ static routed_stage_record *stage_expert(graph *g,unsigned key) {
         }
     return NULL;
 }
+static int stage_consumed(qx_dsp_context *ctx,graph *g,routed_stage_record *record) {
+    record->data=NULL;
+    return --g->batch->stage_remaining?0:finish_stage(ctx,g,0);
+}
 static int consume_stage_expert(qx_dsp_context *ctx,graph *g,routed_stage_record *record,unsigned expert_id) {
     uint64_t start=QG_CLOCK_US();
     int rc=expert(ctx,g,expert_id,record->data,record->spec.type);
     if (rc) return rc;
-    record->data=NULL;
-    if (!--g->batch->stage_remaining) {
-        rc=finish_stage(g,0);
-        if (rc) return rc;
-    }
+    rc=stage_consumed(ctx,g,record);
+    if (rc) return rc;
     g->service_us[QG_TIME_MOE]+=QG_CLOCK_US()-start;
     ++g->resident_experts;
     return 0;

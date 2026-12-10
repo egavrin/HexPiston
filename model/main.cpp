@@ -2,6 +2,10 @@
 #include "qx_tokenizer.h"
 #include "graph_wire.h"
 #include "cli_close.h"
+#ifdef QX_PREFILL_PROFILE
+#include "prefill_profile.h"
+#include "qx_pack.h"
+#endif
 #include <algorithm>
 #include <cerrno>
 #include <chrono>
@@ -9,7 +13,10 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <exception>
+#include <future>
 #include <memory>
+#include <thread>
 #include <stdexcept>
 #include <string>
 #include <sys/resource.h>
@@ -28,26 +35,45 @@ unsigned integer(const char *arg,unsigned min,unsigned max) {
 void check(int rc,const char *label) {
     if (rc) throw std::runtime_error(std::string(label)+" failed rc="+std::to_string(rc));
 }
+#ifdef QX_PREFILL_PROFILE
+int64_t process_read_bytes() {
+    std::FILE *file=std::fopen("/proc/self/io","r");
+    if (!file) return -1;
+    char line[128];
+    int64_t value=-1;
+    while (std::fgets(line,sizeof(line),file) && std::sscanf(line,"read_bytes: %" SCNd64,&value)!=1) {}
+    std::fclose(file);
+    return value;
+}
+#endif
 struct Phase {
     Clock::time_point start;
     qx_weight_stats weights{};
     qx_hmx_stats dsp{};
     qx_model_stats model{};
+#ifdef QX_PREFILL_PROFILE
+    int64_t process_read_bytes=-1;
+#endif
 };
 struct Session {
     qx_weights *trunk=nullptr,*ple=nullptr;
     qx_hmx *hmx=nullptr;
     qx_model *model=nullptr;
     bool closed=false;
+#ifdef QX_PREFILL_PROFILE
+    qx_prefill_profile prefill_profile{};
+#endif
     void open_weights(const char *trunk_path,const char *ple_path) {
         char error[256]={};
         if (qx_weights_open(trunk_path,&trunk,error,sizeof(error)) || qx_weights_open(ple_path,&ple,error,sizeof(error)))
             throw std::runtime_error(error);
     }
-    void open(const char *trunk_path,const char *ple_path,unsigned context,unsigned first,unsigned last) {
+    void open_transport(const char *trunk_path,const char *ple_path) {
         open_weights(trunk_path,ple_path);
         qx_weights_enable_stats(trunk,1); qx_weights_enable_stats(ple,1);
         check(qx_hmx_open(&hmx),"cDSP session");
+    }
+    void open_graph(unsigned context,unsigned first,unsigned last) {
         check(qx_model_open(&model,trunk,ple,hmx,context,first,last),"model open");
     }
     void snapshot(Phase &p) const {
@@ -60,14 +86,77 @@ struct Session {
         p.weights.io_bytes+=p.model.compact_read_bytes;
         p.weights.io_us+=static_cast<uint64_t>(p.model.compact_read_seconds*1e6);
     }
-    Phase begin_phase() const {
+    Phase begin_phase([[maybe_unused]] bool prefill=false) const {
         Phase p;
+#ifdef QX_PREFILL_PROFILE
+        if (prefill) p.process_read_bytes=process_read_bytes();
+#endif
         snapshot(p);
         return p;
     }
+#ifdef QX_PREFILL_PROFILE
+    void report_prefill(int64_t wall,const Phase &before,const Phase &after) const {
+        const auto &p=prefill_profile;
+        const auto &a=after.model,&b=before.model;
+        const auto &d=p.dsp_us;
+        int64_t dsp_service=after.dsp.dsp_time_us-before.dsp.dsp_time_us;
+        int64_t actual_rpc=p.rpc_ns/1000,slot_copy=p.slot_copy_ns/1000,bank_sync=p.bank_sync_ns/1000;
+        int64_t storage=p.storage_s*1e6,serial_reads=p.serial_reader_s*1e6;
+        int64_t reader_wait=p.reader_wait_s*1e6,reader_dispatch=p.reader_dispatch_s*1e6;
+        int64_t host_residual=wall-actual_rpc-slot_copy-bank_sync-storage-serial_reads-reader_wait-reader_dispatch;
+        int64_t dsp_residual=dsp_service;
+        for (auto us:d) dsp_residual-=static_cast<int64_t>(us);
+        std::fprintf(stderr,"prefill_host wall_us=%" PRId64 " fastrpc_rpc_us=%" PRId64 " fastrpc_transport_us=%" PRId64
+                     " slot_copy_us=%" PRId64 " bank_sync_us=%" PRId64 " storage_us=%" PRId64
+                     " serial_reader_us=%" PRId64 " reader_wait_us=%" PRId64 " reader_dispatch_us=%" PRId64
+                     " host_unattributed_us=%" PRId64 "\n",
+                     wall,actual_rpc,actual_rpc-dsp_service,slot_copy,bank_sync,storage,serial_reads,
+                     reader_wait,reader_dispatch,host_residual);
+        std::fprintf(stderr,"prefill_dsp service_us=%" PRId64 " acquire_us=%" PRIu64 " release_us=%" PRIu64
+                     " worker_wait_us=%" PRIu64 " dma_wait_us=%" PRIu64 " slab_activation_us=%" PRIu64
+                     " ple_us=%" PRIu64 " groups_us=%" PRIu64 " advance_us=%" PRIu64
+                     " bank_sync_us=%" PRIu64 " slab_reduce_us=%" PRIu64 " activation_pack_us=%" PRIu64
+                     " projection_io_us=%" PRIu64 " hyper_us=%" PRIu64
+                     " compute_us=%" PRIu64 " dsp_unattributed_us=%" PRId64 "\n",
+                     dsp_service,d[QX_DSP_ACQUIRE],d[QX_DSP_RELEASE],d[QX_DSP_WORKER_WAIT],d[QX_DSP_DMA_WAIT],
+                     d[QX_DSP_ACTIVATION],d[QX_DSP_PLE],d[QX_DSP_GROUPS],d[QX_DSP_ADVANCE],d[QX_DSP_BANK_SYNC],
+                     d[QX_DSP_SLAB_REDUCE],d[QX_DSP_ACTIVATION_PACK],d[QX_DSP_PROJECTION_IO],
+                     d[QX_DSP_HYPER],d[QX_DSP_COMPUTE],dsp_residual);
+        std::fprintf(stderr,"prefill_inclusive head_us=%" PRIu64 " dense_us=%" PRIu64 " moe_us=%" PRIu64
+                     " gdn_us=%" PRIu64 " qsa_us=%" PRIu64 " reader_wall_us=%" PRIu64
+                     " reader_graph_rpc_overlap_us=%" PRIu64 "\n",
+                     a.resident_head_us-b.resident_head_us,a.resident_dense_us-b.resident_dense_us,
+                     a.resident_moe_us-b.resident_moe_us,a.resident_gdn_us-b.resident_gdn_us,
+                     a.resident_qsa_us-b.resident_qsa_us,p.reader_wall_us,
+                     a.routed_overlap_us-b.routed_overlap_us);
+        if (before.process_read_bytes<0 || after.process_read_bytes<before.process_read_bytes)
+            std::fputs("prefill_storage process_read_bytes=unavailable\n",stderr);
+        else std::fprintf(stderr,"prefill_storage process_read_bytes=%" PRId64 "\n",
+                          after.process_read_bytes-before.process_read_bytes);
+        const auto &replay=p.slab_replay;
+        if (replay.layer)
+            std::fprintf(stderr,"prefill_readahead_replay mode=%s start=0 rows=%u layer=%u first_expert=%d"
+                         " attempted=%u transition_seen=%u transition_resume_us=%" PRIu64
+                         " target_demand_refill_us=%" PRIu64 " target_demand_reader_wait_us=%" PRIu64
+                         " target_demand_pack_bytes=%" PRIu64 " target_demand_pack_ranges=%" PRIu64
+                         " pack_bytes=%" PRIu64 " pack_ranges=%" PRIu64 " supplied_hits=%" PRIu64
+                         " supplied_bytes=%" PRIu64 " unused_bytes=%" PRIu64 " reader_wait_us=%" PRIu64
+                         " reader_wall_us=%" PRIu64 " overlap_us=%" PRIu64 "\n",
+                         replay.first<QG_EXPERTS?"replay":"control",(unsigned)QG_PREFILL_CAPTURE_ROWS,replay.layer,
+                         replay.first<QG_EXPERTS?(int)replay.first:-1,replay.attempted,replay.transition_seen,
+                         replay.transition_resume_us,replay.demand_refill_us,replay.demand_reader_wait_us,
+                         replay.demand_pack_bytes,replay.demand_pack_ranges,
+                         replay.pack_bytes,replay.pack_ranges,replay.supplied_hits,replay.supplied_bytes,
+                         replay.pack_bytes-replay.supplied_bytes,replay.reader_wait_us,replay.reader_wall_us,replay.overlap_us);
+    }
+#endif
     void phase(const char *name,unsigned step,const Phase &before) const {
         Phase after;
         snapshot(after);
+#ifdef QX_PREFILL_PROFILE
+        bool prefill=!std::strcmp(name,"prefill");
+        if (prefill) after.process_read_bytes=process_read_bytes();
+#endif
         double elapsed=std::chrono::duration<double>(after.start-before.start).count();
         std::fprintf(stderr,"phase=%s step=%u wall_s=%.6f io_bytes=%" PRIu64 " io_us=%" PRIu64
                      " unpack_us=%" PRIu64 " rpc_calls=%" PRIu64 " rpc_input_bytes=%" PRIu64
@@ -87,6 +176,11 @@ struct Session {
                      name,step,after.model.fixed_read_bytes-before.model.fixed_read_bytes,
                      after.model.fixed_upload_bytes-before.model.fixed_upload_bytes,after.model.fixed_window_bytes,
                      after.model.fixed_head_bytes,after.model.fixed_windows,after.model.fixed_records,after.model.fixed_window_extent,after.model.direct_head_bytes);
+#ifdef QX_PREFILL_PROFILE
+        if (prefill)
+            report_prefill(std::chrono::duration_cast<std::chrono::microseconds>(after.start-before.start).count(),
+                           before,after);
+#endif
         if (after.model.resident_steps!=before.model.resident_steps) {
             const auto &a=after.model,&b=before.model;
             std::fprintf(stderr,"resident_profile step=%u head_us=%" PRIu64 " dense_us=%" PRIu64
@@ -168,30 +262,123 @@ void emit_token(qx_tokenizer *tok,uint32_t id) {
         throw std::runtime_error("cannot emit token");
     std::fflush(stdout);
 }
+#ifdef QX_PREFILL_PROFILE
+void load_prefill_replay(qx_prefill_profile &profile,const std::vector<uint32_t> &ids,
+                         const char *path,unsigned layer) {
+    auto capture=std::make_unique<qg_prefill_capture>();
+    std::FILE *input=std::fopen(path,"rb");
+    if (!input) throw std::runtime_error(std::string("cannot open prefill replay ")+path);
+    bool read=std::fread(capture.get(),sizeof(*capture),1,input)==1 && std::fgetc(input)==EOF && !std::ferror(input);
+    if (std::fclose(input) || !read || capture->magic!=QG_PREFILL_CAPTURE_MAGIC || capture->layer>=40 ||
+        capture->rows!=QG_PREFILL_CAPTURE_ROWS || capture->vocab!=QG_VOCAB ||
+        ids.size()!=capture->rows || !std::equal(ids.begin(),ids.end(),capture->tokens))
+        throw std::runtime_error("invalid prefill replay or mismatched prompt tokens");
+    for (const auto &groups:capture->groups) {
+        unsigned assigned=0;
+        for (unsigned e=0;e<QG_EXPERTS;++e) {
+            if (groups[e]>capture->rows) throw std::runtime_error("invalid prefill replay group size");
+            assigned+=groups[e];
+        }
+        if (assigned!=capture->rows*QG_TOP || groups[QG_EXPERTS]!=capture->rows)
+            throw std::runtime_error("invalid prefill replay group totals");
+    }
+    unsigned first=0,best=0;
+    for (unsigned start=0;start+QX_PACK_RUN_MAX<=QG_EXPERTS;++start) {
+        unsigned selected=0;
+        for (unsigned i=0;i<QX_PACK_RUN_MAX;++i) selected+=capture->groups[layer][start+i]!=0;
+        if (selected>best) { first=start;best=selected; }
+    }
+    profile.slab_replay.layer=layer;
+    profile.slab_replay.first=first;
+    std::fprintf(stderr,"prefill_readahead_fixture source=QPC1 layer=%u first_expert=%u span_records=%u selected_records=%u\n",
+                 layer,first,(unsigned)QX_PACK_RUN_MAX,best);
+}
+
+void write_prefill_capture(qx_model *model,const char *path,unsigned layer) {
+    auto capture=std::make_unique<qg_prefill_capture>();
+    check(qx_model_prefill_capture(model,0,capture.get()),"read prefill capture");
+    if (capture->magic!=QG_PREFILL_CAPTURE_MAGIC || capture->layer!=layer ||
+        capture->rows!=QG_PREFILL_CAPTURE_ROWS || capture->vocab!=QG_VOCAB)
+        throw std::runtime_error("invalid prefill capture");
+    std::FILE *file=std::fopen(path,"wbx");
+    if (!file) throw std::runtime_error(std::string("cannot create prefill capture ")+path);
+    auto written=std::fwrite(capture.get(),sizeof(*capture),1,file);
+    if (std::fclose(file) || written!=1) {
+        if (std::remove(path)) throw std::runtime_error(std::string("cannot write or remove prefill capture ")+path);
+        throw std::runtime_error(std::string("cannot write prefill capture ")+path);
+    }
+}
+#endif
 void generate(char **a,bool fixed_count) {
     auto start=Clock::now();
     constexpr unsigned context=QG_CONTEXT,panel=QG_CHUNK,draft_width=QX_OPPO_MTP_WIDTH;
     if (integer(a[3],1,QG_CONTEXT)!=context || integer(a[4],1,QG_SLAB_MAX)!=panel)
         throw std::runtime_error("production requires context 4096 and panel 32");
     unsigned cap=integer(a[5],1,context);
-    std::unique_ptr<qx_tokenizer,decltype(&qx_tokenizer_close)> tok(qx_tokenizer_open(a[2]),&qx_tokenizer_close);
-    if (!tok) throw std::runtime_error("cannot open released tokenizer");
-    auto length=qx_tokenizer_encode(tok.get(),a[6],std::strlen(a[6]),0,nullptr,0);
-    if (length<=0 || uint64_t(length)+cap>context) throw std::runtime_error("empty prompt or requested tokens exceed context");
-    std::vector<uint32_t> ids(static_cast<size_t>(length));
-    if (qx_tokenizer_encode(tok.get(),a[6],std::strlen(a[6]),0,ids.data(),ids.size())!=length) throw std::runtime_error("tokenization failed");
+    Session s;
+    std::packaged_task prepare_prompt([path=a[2],text=a[6],context,cap] {
+        std::unique_ptr<qx_tokenizer,decltype(&qx_tokenizer_close)> tok(qx_tokenizer_open(path),&qx_tokenizer_close);
+        if (!tok) throw std::runtime_error("cannot open released tokenizer");
+        size_t bytes=std::strlen(text);
+        auto length=qx_tokenizer_encode(tok.get(),text,bytes,0,nullptr,0);
+        if (length<=0 || uint64_t(length)+cap>context) throw std::runtime_error("empty prompt or requested tokens exceed context");
+        std::vector<uint32_t> ids(static_cast<size_t>(length));
+        if (qx_tokenizer_encode(tok.get(),text,bytes,0,ids.data(),ids.size())!=length) throw std::runtime_error("tokenization failed");
+        return std::pair{std::move(tok),std::move(ids)};
+    });
+    auto prompt=prepare_prompt.get_future();
+    std::exception_ptr transport_error;
+    double transport_s;
+    {
+        struct TokenizerWorker {
+            std::thread thread;
+            ~TokenizerWorker() { if (thread.joinable()) thread.join(); }
+        } worker;
+        try { worker.thread=std::thread([&prepare_prompt] { prepare_prompt(); }); }
+        catch (const std::system_error &) { prepare_prompt(); }
+        auto transport_start=Clock::now();
+        try { s.open_transport(a[0],a[1]); }
+        catch (...) { transport_error=std::current_exception(); }
+        transport_s=seconds(transport_start);
+    }
+    // Observe tokenizer errors first, even if opening the transport also failed.
+    auto [tok,ids]=prompt.get();
+#ifdef QX_PREFILL_PROFILE
+    const char *capture_path=std::getenv("QX_PREFILL_CAPTURE");
+    unsigned capture_layer=3;
+    if (capture_path && *capture_path) {
+        if (ids.size()!=QG_PREFILL_CAPTURE_ROWS) throw std::runtime_error("prefill capture requires 128 tokens");
+        if (const char *layer=std::getenv("QX_PREFILL_CAPTURE_LAYER")) capture_layer=integer(layer,0,39);
+    } else capture_path=nullptr;
+#endif
     std::fprintf(stderr,"mode=%s shard_verification=external_preflight mtp_width=%u\n",
                  fixed_count ? "fixed-count-benchmark" : "generate",draft_width);
     std::fprintf(stderr,"prompt_ids=");
     for (size_t j=0; j<ids.size(); ++j) std::fprintf(stderr,"%s%u",j ? "," : "",ids[j]);
     std::fputc('\n',stderr);
-    auto open_start=Clock::now();
-    Session s; s.open(a[0],a[1],context,0,39);
-    std::fprintf(stderr,"model_open_s=%.6f startup_s=%.6f\n",seconds(open_start),seconds(start));
+    if (transport_error) std::rethrow_exception(transport_error);
+    auto graph_start=Clock::now();
+    s.open_graph(context,0,39);
+    std::fprintf(stderr,"model_open_s=%.6f startup_s=%.6f\n",transport_s+seconds(graph_start),seconds(start));
     check(qx_model_mtp_enable(s.model),"enable MTP");
     uint32_t verified[5]; unsigned verified_count=0, verified_at=0;
     uint32_t next=0;
-    auto prefill=s.begin_phase();
+#ifdef QX_PREFILL_PROFILE
+    const char *replay=std::getenv("QX_PREFILL_READAHEAD_REPLAY");
+    const char *replay_layer=std::getenv("QX_PREFILL_READAHEAD_LAYER");
+    if (replay_layer || (replay && *replay)) {
+        if (ids.size()!=QG_PREFILL_CAPTURE_ROWS) throw std::runtime_error("read-ahead profiling requires 128 tokens");
+        unsigned layer=replay_layer?integer(replay_layer,1,39):1;
+        if (replay && *replay) load_prefill_replay(s.prefill_profile,ids,replay,layer);
+        else {
+            s.prefill_profile.slab_replay.layer=layer;
+            s.prefill_profile.slab_replay.first=QG_EXPERTS;
+        }
+    }
+    if (capture_path) check(qx_model_prefill_capture(s.model,capture_layer,nullptr),"enable prefill capture");
+    qx_model_set_prefill_profile(s.model,&s.prefill_profile);
+#endif
+    auto prefill=s.begin_phase(true);
     bool use_slabs=ids.size()>QG_CHUNK;
     unsigned slab=use_slabs?QG_SLAB_MAX:panel;
     for (size_t i=0;i<ids.size();i+=slab) {
@@ -202,6 +389,10 @@ void generate(char **a,bool fixed_count) {
         else check(qx_model_predict(s.model,ids.data()+i,count,nullptr,&next),"prefill");
     }
     s.phase("prefill",0,prefill);
+#ifdef QX_PREFILL_PROFILE
+    qx_model_set_prefill_profile(s.model,nullptr);
+    if (capture_path) write_prefill_capture(s.model,capture_path,capture_layer);
+#endif
     for (unsigned j=0; j<cap; ++j) {
         std::fprintf(stderr,"generated[%u]=%u elapsed_s=%.6f\n",j,next,seconds(start));
         if (qx_tokenizer_is_eos(next)) {

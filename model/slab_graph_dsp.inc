@@ -1,0 +1,305 @@
+/* Each wait retains the current slab layer, panel cursor, and plan instruction. */
+static int slab_wait(graph *g,unsigned kind,unsigned count,qg_slab_reply *reply) {
+    if (g->ticket==UINT32_MAX) return -1;
+    g->wait=(qg_reply){.kind=kind,.ticket=++g->ticket,.count=count,.pc=g->pc};
+    reply->step=g->wait;
+    return 0;
+}
+
+static token_row *slab_ple_buffer(graph *g) {
+    return g->slab->pair_ple_second?g->slab->pair_rows:slab_rows(g);
+}
+
+static void slab_ple_advance(graph *g) {
+    prefill_slab *s=g->slab;
+    if (s->pair==SLAB_PAIR_PREFIX) {
+        /* Each panel has its own read ticket at the same cursor and PC. */
+        s->pair_ple_second=!s->pair_ple_second;
+        if (s->pair_ple_second) return;
+    }
+    ++g->pc;
+}
+
+static int slab_ple(graph *g,qg_slab_reply *reply) {
+    prefill_slab *s=g->slab;
+    token_row *rows=slab_ple_buffer(g),*saved=g->rows;
+    g->rows=rows;
+    if (s->pair_ple_second) slab_position(g,s->cursor+QG_CHUNK);
+    ple_rows(g,reply->ple_ids);
+    if (s->pair_ple_second) slab_position(g,s->cursor);
+    g->rows=saved;
+    unsigned missing=0;
+    for (unsigned i=0;i<g->count*16;++i) {
+        uint32_t key=reply->ple_ids[i];
+        const uint8_t *raw=cached_ple(g,key);
+        if (!raw) {
+            s->ple_slots[missing]=i;
+            s->ple_keys[missing]=key;
+            reply->ple_ids[missing++]=key;
+        } else {
+            int rc=qx_dsp_decode_f32(8,raw,128,rows[i/16].mixed+128*(i%16));
+            if (rc) return rc;
+        }
+    }
+    if (missing) return slab_wait(g,QG_NEED_PLE,missing,reply);
+    slab_ple_advance(g);
+    return 0;
+}
+
+#ifdef QG_GDN_CHUNK
+/* Before attention, run row-local instructions and advance PLE in token order. */
+static int slab_pair_prefix(const graph *g) {
+    unsigned attention=g->slab->layer%4==3?QG_QSA:QG_GDN;
+    for (unsigned pc=g->pc;pc<g->plan_count;++pc) {
+        const qg_instruction *ins=g->plan+pc;
+        switch (ins->op) {
+        case QG_HC_DOWN: case QG_HC_MIX: case QG_PLE_ROWS: break;
+        case QG_COMPACT_MATRIX: if (ins->p.flag) return 0; break;
+        case QG_COMPACT_PARAM:
+            if (ins->p.src==attention) return 1;
+            if (ins->p.src!=QG_HC_NORM && ins->p.src!=QG_PLE) return 0;
+            break;
+        default: return 0;
+        }
+    }
+    return 0;
+}
+#endif
+
+static int slab_pair_suffix(const qg_instruction *ins) {
+    switch (ins->op) {
+    case QG_INJECT: case QG_HC_DOWN: case QG_HC_MIX: return 1;
+    case QG_COMPACT_MATRIX: return !ins->p.flag;
+    case QG_COMPACT_PARAM: return ins->p.src==QG_HC_NORM;
+    default: return 0;
+    }
+}
+
+static int slab_instruction(qx_dsp_context *ctx,graph *g,unsigned op,const qg_request *p,token_row *rows) {
+    token_row *saved=g->rows;
+    g->rows=rows;
+    int rc;
+    if (op==QG_COMPACT_PARAM && p->src==QG_PLE) {
+        QX_PROFILE_START(ctx,ple);
+        rc=execute_instruction(ctx,g,op,p,NULL,0,NULL);
+        QX_PROFILE_END(ctx,ple,QX_DSP_PLE);
+    } else rc=execute_instruction(ctx,g,op,p,NULL,0,NULL);
+    g->rows=saved;
+    return rc;
+}
+
+#ifdef QX_PREFILL_PROFILE
+static void capture_slab_groups(qg_prefill_capture *capture,prefill_slab *s) {
+    memcpy(capture->groups[s->layer],s->counts,sizeof(s->counts));
+    if (s->layer!=capture->layer) return;
+    for (unsigned i=0;i<s->count;++i) {
+        const slab_row *row=slab_at(s,i);
+        capture->tokens[i]=row->token;
+        memcpy(capture->experts[i],row->expert,sizeof(row->expert));
+        memcpy(capture->scales[i],row->route,sizeof(row->route));
+        capture->scales[i][QG_TOP]=row->shared;
+        memcpy(capture->inputs[i],row->input,sizeof(row->input));
+    }
+}
+#endif
+
+static int slab_step(qx_dsp_context *ctx,graph *g,qg_slab_reply *reply) {
+    prefill_slab *s=g->slab;
+    uint64_t start=QG_CLOCK_US();
+    for (int progressed=0;;progressed=1) {
+        if (progressed && QG_CLOCK_US()-start>=UINT64_C(4000000)) return slab_wait(g,QG_YIELD,0,reply);
+        qg_request p={.layer=s->layer};
+        int rc;
+        if (s->stage==SLAB_PANELS) {
+            if (s->cursor==s->count) {
+                QX_PROFILE_START(ctx,groups);
+                rc=slab_groups(s,NULL);
+                QX_PROFILE_END(ctx,groups,QX_DSP_GROUPS);
+#ifdef QX_PREFILL_PROFILE
+                if (!rc && g->capture) capture_slab_groups(g->capture,s);
+#endif
+            } else {
+                p.start=s->cursor;
+                p.rows=s->count-s->cursor;
+                if (p.rows>QG_CHUNK) p.rows=QG_CHUNK;
+                rc=slab_panel(ctx,g,&p);
+#ifdef QG_GDN_CHUNK
+                if (!rc && s->pair_rows && s->count-s->cursor>=GDN_TOKENS && slab_pair_prefix(g)) {
+                    QX_PROFILE_START(ctx,load);
+                    slab_load_rows(s,s->cursor+QG_CHUNK,QG_CHUNK,s->pair_rows);
+                    QX_PROFILE_END(ctx,load,QX_DSP_ACTIVATION);
+                    s->pair=SLAB_PAIR_PREFIX;
+                }
+#endif
+            }
+        } else if (s->stage==SLAB_ROUTED) {
+            rc=slab_save(ctx,g);
+            if (!rc) {
+                ++s->panels;
+                if (s->pair==SLAB_PAIR_FIRST) {
+                    /* Resume the second panel at the first unpaired instruction. */
+                    slab_position(g,s->cursor);
+                    s->pair=SLAB_PAIR_SECOND;
+                    s->stage=SLAB_PANEL_ACTIVE;
+                    g->pc=s->pair_next_pc;
+                } else {
+                    s->pair=SLAB_SINGLE;
+                    if (s->cursor<s->count) g->pc=s->layer_pc;
+                }
+            }
+        } else if (s->stage==SLAB_GROUPED) {
+            unsigned e=s->expert;
+            if (e>QG_EXPERTS) {
+                if (g->stage_lease.held) return -1;
+                rc=slab_command(ctx,g,QG_SLAB_ADVANCE,&p,NULL,0,NULL,0);
+                s->layer_pc=(g->pc+=2);
+            } else {
+                uint32_t key=qg_expert_key(s->layer,e);
+                routed_stage_record *staged=stage_expert(g,key);
+                p.src=e;
+                p.id=resident_slot(g,key,QG_BANKS);
+                if (!staged && p.id==QG_BANKS) {
+                    if (g->stage_lease.held) return -1;
+                    if (e==QG_EXPERTS) return suspend_decode(g,QG_NEED_BANK,&key,1,&reply->step);
+                    g->expert_cursor=e;
+                    rc=suspend_expert_group(g,s->layer,&reply->step);
+                    if (!rc) reply->prefetch_count=prefetch_expert_group(g,s->layer,reply->prefetch);
+                    return rc;
+                }
+                uint64_t before=QG_CLOCK_US();
+                QX_PROFILE_COMPUTE_BEGIN(ctx,1,details);
+                if (staged) {
+                    rc=slab_apply_expert(ctx,g,e,staged->data,staged->spec.type,QG_CHUNK,1);
+                    if (!rc && s->expert!=e) rc=stage_consumed(ctx,g,staged);
+                } else rc=slab_expert(ctx,g,&p,QG_CHUNK);
+                if (!rc) {
+                    uint64_t elapsed=QG_CLOCK_US()-before;
+                    g->service_us[QG_TIME_MOE]+=elapsed;
+                    QX_PROFILE_COMPUTE_END(ctx,details,elapsed);
+                    g->resident_experts+=s->expert!=e;
+                }
+            }
+        } else if ((s->stage==SLAB_COMPLETE && !s->want_head) ||
+                   (s->stage==SLAB_OUTPUT && g->pc==g->plan_count)) {
+            reply->step=(qg_reply){.kind=QG_DONE,.count=s->want_head,.pc=g->pc,
+                                   .value={s->want_head?g->next_token:0,s->panels,g->resident_experts}};
+            memcpy(reply->step.value+3,g->service_us,sizeof(g->service_us));
+            reply->step.value[QG_SLAB_GDN_CHUNKS]=s->gdn_hmx_chunks;
+            reply->step.value[QG_SLAB_DMA_PANELS]=s->dma.panels;
+            reply->step.value[QG_SLAB_DMA_HANDOFFS]=s->dma.handoffs;
+#ifdef QX_PREFILL_PROFILE
+            reply->prefetch[QG_SLAB_DENSE_STAGED]=s->dense_staged;
+            reply->prefetch[QG_SLAB_WIDE_EXPERT_TILES]=s->wide_expert_tiles;
+#endif
+            reply->layer=s->layer; reply->cursor=s->count;
+            rc=slab_command(ctx,g,QG_SLAB_CLOSE,&p,NULL,0,NULL,0);
+            if (!rc) {
+#ifdef QX_PREFILL_PROFILE
+                if (g->capture && reply->step.count) g->capture->magic=QG_PREFILL_CAPTURE_MAGIC;
+#endif
+                g->running=0;
+            }
+            return rc;
+        } else if (s->stage==SLAB_COMPLETE) {
+            rc=slab_command(ctx,g,QG_SLAB_OUTPUT,&p,NULL,0,NULL,0);
+        } else {
+            if (g->pc>=g->plan_count) return -1;
+            qg_instruction *ins=g->plan+g->pc;
+            if (s->pair==SLAB_PAIR_SUFFIX && !slab_pair_suffix(ins)) {
+                s->pair=SLAB_PAIR_FIRST;
+                s->pair_next_pc=g->pc;
+            }
+            p=ins->p;
+            if (ins->op==QG_PLE_ROWS) {
+                QX_PROFILE_START(ctx,ple);
+                rc=slab_ple(g,reply);
+                QX_PROFILE_END(ctx,ple,QX_DSP_PLE);
+                if (!rc && reply->step.kind==QG_NEED_PLE) return 0;
+            } else {
+                if (ins->op==QG_COMPACT_EXPERT) return -1;
+                if (ins->op==QG_COMPACT_MATRIX || ins->op==QG_COMPACT_PARAM) {
+                    uint32_t key=ins->op==QG_COMPACT_MATRIX?p.layer:p.start;
+                    p.id=resident_slot(g,key,p.id);
+                    if (p.id==QG_BANKS) return suspend_decode(g,QG_NEED_BANK,&key,1,&reply->step);
+                    ins->p.id=p.id;
+                }
+                s->dense_pair_done=0;
+                rc=slab_instruction(ctx,g,ins->op,&p,slab_rows(g));
+                if (!rc && (s->pair==SLAB_PAIR_PREFIX || s->pair==SLAB_PAIR_SUFFIX)) {
+                    unsigned param=ins->op==QG_COMPACT_PARAM?p.src:0;
+                    if (param==QG_GDN) {
+                        s->pair=SLAB_PAIR_SUFFIX;
+                    } else if (!s->dense_pair_done) {
+                        /* The second QSA panel reads the cache that the first panel updates. */
+                        int uses_position=param==QG_PLE || param==QG_QSA;
+                        if (uses_position) slab_position(g,s->cursor+QG_CHUNK);
+                        rc=slab_instruction(ctx,g,ins->op,&p,s->pair_rows);
+                        if (uses_position) slab_position(g,s->cursor);
+                        if (!rc && param==QG_QSA) s->pair=SLAB_PAIR_SUFFIX;
+                    }
+                }
+                if (!rc) ++g->pc;
+            }
+        }
+        if (rc) return rc;
+    }
+}
+
+static uint64_t slab_lease_generation(const graph *g) {
+    return g->stage_lease.held?g->stage_generation:0;
+}
+
+static int slab_graph_command(qx_dsp_context *ctx,graph *g,unsigned op,qg_request p,
+                              const uint8_t *data,size_t bytes,qg_slab_reply *reply) {
+    prefill_slab *s=g->slab;
+    if (!s || !g->plan || p.layer!=g->epoch || p.start!=s->base || p.rows!=s->count) return -1;
+    if (op==QG_SLAB_START) {
+        if (g->running || s->stage!=SLAB_PANELS || s->layer || s->cursor ||
+            p.flag>1 || p.src || p.dst || p.cols || p.id || bytes) return -1;
+#ifdef QX_PREFILL_PROFILE
+        if (g->capture && (s->base || s->count!=QG_PREFILL_CAPTURE_ROWS || !p.flag)) return -1;
+#endif
+        s->want_head=p.flag;
+        start_plan(g,op);
+    } else {
+        const qg_reply *w=&g->wait;
+        uint64_t generation;
+        if (g->running!=QG_SLAB_START || !w->kind || p.src!=w->kind || p.id!=w->ticket ||
+            p.dst!=s->layer || p.cols!=s->cursor || p.flag!=w->pc || g->pc!=w->pc ||
+            bytes<sizeof(generation)) return -1;
+        memcpy(&generation,data,sizeof(generation));
+        if (generation!=slab_lease_generation(g)) return -1;
+        data+=sizeof(generation); bytes-=sizeof(generation);
+        if (w->kind==QG_NEED_PLE) {
+            if (bytes!=136*w->count) return -1;
+            token_row *rows=slab_ple_buffer(g);
+            QX_PROFILE_START(ctx,ple);
+            for (unsigned i=0;i<w->count;++i) {
+                unsigned slot=s->ple_slots[i];
+                int rc=qx_dsp_decode_f32(8,data+136*i,128,rows[slot/16].mixed+128*(slot%16));
+                if (rc) { g->poisoned=1;return rc; }
+                remember_ple(g,s->ple_keys[i],data+136*i);
+            }
+            slab_ple_advance(g);
+            QX_PROFILE_END(ctx,ple,QX_DSP_PLE);
+        } else {
+            if (bytes) return -1;
+            if (w->kind==QG_NEED_EXPERTS) {
+                if (g->batch->filled!=w->count) return -1;
+            } else if (w->kind==QG_NEED_BANK) {
+                if (resident_slot(g,w->value[0],QG_BANKS)==QG_BANKS) return -1;
+            } else if (w->kind!=QG_YIELD) return -1;
+        }
+    }
+    g->wait.kind=0;
+    /* Each RPC acquires its own VTCM. Keep only the FP16 input across a wait. */
+    s->head_panel.input=NULL;
+    memset(reply,0,sizeof(*reply));
+    int rc=slab_step(ctx,g,reply);
+    if (rc) g->poisoned=1;
+    else if (g->running) {
+        reply->layer=s->layer; reply->cursor=s->cursor;
+        reply->generation=slab_lease_generation(g);
+    }
+    return rc;
+}

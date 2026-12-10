@@ -1,15 +1,44 @@
 #ifndef QX_KERNEL_H
 #define QX_KERNEL_H
 #include "qx_dsp.h"
+#include "dma.h"
 #include <HAP_compute_res.h>
+#ifdef QX_PREFILL_PROFILE
+#include "prefill_profile.h"
+#include <HAP_perf.h>
+#define QX_PROFILE_START(ctx, name) uint64_t name=(ctx)->profile ? HAP_perf_get_time_us() : 0
+#define QX_PROFILE_END(ctx, name, field) do { \
+    if ((ctx)->profile) (ctx)->profile[field]+=HAP_perf_get_time_us()-name; \
+} while (0)
+/* The compute interval contains some of the detailed timers. Charge each interval once. */
+static inline uint64_t qx_profile_details(const uint64_t *profile) {
+    uint64_t sum=0;
+    for (unsigned i=0;i<QX_DSP_COMPUTE;++i) sum+=profile[i];
+    return sum;
+}
+#define QX_PROFILE_COMPUTE_BEGIN(ctx, enabled, name) \
+    uint64_t name=(ctx)->profile && (enabled) ? qx_profile_details((ctx)->profile) : 0
+#define QX_PROFILE_COMPUTE_END(ctx, name, elapsed) do { \
+    if ((ctx)->profile) (ctx)->profile[QX_DSP_COMPUTE]+=(elapsed)-(qx_profile_details((ctx)->profile)-name); \
+} while (0)
+#else
+#define QX_PROFILE_START(ctx, name) ((void)(ctx))
+#define QX_PROFILE_END(ctx, name, field) ((void)(ctx))
+#define QX_PROFILE_COMPUTE_BEGIN(ctx, enabled, name) ((void)(ctx))
+#define QX_PROFILE_COMPUTE_END(ctx, name, elapsed) ((void)(ctx))
+#endif
 enum { QX_EXPERT_AUTO, QX_EXPERT_REFERENCE, QX_EXPERT_FORCE };
 struct qx_dsp_context {
     compute_res_attr_t res;
     unsigned resource, vtcm_bytes;
+#ifdef QX_PREFILL_PROFILE
+    uint64_t *profile;
+#endif
     uint8_t *vtcm;
-    int powered, locked;
+    int powered, locked, vtcm_verified;
     uint64_t tiles;
     uint16_t *expert_banks;
+    qx_dma *expert_dma;
     size_t expert_heap_peak;
     void *worker_owner;
     int worker_probe, expert_pipeline_mode;
@@ -21,4 +50,13 @@ static inline int qx_dsp_release_optional_heap(qx_dsp_context *ctx) {
     return ctx->release_optional_heap && ctx->release_optional_heap(ctx->heap_owner);
 }
 int qx_dsp_release(qx_dsp_context *ctx);
+#ifdef __cplusplus
+extern "C" {
+#endif
+/* Each decoder requires 32 lanes and a 128-byte aligned VTCM destination. */
+void qx_dsp_q8_narrow_tile(const uint8_t *block,uint16_t *out);
+void qx_dsp_dense_iq4_block(const uint8_t *block,uint16_t *out);
+#ifdef __cplusplus
+}
+#endif
 #endif

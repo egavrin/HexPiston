@@ -5,7 +5,9 @@
 #include "qx_hmx.h"
 /* Version 1 uses separate opcodes so an empty call has no payload. */
 enum { QB_EMPTY=160, QB_COPY, QB_DDR, QB_VTCM, QB_DECODE, QB_FP16, QB_PACKED, QB_HVX, QB_DDR_FLUSH,
-       QB_DIAG_MEMCPY, QB_DIAG_WORD, QB_DIAG_WORD_FLUSH, QB_MAP_READ, QB_MAP_OWNED, QB_DMA, QB_PROD_SERIAL, QB_PROD_WORKERS, QB_DENSE_DIRECT, QB_DENSE_HVX, QB_EXPERT_REFERENCE, QB_EXPERT_PIPELINE, QB_END };
+       QB_DIAG_MEMCPY, QB_DIAG_WORD, QB_DIAG_WORD_FLUSH, QB_MAP_READ, QB_MAP_OWNED, QB_DMA, QB_PROD_SERIAL, QB_PROD_WORKERS, QB_DENSE_DIRECT, QB_DENSE_HVX, QB_EXPERT_REFERENCE, QB_EXPERT_PIPELINE,
+       QB_DENSE64_REFERENCE, QB_DENSE64, QB_POISON_REFERENCE, QB_POISON_CANDIDATE, QB_EXPERT_AUTO,
+       QB_EXPERT_WIDE_REFERENCE, QB_EXPERT_WIDE, QB_EXPERT_WIDE_FALLBACK, QB_DENSE64_PAIR, QB_END };
 static inline int qb_valid_opcode(unsigned op) { return op>=QB_EMPTY && op<QB_END; }
 enum { QB_DMA_BYTES=2u<<20 };
 typedef struct { uint32_t tile,buffers,seed; } qb_dma_request;
@@ -15,6 +17,7 @@ typedef struct {
 } qb_dma_result;
 typedef struct { uint32_t type, m, n, k; } qb_shape;
 typedef struct { uint32_t types[3],m; } qb_expert_shape;
+typedef struct { qb_expert_shape expert; uint32_t shared; } qb_wide_expert_shape;
 typedef struct { uint32_t bytes, seed; } qb_memory;
 enum { QB_PAGE=4096, QB_PAR_DDR_BYTES=128u<<20, QB_PAR_COLUMNS=128 };
 typedef struct {
@@ -53,5 +56,8 @@ typedef struct {
     uint32_t first_bad_source_page, first_bad_destination_page, flush_status;
 } qb_copy_report;
 typedef struct { uint64_t loop_us; uint32_t value, status; } qb_result;
-typedef struct { uint64_t loop_us; uint32_t panels,grant_bytes,workers,reserved; } qb_expert_result;
+typedef struct { uint64_t loop_us; uint32_t prep_tiles,grant_bytes; } qb_dense64_result;
+/* Repeating either byte gives a finite float outside the binary16 range. */
+enum { QB_REFERENCE_BYTE=0x7f, QB_CANDIDATE_BYTE=0xfe };
+typedef struct { uint64_t loop_us; uint32_t panels,grant_bytes,workers,prep_tiles; } qb_expert_result;
 #endif

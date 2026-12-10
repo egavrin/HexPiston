@@ -37,25 +37,41 @@ static inline HVX_Vector q5_value(q5_words quant, HVX_Vector factor, HVX_Vector 
     return Q6_Vsf_vsub_VsfVsf(Q6_Vsf_vmpy_VsfVsf(factor, q), minimum);
 }
 
-static inline void q5_direct_group(const uint8_t *tile, const q5_tile_params *p,
-                                   unsigned group, HVX_Vector *out) {
-    q5_words scale = group < 4 ? p->scales[group] & 63u :
-        (p->scales[group+4] & 15u) | ((p->scales[group-4] >> 6) << 4);
-    q5_words min = group < 4 ? p->scales[group+4] & 63u :
-        (p->scales[group+4] >> 4) | ((p->scales[group] >> 6) << 4);
-    HVX_Vector factor = Q6_Vsf_vmpy_VsfVsf(p->d, Q6_Vsf_equals_Vw((HVX_Vector)scale));
-    HVX_Vector minimum = Q6_Vsf_vmpy_VsfVsf(p->dmin, Q6_Vsf_equals_Vw((HVX_Vector)min));
+static inline void q5_store_codes(q5_words codes, HVX_Vector factor, HVX_Vector minimum,
+                                  HVX_Vector *out) {
+    q5_words q[4];
+    q5_widen((HVX_Vector)codes, q);
+    out[0] = Q6_Vhf_vcvt_VsfVsf(q5_value(q[0],factor,minimum), q5_value(q[1],factor,minimum));
+    out[1] = Q6_Vhf_vcvt_VsfVsf(q5_value(q[2],factor,minimum), q5_value(q[3],factor,minimum));
+}
+
+static inline void q5_direct_pair(const uint8_t *tile, const q5_tile_params *p,
+                                  unsigned group, HVX_Vector *restrict even,
+                                  HVX_Vector *restrict odd) {
+    q5_words scales[2], mins[2];
+#pragma clang loop unroll(full)
+    for (unsigned lane = 0; lane < 2; ++lane) {
+        unsigned g = group + lane;
+        scales[lane] = group < 4 ? p->scales[g] & 63u :
+            (p->scales[g+4] & 15u) | ((p->scales[g-4] >> 6) << 4);
+        mins[lane] = group < 4 ? p->scales[g+4] & 63u :
+            (p->scales[g+4] >> 4) | ((p->scales[g] >> 6) << 4);
+    }
+    HVX_Vector factor0 = Q6_Vsf_vmpy_VsfVsf(p->d, Q6_Vsf_equals_Vw((HVX_Vector)scales[0]));
+    HVX_Vector factor1 = Q6_Vsf_vmpy_VsfVsf(p->d, Q6_Vsf_equals_Vw((HVX_Vector)scales[1]));
+    HVX_Vector minimum0 = Q6_Vsf_vmpy_VsfVsf(p->dmin, Q6_Vsf_equals_Vw((HVX_Vector)mins[0]));
+    HVX_Vector minimum1 = Q6_Vsf_vmpy_VsfVsf(p->dmin, Q6_Vsf_equals_Vw((HVX_Vector)mins[1]));
+    /* The groups share the high-bit plane and the two nibbles of the low plane. */
+    const uint8_t *low_plane = tile + 32*(48+16*group);
     /* Hexagon 19.0.02 can miscompile the epilogue for the last paired lanes. */
 #pragma clang loop pipeline(disable)
     for (unsigned depth = 0; depth < 32; depth += 4) {
-        q5_words high = (q5_words)q5_load(tile + 32*(16+depth));
-        q5_words low = (q5_words)q5_load(tile + 32*(48+32*(group/2)+depth));
-        q5_words codes = ((low >> (4*(group&1))) & 0x0f0f0f0fu) | (((high >> group) & 0x01010101u) << 4);
-        q5_words q[4];
-        q5_widen((HVX_Vector)codes, q);
-        /* vcvt pairs adjacent K values for all output channels in HMX order. */
-        out[depth/2] = Q6_Vhf_vcvt_VsfVsf(q5_value(q[0],factor,minimum), q5_value(q[1],factor,minimum));
-        out[depth/2+1] = Q6_Vhf_vcvt_VsfVsf(q5_value(q[2],factor,minimum), q5_value(q[3],factor,minimum));
+        q5_words high_bits = (q5_words)q5_load(tile + 32*(16+depth)) >> group;
+        q5_words low = (q5_words)q5_load(low_plane + 32*depth);
+        q5_words codes0 = (low & 0x0f0f0f0fu) | ((high_bits << 4) & 0x10101010u);
+        q5_words codes1 = ((low >> 4) & 0x0f0f0f0fu) | ((high_bits << 3) & 0x10101010u);
+        q5_store_codes(codes0, factor0, minimum0, even + depth/2);
+        q5_store_codes(codes1, factor1, minimum1, odd + depth/2);
     }
 }
 #endif

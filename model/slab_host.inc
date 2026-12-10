@@ -1,66 +1,277 @@
-static int slab_run(qx_model *m,const uint32_t *ids,unsigned count,unsigned panel,int record) {
+static int slab_read_rpc(qx_model *m,unsigned op,qg_request p,unsigned bytes,qg_slab_reply *reply,
+                         routed_pool *pool,routed_reader batch,routed_io *usage) {
+    /* Readers write only to reserved host cache slots. The mapped stage stays read-only. */
+    routed_reader workers[2]={batch,batch};
+    queue_reads(pool,workers);
+    double start=now();
+    int rc=rpc(m,op,p,bytes,reply,sizeof(*reply));
+    double end=now();
+    uint64_t overlap_us;
+    /* A failed read leaves an invalid slot for the next demand read to retry. */
+    finish_reads(m,pool,workers,start,end,&overlap_us,usage);
+    m->stats.routed_overlap_us+=overlap_us;
+#ifdef QX_PREFILL_PROFILE
+    if (usage) usage->overlap_us+=overlap_us;
+#endif
+    return rc;
+}
+static int slab_rpc(qx_model *m,unsigned op,qg_request p,unsigned bytes,qg_slab_reply *reply,
+                    const uint32_t *keys,unsigned count,routed_io *usage) {
+    if (!count || !m->route_stage_pending)
+        return rpc(m,op,p,bytes,reply,sizeof(*reply));
+    routed_pool *pool=open_routed_pool(m);
+    if (!pool) return rpc(m,op,p,bytes,reply,sizeof(*reply));
+
+    routed_read jobs[QG_TOP];
+    unsigned queued=0,base=qg_expert_key(m->layer,0);
+    ++m->cache.batch;
+    for (unsigned i=0;i<count;++i) {
+        if (keys[i]<base || keys[i]>=base+QG_EXPERTS || (i && keys[i]<=keys[i-1])) return -1;
+        routed_read job={.expert=keys[i]-base};
+        TRY(describe_expert(m,job.expert,&job.record));
+        job.cache_slot=routed_cache_slot(&m->cache,m->layer,job.expert,job.record.total,&job.cache_hit);
+        if (job.cache_slot && !job.cache_hit) jobs[queued++]=job;
+    }
+    if (!queued) return rpc(m,op,p,bytes,reply,sizeof(*reply));
+
+    routed_reader batch={.model=m,.jobs=jobs,.layer=m->layer,.count=queued};
+    return slab_read_rpc(m,op,p,bytes,reply,pool,batch,usage);
+}
+
+typedef struct {
+    routed_io io;
+    routed_slot *slots[QX_PACK_RUN_MAX];
+    unsigned layer,first,attempted,transition_seen;
+    double transition_s,demand_refill_s;
+} slab_replay;
+
+#ifdef QX_PREFILL_PROFILE
+static int slab_replay_rpc(qx_model *m,unsigned op,qg_request p,unsigned bytes,qg_slab_reply *reply,
+                           slab_replay *replay) {
+    replay->attempted=1;
+    routed_pool *pool=open_routed_pool(m);
+    qx_pack_record record;
+    if (!pool || qx_pack_get(m->pack,replay->layer,replay->first,&record) ||
+        record.bytes>QX_HMX_SLOT_BYTES-sizeof(qg_request)-sizeof(qg_bank_spec))
+        return rpc(m,op,p,bytes,reply,sizeof(*reply));
+
+    routed_read jobs[QX_PACK_RUN_MAX];
+    unsigned queued=0;
+    ++m->cache.batch;
+    for (unsigned i=0;i<QX_PACK_RUN_MAX;++i) {
+        routed_read job={.expert=replay->first+i,.record={.total=record.bytes}};
+        job.cache_slot=routed_cache_slot(&m->cache,replay->layer,job.expert,job.record.total,&job.cache_hit);
+        if (job.cache_slot && !job.cache_hit) {
+            replay->slots[i]=job.cache_slot;
+            jobs[queued++]=job;
+        }
+    }
+    if (!queued) return rpc(m,op,p,bytes,reply,sizeof(*reply));
+
+    routed_reader batch={.model=m,.jobs=jobs,.layer=replay->layer,.count=queued};
+    int rc=slab_read_rpc(m,op,p,bytes,reply,pool,batch,&replay->io);
+    for (unsigned i=0;i<queued;++i) {
+        routed_slot *slot=jobs[i].cache_slot;
+        if (slot->valid) slot->valid=ROUTED_REPLAY_VALID;
+        else *slot=(routed_slot){0};
+    }
+    return rc;
+}
+static void drop_slab_replay(const slab_replay *replay) {
+    for (unsigned i=0;i<QX_PACK_RUN_MAX;++i) {
+        routed_slot *slot=replay->slots[i];
+        if (slot && slot->valid==ROUTED_REPLAY_VALID) *slot=(routed_slot){0};
+    }
+}
+#endif
+
+static int slab_run(qx_model *m,const uint32_t *ids,unsigned count,unsigned panel,uint32_t *next,
+                    slab_replay *replay) {
     TRY(prepare_fixed(m));
+    TRY(publish_plan(m));
     uint64_t allocated=0;
     TRY(rpc(m,QG_SLAB_OPEN,(qg_request){.rows=count,.start=m->position},0,&allocated,sizeof(allocated)));
-    if (allocated>m->stats.slab_peak_bytes) m->stats.slab_peak_bytes=allocated;
-    const qx_tensor *t=m->embedding;
     for (unsigned off=0;off<count;off+=panel) {
         unsigned n=count-off<panel?count-off:panel;
-        uint8_t *raw=payload(m); memcpy(raw,ids+off,n*4);
-        for (unsigned j=0;j<n;++j)
-            TRY(compact_read(m,m->trunk,t,(uint64_t)ids[off+j]*t->row_bytes,0,raw+n*4+j*t->row_bytes,t->row_bytes));
-        TRY(rpc(m,QG_SLAB_FILL,(qg_request){.start=off,.rows=n},n*(4+t->row_bytes),NULL,0));
+        TRY(compact_embeddings(m,ids+off,n));
+        TRY(rpc(m,QG_SLAB_FILL,(qg_request){.start=off,.rows=n},n*(4+m->embedding->row_bytes),NULL,0));
     }
-    uint64_t experts_before=m->stats.slab_experts;
-    for (m->layer=0;m->layer<40;++m->layer) {
-        for (unsigned off=0;off<count;off+=panel) {
-            unsigned n=count-off<panel?count-off:panel;
-            m->recording=record && !off;
-            m->count=n;
-            TRY(rpc(m,QG_SLAB_PANEL,(qg_request){.layer=m->layer,.start=off,.rows=n},0,NULL,0));
-            TRY(layer_prefix(m));
-            TRY(route_panel(m,NULL));
-            TRY(rpc(m,QG_SLAB_SAVE,(qg_request){.layer=m->layer},0,NULL,0));
-            ++m->stats.slab_panels;
+
+    qg_request p={.layer=m->epoch,.start=m->position,.rows=count,.flag=next!=NULL};
+    unsigned op=QG_SLAB_START,bytes=0,ticket=0,layer=0,cursor=0,pc=0;
+    uint64_t generation=0,overlap_before=m->stats.routed_overlap_us;
+    uint32_t prefetch[QG_TOP];
+    unsigned prefetch_count=0;
+    unsigned panels=40*((count+panel-1)/panel);
+    routed_io *demand_io=NULL,*prefetch_io=NULL;
+#ifdef QX_PREFILL_PROFILE
+    routed_io demand={0},ahead={0},target_demand={0};
+    if (m->profile) { demand_io=&demand;prefetch_io=&ahead; }
+#else
+    (void)replay;
+#endif
+    for (;;) {
+        qg_slab_reply reply;
+        int rc;
+#ifdef QX_PREFILL_PROFILE
+        int transition=replay && !replay->transition_seen && !prefetch_count && m->route_stage_pending &&
+                       op==QG_SLAB_RESUME && p.src==QG_NEED_EXPERTS && p.dst+1==replay->layer;
+        double transition_start=transition?now():0;
+        if (transition && replay->first<QG_EXPERTS)
+            rc=slab_replay_rpc(m,op,p,bytes,&reply,replay);
+        else
+#endif
+            rc=slab_rpc(m,op,p,bytes,&reply,prefetch,prefetch_count,prefetch_io);
+#ifdef QX_PREFILL_PROFILE
+        if (transition) {
+            replay->transition_seen=1;
+            replay->transition_s=now()-transition_start;
         }
-        m->recording=record;
-        uint16_t counts[QG_EXPERTS+1];
-        TRY(rpc(m,QG_SLAB_GROUPS,(qg_request){.layer=m->layer},0,counts,sizeof(counts)));
-        unsigned assignments=0;
-        for (unsigned e=0;e<QG_EXPERTS;++e) assignments+=counts[e];
-        if (assignments!=count*QG_TOP || counts[QG_EXPERTS]!=count) return -1;
-        for (unsigned e=0;e<=QG_EXPERTS;++e) if (counts[e]) {
-            unsigned slot;
-            TRY(ensure_expert(m,e,&slot));
-            TRY(rpc(m,QG_SLAB_EXPERT,(qg_request){.layer=m->layer,.src=e,.id=slot},0,NULL,0));
-            ++m->stats.compact_experts; ++m->stats.expert_sets; ++m->stats.slab_experts;
+#endif
+        if (rc) {
+            fprintf(stderr,"slab_failure pos=%u layer=%u cursor=%u pc=%u kind=%u ticket=%u\n",
+                    m->position,layer,cursor,pc,p.src,ticket);
+            return rc;
         }
-        TRY(rpc(m,QG_SLAB_ADVANCE,(qg_request){.layer=m->layer},0,NULL,0));
+        const qg_reply *step=&reply.step;
+        if (reply.prefetch_count>QG_TOP || (reply.prefetch_count && step->kind!=QG_NEED_EXPERTS)) return -1;
+        prefetch_count=0;
+        if (reply.generation && (!m->route_stage_pending || reply.generation!=generation ||
+            step->kind!=QG_YIELD)) return -1;
+        generation=reply.generation;
+        m->route_stage_pending=generation!=0;
+        if (step->kind==QG_DONE) {
+            unsigned experts=step->value[2],gdn_chunks=step->value[QG_SLAB_GDN_CHUNKS];
+            unsigned dma_panels=step->value[QG_SLAB_DMA_PANELS],dma_handoffs=step->value[QG_SLAB_DMA_HANDOFFS];
+            if (reply.layer!=40 || reply.cursor!=count || step->count!=(unsigned)(next!=NULL) ||
+                step->value[1]!=panels || experts<40*(QG_TOP+1) || experts>40*(QG_EXPERTS+1) ||
+                gdn_chunks>30*(count/(2*QG_CHUNK)) || dma_handoffs>dma_panels || (next && step->value[0]>=QG_VOCAB)) return -1;
+            uint64_t us[QG_TIME_COUNT];
+            memcpy(us,step->value+3,sizeof(us));
+            m->stats.resident_head_us+=us[QG_TIME_HEAD];m->stats.resident_dense_us+=us[QG_TIME_DENSE];
+            m->stats.resident_moe_us+=us[QG_TIME_MOE];m->stats.resident_gdn_us+=us[QG_TIME_GDN];
+            m->stats.resident_qsa_us+=us[QG_TIME_QSA];
+            m->stats.slab_panels+=panels;
+            m->stats.slab_experts+=experts;
+            m->stats.compact_experts+=experts;
+            m->stats.expert_sets+=experts;
+            m->stats.ple_rows+=16*count;
+            if (next) m->stats.compact_head_windows+=(QG_VOCAB+QG_HEAD_ROWS-1)/QG_HEAD_ROWS;
+            if (allocated>m->stats.slab_peak_bytes) m->stats.slab_peak_bytes=allocated;
+            ++m->stats.prefill_slabs;
+            fprintf(stderr,"prefill_slab start=%u rows=%u panel=%u layers=40 panel_visits=%u expert_records=%u route_assignments=%u scratch_bytes=%llu gdn_hmx_chunks=%u"
+                           " prefetch_io_rpc_overlap_us=%llu dma_panels=%u dma_handoffs=%u\n",
+                    m->position,count,panel,panels,experts,count*40*QG_TOP,(unsigned long long)allocated,gdn_chunks,
+                    (unsigned long long)(m->stats.routed_overlap_us-overlap_before),dma_panels,dma_handoffs);
+#ifdef QX_PREFILL_PROFILE
+            demand.logical_bytes+=target_demand.logical_bytes;
+            demand.pack_bytes+=target_demand.pack_bytes;
+            demand.pack_ranges+=target_demand.pack_ranges;
+            demand.wait_s+=target_demand.wait_s;
+            if (m->profile)
+                fprintf(stderr,"prefill_dense64 start=%u rows=%u staged_projections=%u\n",
+                        m->position,count,reply.prefetch[QG_SLAB_DENSE_STAGED]);
+            if (m->profile)
+                fprintf(stderr,"prefill_expert_wide start=%u rows=%u prep_tiles=%u\n",
+                        m->position,count,reply.prefetch[QG_SLAB_WIDE_EXPERT_TILES]);
+            if (m->profile)
+                fprintf(stderr,"prefill_routed_io start=%u rows=%u logical_bytes=%llu demand_pack_bytes=%llu"
+                               " prefetch_pack_bytes=%llu demand_pack_ranges=%llu prefetch_pack_ranges=%llu"
+                               " demand_reader_wait_us=%llu prefetch_reader_wait_us=%llu\n",
+                        m->position,count,(unsigned long long)demand.logical_bytes,(unsigned long long)demand.pack_bytes,
+                        (unsigned long long)ahead.pack_bytes,(unsigned long long)demand.pack_ranges,
+                        (unsigned long long)ahead.pack_ranges,(unsigned long long)(demand.wait_s*1e6),
+                        (unsigned long long)(ahead.wait_s*1e6));
+            if (replay) {
+                const routed_io *io=&replay->io;
+                m->profile->slab_replay.attempted=replay->attempted;
+                m->profile->slab_replay.transition_seen=replay->transition_seen;
+                m->profile->slab_replay.pack_bytes=io->pack_bytes;
+                m->profile->slab_replay.pack_ranges=io->pack_ranges;
+                m->profile->slab_replay.supplied_hits=target_demand.replay_hits;
+                m->profile->slab_replay.supplied_bytes=target_demand.replay_bytes;
+                m->profile->slab_replay.reader_wait_us=(uint64_t)(io->wait_s*1e6);
+                m->profile->slab_replay.reader_wall_us=io->reader_wall_us;
+                m->profile->slab_replay.overlap_us=io->overlap_us;
+                m->profile->slab_replay.transition_resume_us=(uint64_t)(replay->transition_s*1e6);
+                m->profile->slab_replay.demand_refill_us=(uint64_t)(replay->demand_refill_s*1e6);
+                m->profile->slab_replay.demand_reader_wait_us=(uint64_t)(target_demand.wait_s*1e6);
+                m->profile->slab_replay.demand_pack_bytes=target_demand.pack_bytes;
+                m->profile->slab_replay.demand_pack_ranges=target_demand.pack_ranges;
+            }
+#endif
+            if (next) *next=step->value[0];
+            return 0;
+        }
+        if (step->ticket<=ticket || reply.layer<layer || reply.layer>40 || reply.cursor>count ||
+            (reply.layer==layer && (reply.cursor<cursor || (reply.cursor==cursor && step->pc<pc))) ||
+            step->pc>m->plan_count || (step->kind!=QG_YIELD && step->pc==m->plan_count)) return -1;
+        layer=reply.layer; cursor=reply.cursor; pc=step->pc; ticket=step->ticket;
+        p=(qg_request){.layer=m->epoch,.start=m->position,.rows=count,.id=ticket,
+                       .src=step->kind,.dst=layer,.cols=cursor,.flag=pc};
+        op=QG_SLAB_RESUME;
+        bytes=sizeof(generation);
+        const qg_instruction *ins=m->plan+pc;
+        if (step->kind==QG_YIELD) {
+            if (step->count) return -1;
+            ++m->stats.resident_yields;
+        } else {
+            ++m->stats.resident_misses;
+            if (step->kind==QG_NEED_PLE) {
+                if (ins->op!=QG_PLE_ROWS || layer!=1 || !step->count || step->count>QG_CHUNK*16) return -1;
+                TRY(read_ple(m,m->ple_table,reply.ple_ids,step->count,(uint8_t *)payload(m)+bytes));
+                bytes+=136*step->count;
+            } else if (step->kind==QG_NEED_EXPERTS) {
+                if (cursor!=count || ins->op!=QG_COMPACT_EXPERT || ins->p.layer!=layer) return -1;
+                qg_request publish={.layer=m->epoch,.start=m->position,.id=ticket,.dst=layer,.cols=cursor};
+#ifdef QX_PREFILL_PROFILE
+                if (replay && layer==replay->layer) {
+                    double start=now();
+                    TRY(refill_layer(m,step,0,publish,&generation,&target_demand));
+                    replay->demand_refill_s+=now()-start;
+                } else
+#endif
+                    TRY(refill_layer(m,step,0,publish,&generation,demand_io));
+                prefetch_count=reply.prefetch_count;
+                memcpy(prefetch,reply.prefetch,prefetch_count*sizeof(*prefetch));
+            } else if (step->kind==QG_NEED_BANK) {
+                unsigned key=step->value[0];
+                if (step->count!=1 || find_bank(m,key)!=QG_BANKS) return -1;
+                if (ins->op==QG_COMPACT_EXPERT) {
+                    if (ins->p.layer!=layer || key!=qg_expert_key(layer,QG_EXPERTS)) return -1;
+                    m->layer=layer;
+                    unsigned slot;
+                    TRY(ensure_expert(m,QG_EXPERTS,&slot));
+                } else TRY(refill_fixed(m,ins,key));
+            } else return -1;
+        }
+        memcpy(payload(m),&generation,sizeof(generation));
     }
-    if (m->next) {
-        m->count=1;
-        TRY(rpc(m,QG_SLAB_OUTPUT,(qg_request){.layer=40},0,NULL,0));
-        TRY(output_head(m));
-    }
-    TRY(rpc(m,QG_SLAB_CLOSE,(qg_request){.layer=40},0,NULL,0));
-    ++m->stats.prefill_slabs;
-    fprintf(stderr,"prefill_slab start=%u rows=%u panel=%u layers=40 panel_visits=%u expert_records=%llu route_assignments=%u scratch_bytes=%llu\n",
-            m->position,count,panel,40*((count+panel-1)/panel),(unsigned long long)(m->stats.slab_experts-experts_before),
-            count*40*QG_TOP,(unsigned long long)allocated);
-    return 0;
 }
+
 int qx_model_prefill_slab(qx_model *m,const uint32_t *ids,unsigned count,unsigned panel,float *logits,uint32_t *next) {
     if (panel!=QG_CHUNK || logits) return -1;
     if (!m || m->failed ||
         !ids || !count || count>QG_SLAB_MAX || count>m->context-m->position) return -1;
     for (unsigned i=0;i<count;++i) if (ids[i]>=QG_VOCAB) return -1;
-    if (next) TRY(start_recording(m));
-    int record=m->recording;
-    m->next=next;
-    if (m->mtp) memcpy(m->mtp_ids+m->position,ids,count*4);
-    int rc=slab_run(m,ids,count,panel,record);
-    m->next=NULL; m->recording=record;
-    rc=finish_recording(m,rc);
-    if (rc) m->failed=1; else m->position+=count;
+    slab_replay *experiment=NULL;
+#ifdef QX_PREFILL_PROFILE
+    slab_replay replay={0};
+    if (m->profile && !m->position && count==QG_PREFILL_CAPTURE_ROWS) {
+        replay.layer=m->profile->slab_replay.layer;
+        replay.first=m->profile->slab_replay.first;
+        if (replay.layer && replay.layer<40 &&
+            (replay.first<=QG_EXPERTS-QX_PACK_RUN_MAX || replay.first==QG_EXPERTS)) experiment=&replay;
+    }
+#endif
+    int rc=slab_run(m,ids,count,panel,next,experiment);
+#ifdef QX_PREFILL_PROFILE
+    if (experiment) drop_slab_replay(experiment);
+#endif
+    if (rc) m->failed=1;
+    else {
+        if (m->mtp) memcpy(m->mtp_ids+m->position,ids,count*4);
+        m->position+=count;
+    }
     return rc;
 }

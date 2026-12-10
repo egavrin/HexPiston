@@ -9,7 +9,7 @@ static int selection(unsigned full) {
     uint8_t keep[514];
     for (unsigned h=0;h<4;++h) query[h*128+100]=1;
     for (unsigned b=0;b<full;++b) index[b*128+100]=(float)(b+1)/1024;
-    select_groups(query,index,full,groups,keep);
+    qsa_keep_groups(query,index,full,groups,keep);
     for (unsigned b=0;b<full;++b) {
         unsigned expected=full<=512 || b>=full-512;
         if (keep[b]!=expected) {

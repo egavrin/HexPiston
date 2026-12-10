@@ -260,6 +260,13 @@ bool owns(const qx_weights *file, const qx_tensor *tensor) {
     return tensor && qx_weights_at(file, tensor->ordinal) == tensor;
 }
 
+constexpr size_t ple_row_bytes = 136;
+
+bool is_ple_table(const qx_tensor &tensor) {
+    return tensor.rank == 2 && tensor.type == 8 && tensor.dims[0] == 128 &&
+           tensor.row_bytes == ple_row_bytes;
+}
+
 // Keep scratch space bounded when a caller requests an entire expert or vocabulary projection.
 template<typename T>
 int decode(const qx_weights *file, const qx_tensor *t, uint64_t expert,
@@ -345,6 +352,16 @@ int qx_weights_verify(const qx_weights *file, qx_weight_role role, char *error, 
     }
 }
 
+void qx_weights_advise_ple_random(const qx_weights *file) {
+#ifdef POSIX_FADV_RANDOM
+    const qx_tensor *table = qx_weights_at(file, 0);
+    if (table && is_ple_table(*table))
+        (void)posix_fadvise(file->fd, 0, 0, POSIX_FADV_RANDOM);
+#else
+    (void)file;
+#endif
+}
+
 void qx_weights_close(qx_weights *file) { delete file; }
 void qx_weights_enable_stats(qx_weights *file, int enabled) {
     if (file) file->measure.store(enabled != 0, std::memory_order_relaxed);
@@ -376,12 +393,12 @@ int qx_weights_raw(const qx_weights *file, const qx_tensor *t, uint64_t offset, 
     return read_at(file->fd, t->offset + offset, out, bytes) ? 0 : -1;
 }
 
-int qx_weights_ple_rows(const qx_weights *file, const qx_tensor *t, const uint32_t *rows,
-                        size_t count, void *out, size_t capacity, qx_row_io *io) {
-    constexpr size_t stride = 136, page = 4096, limit = 16;
+template<size_t limit, bool merge_page_gaps>
+static int ple_rows(const qx_weights *file, const qx_tensor *t, const uint32_t *rows,
+                    size_t count, void *out, size_t capacity, qx_row_io *io) {
+    constexpr size_t stride = ple_row_bytes, page = 4096;
     if (io) *io = {};
-    if (!owns(file, t) || t->rank != 2 || t->type != 8 || t->dims[0] != 128 ||
-        t->row_bytes != stride || count > limit || capacity < count * stride ||
+    if (!owns(file, t) || !is_ple_table(*t) || count > limit || capacity < count * stride ||
         (count && (!rows || !out))) return -1;
 
     struct Request { uint64_t offset; size_t slot; };
@@ -400,7 +417,8 @@ int qx_weights_ple_rows(const qx_weights *file, const qx_tensor *t, const uint32
         size_t next = first + 1;
         while (next < count) {
             uint64_t pos = requests[next].offset;
-            if ((pos > end && pos / page != (end - 1) / page) || pos + stride - start > sizeof(scratch)) break;
+            if (pos > end && (!merge_page_gaps || pos / page != (end - 1) / page)) break;
+            if (pos + stride - start > sizeof(scratch)) break;
             end = pos + stride;
             ++next;
         }
@@ -418,6 +436,16 @@ int qx_weights_ple_rows(const qx_weights *file, const qx_tensor *t, const uint32
     }
     if (io) *io = totals;
     return 0;
+}
+
+int qx_weights_ple_rows(const qx_weights *file, const qx_tensor *t, const uint32_t *rows,
+                        size_t count, void *out, size_t capacity, qx_row_io *io) {
+    return ple_rows<16, true>(file, t, rows, count, out, capacity, io);
+}
+
+int qx_weights_ple_panel(const qx_weights *file, const qx_tensor *t, const uint32_t *rows,
+                         size_t count, void *out, size_t capacity, qx_row_io *io) {
+    return ple_rows<512, false>(file, t, rows, count, out, capacity, io);
 }
 
 int qx_weights_meta(const qx_weights *file, const char *key, uint32_t *type, uint64_t *bytes) {

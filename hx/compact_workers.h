@@ -4,18 +4,24 @@
 #ifdef __cplusplus
 extern "C" {
 #endif
-enum { QX_WORKER_PANEL=128 };
+enum { QX_WORKER_PANEL=128, QX_WORKER_COUNT=4 };
 typedef struct qx_compact_workers qx_compact_workers;
 typedef void (*qx_decode_rows)(unsigned type,const uint8_t *raw,unsigned rows,unsigned k,uint16_t *out);
+void qx_compact_decode_rows(unsigned type,const uint8_t *raw,unsigned rows,unsigned k,uint16_t *out);
 qx_compact_workers *qx_workers_for_matrix(qx_dsp_context *,unsigned type,unsigned m,unsigned n,unsigned k);
 uint16_t *qx_workers_submit(qx_compact_workers *,qx_decode_rows,unsigned type,const uint8_t *raw,
                             unsigned rows,unsigned k,unsigned stride,unsigned buffer,uint16_t *bank);
+qx_compact_workers *qx_workers_for_dense(qx_dsp_context *);
+void qx_workers_submit_dense(qx_compact_workers *,unsigned type,const uint8_t *raw,unsigned k,uint16_t *bank);
 uint16_t *qx_expert_bank(qx_dsp_context *,unsigned k,unsigned buffer);
 void qx_pack_expert_tiles(const uint16_t *,unsigned rows,unsigned k,uint16_t *bank);
 void qx_consume_expert_tiles(qx_dsp_context *,const qx_activation_panel *,unsigned n,const uint16_t *bank,
                              float *dst,unsigned stride);
 void qx_compact_expert_pair(qx_dsp_context *,const qx_activation_panel *,qx_compact_workers *,
                             const void *gate,const void *up,uint16_t *middle);
+int qx_compact_expert_dma(qx_dsp_context *,const qx_activation_panel *,qx_compact_workers *,
+                          const uint8_t *const weights[3],const uint32_t types[3],uint16_t *middle,float *y,
+                          qx_expert_dma_counts *counts);
 void qx_consume_expert_pair(qx_dsp_context *,const qx_activation_panel *,const uint16_t *bank,
                             __fp16 *gate,uint16_t *middle,unsigned stride);
 void qx_workers_finish(qx_compact_workers *);

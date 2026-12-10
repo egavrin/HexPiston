@@ -13,36 +13,46 @@
 #include "compact_workers.h"
 #include "activation.h"
 #include "q5_head_tile.h"
+#include "q5_head_argmax.h"
 
 enum { WIDTH = 32, TILE = 2048 };
 enum { MIN_WORKSPACE=4*TILE, MAX_WORKSPACE=1u<<20 };
 
-static int request_workspace(qx_dsp_context *ctx,unsigned bytes) {
+enum { IQ4_NARROW_ROWS=3, IQ4_GROUPS=256/WIDTH };
+enum { DEEP_GROUP=8, DEEP_BYTES=DEEP_GROUP*TILE };
+
+static int request_workspace(qx_dsp_context *ctx,unsigned bytes,int verify) {
     int rc=HAP_compute_res_attr_init(&ctx->res);
-    if (!rc) rc=HAP_compute_res_attr_set_vtcm_param(&ctx->res,bytes,bytes==MIN_WORKSPACE);
+    if (!rc) rc=verify ? HAP_compute_res_attr_set_vtcm_param_v2(&ctx->res,bytes,bytes,0) :
+                         HAP_compute_res_attr_set_vtcm_param(&ctx->res,bytes,bytes==MIN_WORKSPACE);
     if (!rc) rc=HAP_compute_res_attr_set_hmx_param(&ctx->res,1);
     if (rc) return rc;
     ctx->resource=HAP_compute_res_acquire(&ctx->res,100000);
     if (!ctx->resource) return AEE_ENOMEMORY;
-    ctx->vtcm_bytes=bytes;
-    ctx->vtcm=HAP_compute_res_attr_get_vtcm_ptr(&ctx->res);
-    if (!ctx->vtcm || (uintptr_t)ctx->vtcm%TILE) return AEE_EBADSTATE;
+    void *base=NULL;
+    unsigned grant=bytes;
+    if (verify) rc=HAP_compute_res_attr_get_vtcm_ptr_v2(&ctx->res,&base,&grant);
+    else base=HAP_compute_res_attr_get_vtcm_ptr(&ctx->res);
+    if (!rc && (!base || (uintptr_t)base%TILE || grant<MIN_WORKSPACE)) rc=AEE_EBADSTATE;
+    if (rc) {
+        if (verify) {
+            int release=HAP_compute_res_release(ctx->resource);
+            if (release) return release;
+            ctx->resource=0;
+        }
+        return rc;
+    }
+    ctx->vtcm=base;
+    ctx->vtcm_bytes=grant;
+    ctx->vtcm_verified=verify;
     return 0;
 }
 
-static int acquire(qx_dsp_context *ctx,unsigned tiles,unsigned preferred) {
-    if (ctx->locked) return 0;
-    /* Use the original four-tile workspace when the panel exceeds 1 MiB or the larger request fails. */
-    unsigned bytes=MIN_WORKSPACE;
-    if (tiles<=MAX_WORKSPACE/TILE-3) bytes=((tiles+3)*TILE+4095u)&~4095u;
-    int rc=request_workspace(ctx,preferred>bytes?preferred:bytes);
-    if (rc && !ctx->resource && preferred>bytes) rc=request_workspace(ctx,bytes);
-    if (rc && !ctx->resource && bytes>MIN_WORKSPACE) rc=request_workspace(ctx,MIN_WORKSPACE);
-    if (rc) return rc;
+static int lock_workspace(qx_dsp_context *ctx) {
     HAP_power_request_t power = {0};
     power.type = HAP_power_set_HMX;
     power.hmx.power_up = 1;
-    rc = HAP_power_set(&ctx->res, &power);
+    int rc = HAP_power_set(&ctx->res, &power);
     if (rc) return rc;
     ctx->powered = 1;
     rc = HAP_compute_res_hmx_lock2(ctx->resource,HAP_COMPUTE_RES_HMX_NON_SHARED);
@@ -53,11 +63,29 @@ static int acquire(qx_dsp_context *ctx,unsigned tiles,unsigned preferred) {
     return 0;
 }
 
+static int acquire(qx_dsp_context *ctx,unsigned tiles,unsigned preferred) {
+    if (ctx->locked) return 0;
+    QX_PROFILE_START(ctx,start);
+    /* Use the original four-tile workspace when the panel exceeds 1 MiB or the larger request fails. */
+    unsigned bytes=MIN_WORKSPACE;
+    if (tiles<=MAX_WORKSPACE/TILE-3) bytes=((tiles+3)*TILE+4095u)&~4095u;
+    int rc=request_workspace(ctx,preferred>bytes?preferred:bytes,0);
+    if (rc && !ctx->resource && preferred>bytes) rc=request_workspace(ctx,bytes,0);
+    if (rc && !ctx->resource && bytes>MIN_WORKSPACE) rc=request_workspace(ctx,MIN_WORKSPACE,0);
+    if (!rc) rc=lock_workspace(ctx);
+    QX_PROFILE_END(ctx,start,QX_DSP_ACQUIRE);
+    return rc;
+}
+
 size_t qx_dsp_expert_heap_bytes(const qx_dsp_context *ctx) { return ctx->expert_heap_peak; }
 
 unsigned qx_dsp_workspace_bytes(const qx_dsp_context *ctx) { return ctx->vtcm_bytes; }
 
 int qx_dsp_release(qx_dsp_context *ctx) {
+    /* The engine can still access VTCM after a failed drain. The PD owns the resource until teardown. */
+    if (ctx->expert_dma && ctx->expert_dma->active) return AEE_EBADSTATE;
+    if (!ctx->resource) return 0;
+    QX_PROFILE_START(ctx,start);
     int rc = 0;
     if (ctx->locked) rc=HAP_compute_res_hmx_unlock2(ctx->resource,HAP_COMPUTE_RES_HMX_NON_SHARED);
     if (ctx->powered) {
@@ -66,10 +94,9 @@ int qx_dsp_release(qx_dsp_context *ctx) {
         int r=HAP_power_set(&ctx->res,&power);
         if (!rc) rc=r;
     }
-    if (ctx->resource) {
-        int r=HAP_compute_res_release(ctx->resource);
-        if (!rc) rc=r;
-    }
+    int r=HAP_compute_res_release(ctx->resource);
+    if (!rc) rc=r;
+    QX_PROFILE_END(ctx,start,QX_DSP_RELEASE);
     return rc;
 }
 
@@ -83,6 +110,34 @@ __attribute__((noinline)) static void hmx_mac(const uint16_t *act,const uint16_t
     Q6_activation_hf_mxmem_RR((uintptr_t)act, (14u<<7)|(31u<<2));
     Q6_weight_hf_mxmem_RR((uintptr_t)weight,TILE-1);
     __asm__ volatile("" ::: "memory");
+}
+
+__attribute__((noinline)) static void hmx_mac_deep(const uint16_t *act,const uint16_t *weight) {
+    /* v81 HMX manual §4.2.2 uses a crouton count and the regular activation mask. */
+    unsigned activation_control=((DEEP_GROUP-1)<<11)|(14u<<7)|(31u<<2);
+    unsigned weight_range=DEEP_BYTES-1;
+    __asm__ volatile("{ activation.hf = mxmem(%0,%2):deep\n\t"
+                     "  weight.hf = mxmem(%1,%3) }"
+                     : : "r"((uintptr_t)act),"r"((uintptr_t)weight),
+                         "r"(activation_control),"r"(weight_range) : "memory");
+}
+
+static void gdn_hmx_clear(void) { Q6_mxclracc_hf(); }
+
+static void gdn_hmx_store(qx_dsp_context *ctx,unsigned out_tile,unsigned bias_tile,int retain) {
+    Q6_bias_mxmem2_A(ctx->vtcm+bias_tile*TILE);
+    if (retain) Q6_mxmem_AR_after_retain_hf(ctx->vtcm+out_tile*TILE,0);
+    else Q6_mxmem_AR_after_hf(ctx->vtcm+out_tile*TILE,0);
+    __asm__ volatile("" ::: "memory");
+}
+
+#include "gdn_hmx.inc"
+
+int qx_dsp_gdn_workspace(qx_dsp_context *ctx,int *enabled) {
+    int rc=acquire(ctx,QX_GDN_HMX_WORKSPACE/TILE-3,0);
+    *enabled=!rc && ctx->vtcm_bytes>=QX_GDN_HMX_WORKSPACE;
+    if (*enabled) gdn_hmx_init(ctx);
+    return ctx->resource?rc:0;
 }
 
 /* A 32x64 binary16 block contains a 32x32 matrix of adjacent K pairs.
@@ -127,17 +182,39 @@ static void pack_activation(uint16_t *tile,const qx_activation_panel *panel,unsi
             tile[packed(r,d)]=panel->input[r*panel->k+t+d];
 }
 
-int qx_dsp_prepare_panel(qx_dsp_context *ctx,unsigned rows,unsigned k,const uint16_t *a,qx_activation_panel *panel) {
+static void pack_fallback_activation(qx_dsp_context *ctx,uint16_t *tile,const qx_activation_panel *panel,unsigned t) {
+    QX_PROFILE_START(ctx,start);
+    pack_activation(tile,panel,t);
+    QX_PROFILE_END(ctx,start,QX_DSP_ACTIVATION_PACK);
+}
+
+static void pack_activation_tiles(qx_dsp_context *ctx,uint16_t *tiles,const qx_activation_panel *panel,unsigned count) {
+    QX_PROFILE_START(ctx,start);
+    for (unsigned tile=0;tile<count;++tile)
+        pack_activation(tiles+tile*(TILE/2),panel,tile*WIDTH);
+    QX_PROFILE_END(ctx,start,QX_DSP_ACTIVATION_PACK);
+}
+
+static int prepare_panel(qx_dsp_context *ctx,unsigned rows,unsigned k,const uint16_t *a,
+                         qx_activation_panel *panel,unsigned weight_tiles) {
     if (!ctx || !rows || rows>WIDTH || !k || !a || !panel || (uint64_t)rows*k>SIZE_MAX/2) return AEE_EBADPARM;
     unsigned tiles=1+(k-1)/WIDTH;
-    int rc=acquire(ctx,tiles,0);
+    unsigned preferred=0;
+    if (weight_tiles && tiles<=MAX_WORKSPACE/TILE-3-weight_tiles)
+        preferred=((tiles+3+weight_tiles)*TILE+4095u)&~4095u;
+    int rc=acquire(ctx,tiles,preferred);
     if (rc) return rc;
     *panel=(qx_activation_panel){a,rows,k,tiles<=ctx->vtcm_bytes/TILE-3};
-    if (panel->prepacked) {
-        for (unsigned tile=0;tile<tiles;++tile)
-            pack_activation((uint16_t *)(ctx->vtcm+(3+tile)*TILE),panel,tile*WIDTH);
-    }
+    if (panel->prepacked) pack_activation_tiles(ctx,(uint16_t *)(ctx->vtcm+3*TILE),panel,tiles);
     return 0;
+}
+
+int qx_dsp_prepare_panel(qx_dsp_context *ctx,unsigned rows,unsigned k,const uint16_t *a,qx_activation_panel *panel) {
+    return prepare_panel(ctx,rows,k,a,panel,0);
+}
+
+int qx_dsp_prepare_dense_panel(qx_dsp_context *ctx,unsigned rows,unsigned k,const uint16_t *a,qx_activation_panel *panel) {
+    return prepare_panel(ctx,rows,k,a,panel,rows<=IQ4_NARROW_ROWS?IQ4_GROUPS:0);
 }
 
 void qx_dsp_panel_matmul(qx_dsp_context *ctx,const qx_activation_panel *panel,unsigned n,
@@ -162,7 +239,7 @@ void qx_dsp_panel_matmul(qx_dsp_context *ctx,const qx_activation_panel *panel,un
         for (;t<k;t+=WIDTH) {
             unsigned depth=span(k-t);
             uint16_t *act=(void *)(ctx->vtcm+(3+(panel->prepacked ? t/WIDTH : 0))*TILE);
-            if (!panel->prepacked) pack_activation(act,panel,t);
+            if (!panel->prepacked) pack_fallback_activation(ctx,act,panel,t);
             if (cols<WIDTH || depth<WIDTH) memset(weight,0,TILE);
             if (cols==WIDTH && depth==WIDTH && !(k&1) && !((uintptr_t)b&3)) {
                 /* Each HMX weight lane holds adjacent K values for one output column. */
@@ -183,16 +260,18 @@ void qx_dsp_panel_matmul(qx_dsp_context *ctx,const qx_activation_panel *panel,un
         Q6_bias_mxmem2_A(ctx->vtcm+2*TILE);
         Q6_mxmem_AR_after_hf(ctx->vtcm,0);
         __asm__ volatile("" ::: "memory");
+        QX_PROFILE_START(ctx,output_start);
         for (unsigned r=0;r<panel->rows;++r) for (unsigned col=0;col<cols;++col)
             c[r*stride+j+col]=(float)out[packed(r,col)];
+        QX_PROFILE_END(ctx,output_start,QX_DSP_PROJECTION_IO);
     }
 }
 
-static void direct_mac(qx_dsp_context *ctx,const qx_activation_panel *panel,unsigned t) {
+static void direct_mac(qx_dsp_context *ctx,const qx_activation_panel *panel,unsigned t,const uint16_t *weight) {
     unsigned act_tile=3+(panel->prepacked ? t/WIDTH : 0);
     uint16_t *act=(uint16_t *)(ctx->vtcm+act_tile*TILE);
-    if (!panel->prepacked) pack_activation(act,panel,t);
-    hmx_mac(act,(const uint16_t *)(ctx->vtcm+TILE));
+    if (!panel->prepacked) pack_fallback_activation(ctx,act,panel,t);
+    hmx_mac(act,weight);
     ++ctx->tiles;
 }
 
@@ -205,26 +284,32 @@ static const __fp16 *store_hmx_result(qx_dsp_context *ctx) {
 
 static void direct_store(qx_dsp_context *ctx,unsigned m,unsigned cols,float *dst,unsigned stride) {
     const __fp16 *out=store_hmx_result(ctx);
+    QX_PROFILE_START(ctx,output_start);
     for (unsigned r=0;r<m;++r) for (unsigned c=0;c<cols;++c)
         dst[r*stride+c]=(float)out[packed(r,c)];
+    QX_PROFILE_END(ctx,output_start,QX_DSP_PROJECTION_IO);
 }
 
-static void accumulate_expert_tile(qx_dsp_context *ctx,const qx_activation_panel *panel,const uint16_t *bank) {
+static void accumulate_expert_tile(qx_dsp_context *ctx,unsigned k,const uint16_t *act,const uint16_t *bank) {
     Q6_mxclracc_hf();
-    for (unsigned t=0;t<panel->k;t+=WIDTH) {
-        const uint16_t *act=(const uint16_t *)(ctx->vtcm+(3+t/WIDTH)*TILE);
-        hmx_mac(act,bank+t*WIDTH);
+    for (unsigned t=0;t<k;t+=WIDTH) {
+        hmx_mac(act+t*WIDTH,bank+t*WIDTH);
         ++ctx->tiles;
+    }
+}
+
+static void consume_expert_tiles(qx_dsp_context *ctx,const qx_activation_panel *panel,const uint16_t *act,
+                                 unsigned n,const uint16_t *bank,float *dst,unsigned stride) {
+    for (unsigned j=0;j<n;j+=WIDTH) {
+        accumulate_expert_tile(ctx,panel->k,act,bank+j*panel->k);
+        direct_store(ctx,panel->rows,WIDTH,dst+j,stride);
+        ++ctx->expert_packed_panels;
     }
 }
 
 void qx_consume_expert_tiles(qx_dsp_context *ctx,const qx_activation_panel *panel,unsigned n,
                              const uint16_t *bank,float *dst,unsigned stride) {
-    for (unsigned j=0;j<n;j+=WIDTH) {
-        accumulate_expert_tile(ctx,panel,bank+j*panel->k);
-        direct_store(ctx,panel->rows,WIDTH,dst+j,stride);
-        ++ctx->expert_packed_panels;
-    }
+    consume_expert_tiles(ctx,panel,(const uint16_t *)(ctx->vtcm+3*TILE),n,bank,dst,stride);
 }
 
 static uint16_t expert_swiglu(float gate,float up) {
@@ -234,10 +319,10 @@ static uint16_t expert_swiglu(float gate,float up) {
     return bits;
 }
 
-void qx_consume_expert_pair(qx_dsp_context *ctx,const qx_activation_panel *panel,const uint16_t *bank,
-                            __fp16 *gate,uint16_t *middle,unsigned stride) {
+static void consume_expert_pair(qx_dsp_context *ctx,const qx_activation_panel *panel,const uint16_t *act,
+                                const uint16_t *bank,__fp16 *gate,uint16_t *middle,unsigned stride) {
     for (unsigned j=0;j<QX_WORKER_PANEL;j+=WIDTH) {
-        accumulate_expert_tile(ctx,panel,bank+j*panel->k);
+        accumulate_expert_tile(ctx,panel->k,act,bank+j*panel->k);
         const __fp16 *out=store_hmx_result(ctx);
         if (middle) {
             for (unsigned r=0;r<panel->rows;++r) for (unsigned c=0;c<WIDTH;++c)
@@ -250,59 +335,279 @@ void qx_consume_expert_pair(qx_dsp_context *ctx,const qx_activation_panel *panel
     }
 }
 
+void qx_consume_expert_pair(qx_dsp_context *ctx,const qx_activation_panel *panel,const uint16_t *bank,
+                            __fp16 *gate,uint16_t *middle,unsigned stride) {
+    consume_expert_pair(ctx,panel,(const uint16_t *)(ctx->vtcm+3*TILE),bank,gate,middle,stride);
+}
+
 uint16_t *qx_expert_bank(qx_dsp_context *ctx,unsigned k,unsigned buffer) {
     return ctx->expert_banks ? ctx->expert_banks+buffer*QX_WORKER_PANEL*k : NULL;
+}
+
+static int iq4_narrow(unsigned type,unsigned rows,unsigned n) {
+    return type==23 && rows<=IQ4_NARROW_ROWS && n%WIDTH==0;
+}
+
+static unsigned dense_panel_matmul(qx_dsp_context *ctx,const qx_activation_panel *panel,unsigned type,unsigned n,
+                               const void *encoded,size_t bytes,float *out) {
+    uint16_t *weight=(uint16_t *)(ctx->vtcm+TILE);
+    unsigned activation_end=3+panel->k/WIDTH;
+    uint16_t *iq4_weights=NULL;
+    if (iq4_narrow(type,panel->rows,n) && panel->prepacked && ctx->vtcm_bytes/TILE>=activation_end+IQ4_GROUPS)
+        iq4_weights=(uint16_t *)(ctx->vtcm+activation_end*TILE);
+    const uint8_t *block=encoded,*end=block+bytes;
+    unsigned width=qx_dense_block_width(type),block_bytes=qx_dense_block_bytes(type);
+    for (unsigned row=0;row<n;row+=WIDTH) {
+        unsigned lanes=span(n-row);
+        int q8_narrow=type==8 && panel->rows==1 && lanes==WIDTH;
+        Q6_mxclracc_hf();
+        for (unsigned depth=0;depth<panel->k;depth+=width,block+=lanes*block_bytes) {
+            const uint8_t *next=block+lanes*block_bytes;
+            if (next<end) __builtin_prefetch(next,0,3);
+            if (iq4_weights) {
+                qx_dsp_dense_iq4_block(block,iq4_weights);
+                const uint16_t *act=(const uint16_t *)(ctx->vtcm+(3+depth/WIDTH)*TILE);
+                for (unsigned g=0;g<IQ4_GROUPS;++g) hmx_mac(act+g*TILE/2,iq4_weights+g*TILE/2);
+                ctx->tiles+=IQ4_GROUPS;
+                continue;
+            }
+            for (unsigned g=0;g<width/WIDTH;++g) {
+                if (q8_narrow) qx_dsp_q8_narrow_tile(block,weight);
+                else qx_dsp_dense_tile(type,block,lanes,g,weight);
+                direct_mac(ctx,panel,depth+g*WIDTH,weight);
+            }
+        }
+        direct_store(ctx,panel->rows,lanes,out+row,n);
+    }
+    return (1+(n-1)/WIDTH)*(panel->k/WIDTH);
+}
+
+int qx_dsp_dense_panel_matmul(qx_dsp_context *ctx,const qx_activation_panel *panel,
+                              unsigned version,unsigned type,unsigned n,const void *encoded,size_t bytes,float *out) {
+    if (!ctx || !ctx->locked || !panel || !panel->input || !encoded || !out || !panel->rows || panel->rows>WIDTH ||
+        !bytes || bytes!=qx_dense_bytes(version,type,n,panel->k)) return AEE_EBADPARM;
+    dense_panel_matmul(ctx,panel,type,n,encoded,bytes,out);
+    return 0;
+}
+
+static int dense_matmul_panel(qx_dsp_context *ctx,unsigned type,unsigned m,unsigned n,unsigned k,
+                              const uint16_t *input,const void *block,size_t bytes,float *out,uint32_t *prepared) {
+    qx_activation_panel panel;
+    int rc=prepare_panel(ctx,m,k,input,&panel,iq4_narrow(type,m,n)?IQ4_GROUPS:0);
+    if (rc) return rc;
+    *prepared+=dense_panel_matmul(ctx,&panel,type,n,block,bytes,out);
+    return 0;
+}
+
+static unsigned deep_page_bytes(unsigned required) {
+    return required<=256u*1024?256u*1024:MAX_WORKSPACE;
+}
+
+static void dense_chain_matmul(qx_dsp_context *ctx,unsigned type,unsigned m,unsigned n,unsigned k,
+                               const uint16_t *input,const uint8_t *block,float *out,qx_compact_workers *workers) {
+    unsigned tiles=k/WIDTH,bank_words=tiles*(TILE/2);
+    uint16_t *act=(uint16_t *)(((uintptr_t)ctx->vtcm+3*TILE+DEEP_BYTES-1)&~(uintptr_t)(DEEP_BYTES-1));
+    uint16_t *weight=act+bank_words;
+    qx_activation_panel panel={input,m,k,1};
+    pack_activation_tiles(ctx,act,&panel,tiles);
+
+    unsigned groups=qx_dense_block_width(type)/WIDTH;
+    unsigned block_bytes=qx_dense_block_bytes(type);
+    unsigned panel_bytes=tiles/groups*WIDTH*block_bytes;
+    if (workers) {
+        ctx->workers_used=QX_WORKER_COUNT;
+        qx_workers_submit_dense(workers,type,block,k,weight);
+    }
+    for (unsigned row=0;row<n;row+=WIDTH) {
+        unsigned lanes=span(n-row);
+        Q6_mxclracc_hf();
+        if (workers && lanes==WIDTH) {
+            unsigned bank=(row/WIDTH)&1u;
+            qx_workers_finish(workers);
+            block+=panel_bytes;
+            /* Store and copy the previous result before reusing its weight bank. */
+            if (n-row>=2*WIDTH)
+                qx_workers_submit_dense(workers,type,block,k,weight+(bank^1u)*bank_words);
+            const uint16_t *ready=weight+bank*bank_words;
+            for (unsigned tile=0;tile<tiles;tile+=DEEP_GROUP)
+                hmx_mac_deep(act+tile*(TILE/2),ready+tile*(TILE/2));
+        } else {
+            unsigned batch=lanes==WIDTH?DEEP_GROUP:1;
+            unsigned group=0;
+            for (unsigned tile=0;tile<tiles;tile+=batch) {
+                for (unsigned i=0;i<batch;++i) {
+                    qx_dsp_dense_tile(type,block,lanes,group,weight+i*(TILE/2));
+                    if (++group==groups) {
+                        group=0;
+                        block+=lanes*block_bytes;
+                    }
+                }
+                if (batch==DEEP_GROUP) hmx_mac_deep(act+tile*(TILE/2),weight);
+                else hmx_mac(act+tile*(TILE/2),weight);
+            }
+        }
+        ctx->tiles+=tiles;
+        direct_store(ctx,m,lanes,out+row,n);
+    }
 }
 
 int qx_dsp_dense_matmul(qx_dsp_context *ctx,unsigned version,unsigned type,unsigned m,unsigned n,unsigned k,
                         const uint16_t *input,const void *encoded,size_t bytes,float *out) {
     if (!ctx || !input || !encoded || !out || !m || m>WIDTH || !bytes ||
         bytes!=qx_dense_bytes(version,type,n,k)) return AEE_EBADPARM;
-    qx_activation_panel panel;
-    int rc=qx_dsp_prepare_panel(ctx,m,k,input,&panel);
-    if (rc) return rc;
-    uint16_t *weight=(uint16_t *)(ctx->vtcm+TILE);
-    const uint8_t *block=encoded;
-    unsigned width=qx_dense_block_width(type),block_bytes=qx_dense_block_bytes(type);
-    for (unsigned row=0;row<n;row+=WIDTH) {
-        unsigned lanes=span(n-row);
-        Q6_mxclracc_hf();
-        for (unsigned depth=0;depth<k;depth+=width,block+=lanes*block_bytes) {
-            for (unsigned g=0;g<width/WIDTH;++g) {
-                qx_dsp_dense_tile(type,block,lanes,g,weight);
-                direct_mac(ctx,&panel,depth+g*WIDTH);
+    if (n>=WIDTH) {
+        unsigned tiles=k/WIDTH;
+        /* Reserve three fixed tiles, alignment space, and one bank or two full banks. */
+        unsigned serial_bytes=(2+tiles)*TILE+2*DEEP_BYTES;
+        unsigned parallel_bytes=(2+3*tiles)*TILE+DEEP_BYTES;
+        qx_compact_workers *workers=NULL;
+        if (n>=2*WIDTH && parallel_bytes<=MAX_WORKSPACE &&
+            (!ctx->locked || (ctx->vtcm_verified && ctx->vtcm_bytes>=parallel_bytes)))
+            workers=qx_workers_for_dense(ctx);
+        if (!ctx->locked) {
+            unsigned serial_page=deep_page_bytes(serial_bytes);
+            unsigned page=workers?deep_page_bytes(parallel_bytes):serial_page;
+            int rc=request_workspace(ctx,page,1);
+            if (rc && !ctx->resource && page>serial_page) rc=request_workspace(ctx,serial_page,1);
+            if (!rc) {
+                rc=lock_workspace(ctx);
+                if (rc) return rc;
+            } else if (ctx->resource) {
+                return rc;
             }
         }
-        direct_store(ctx,m,lanes,out+row,n);
+        if (ctx->vtcm_verified && ctx->vtcm_bytes>=serial_bytes) {
+            if (ctx->vtcm_bytes<parallel_bytes) workers=NULL;
+            dense_chain_matmul(ctx,type,m,n,k,input,encoded,out,workers);
+            return 0;
+        }
+    }
+    uint32_t prepared=0;
+    return dense_matmul_panel(ctx,type,m,n,k,input,encoded,bytes,out,&prepared);
+}
+
+static unsigned dense_matmul_staged(qx_dsp_context *ctx,unsigned type,unsigned m,unsigned n,unsigned k,unsigned panels,
+                                    const uint16_t *input,const uint8_t *block,float *out) {
+    const unsigned depth_tiles=k/WIDTH;
+    const unsigned stripe_words=depth_tiles*(TILE/2);
+    uint16_t *activations=(void *)(ctx->vtcm+3*TILE);
+    uint16_t *weights=activations+panels*stripe_words;
+    for (unsigned p=0;p<panels;++p) {
+        unsigned first=p*WIDTH;
+        qx_activation_panel panel={input+first*k,span(m-first),k,1};
+        pack_activation_tiles(ctx,activations+p*stripe_words,&panel,depth_tiles);
+    }
+
+    unsigned width=qx_dense_block_width(type),block_bytes=qx_dense_block_bytes(type);
+    unsigned tiles=0;
+    for (unsigned row=0;row<n;row+=WIDTH) {
+        unsigned lanes=span(n-row);
+        uint16_t *weight=weights;
+        for (unsigned depth=0;depth<k;depth+=width,block+=lanes*block_bytes) {
+            for (unsigned g=0;g<width/WIDTH;++g,weight+=TILE/2) {
+                qx_dsp_dense_tile(type,block,lanes,g,weight);
+                ++tiles;
+            }
+        }
+        /* HMX has one accumulator. Complete each panel before clearing it for the next. */
+        for (unsigned p=0;p<panels;++p) {
+            Q6_mxclracc_hf();
+            const uint16_t *act=activations+p*stripe_words;
+            for (unsigned t=0;t<depth_tiles;++t)
+                hmx_mac(act+t*(TILE/2),weights+t*(TILE/2));
+            ctx->tiles+=depth_tiles;
+            direct_store(ctx,span(m-p*WIDTH),lanes,out+p*WIDTH*n+row,n);
+        }
+    }
+    return tiles;
+}
+
+static int dense_workspace(qx_dsp_context *ctx,unsigned k,unsigned panels,int *enabled) {
+    unsigned depth_tiles=k/WIDTH,staged_bytes=(3+(1+panels)*depth_tiles)*TILE;
+    int rc=acquire(ctx,depth_tiles,(staged_bytes+4095u)&~4095u);
+    *enabled=!rc && ctx->vtcm_bytes>=staged_bytes;
+    return rc;
+}
+
+int qx_dsp_dense64_workspace(qx_dsp_context *ctx,unsigned k,int *enabled) {
+    return dense_workspace(ctx,k,2,enabled);
+}
+
+static int dense_matmul_batch(qx_dsp_context *ctx,unsigned type,unsigned m,unsigned n,unsigned k,
+                              const uint16_t *input,const void *encoded,size_t bytes,float *out,int stage_weights,uint32_t *prepared) {
+    *prepared=0;
+    unsigned panels=1+(m-1)/WIDTH;
+    if (stage_weights && panels>1) {
+        int enabled;
+        int rc=dense_workspace(ctx,k,panels,&enabled);
+        if (rc) return rc;
+        if (enabled) {
+            *prepared=dense_matmul_staged(ctx,type,m,n,k,panels,input,encoded,out);
+            return 0;
+        }
+    }
+    for (unsigned first=0;first<m;first+=WIDTH) {
+        int rc=dense_matmul_panel(ctx,type,span(m-first),n,k,input+first*k,encoded,bytes,out+first*n,prepared);
+        if (rc) return rc;
     }
     return 0;
 }
 
+int qx_dsp_dense_matmul64(qx_dsp_context *ctx,unsigned version,unsigned type,unsigned m,unsigned n,unsigned k,
+                          const uint16_t *input,const void *encoded,size_t bytes,float *out,
+                          int stage_weights,uint32_t *prepared) {
+    if (!ctx || !input || !encoded || !out || !prepared || !m || m>2*WIDTH || !bytes ||
+        bytes!=qx_dense_bytes(version,type,n,k)) return AEE_EBADPARM;
+    return dense_matmul_batch(ctx,type,m,n,k,input,encoded,bytes,out,stage_weights,prepared);
+}
+
+#ifdef QX_BUILD_BENCH
+int qx_dsp_dense_matmul128(qx_dsp_context *ctx,unsigned version,unsigned type,unsigned m,unsigned n,unsigned k,
+                           const uint16_t *input,const void *encoded,size_t bytes,float *out,
+                           int stage_weights,uint32_t *prepared) {
+    if (!ctx || !input || !encoded || !out || !prepared || m<=2*WIDTH || m>4*WIDTH || !bytes ||
+        bytes!=qx_dense_bytes(version,type,n,k)) return AEE_EBADPARM;
+    return dense_matmul_batch(ctx,type,m,n,k,input,encoded,bytes,out,stage_weights,prepared);
+}
+#endif
+
 int qx_dsp_q5_head_matmul(qx_dsp_context *ctx, const qx_q5_head_window *window,
                           unsigned m, const uint16_t *input, const void *encoded,
-                          size_t encoded_bytes, float *logits, size_t logit_count) {
+                          size_t encoded_bytes, float *logits, size_t logit_count,
+                          qx_activation_panel *panel,qx_q5_head_pick *pick) {
     size_t bytes = qx_q5_head_bytes(window);
-    if (!ctx || !input || !encoded || !logits || !m || m > WIDTH || !bytes ||
-        encoded_bytes != bytes || logit_count < (size_t)m * window->rows) return AEE_EBADPARM;
+    if (!ctx || !input || !encoded || !m || m>WIDTH || !bytes || encoded_bytes!=bytes ||
+        (pick ? m!=1 || logits || logit_count : !logits || logit_count<(size_t)m*window->rows)) return AEE_EBADPARM;
 
-    qx_activation_panel panel;
-    int rc = qx_dsp_prepare_panel(ctx, m, QX_Q5_HEAD_K, input, &panel);
-    if (rc) return rc;
+    qx_activation_panel local={0};
+    if (!panel) panel=&local;
+    if (!panel->input) {
+        int rc=qx_dsp_prepare_panel(ctx,m,QX_Q5_HEAD_K,input,panel);
+        if (rc) return rc;
+    }
     HVX_Vector *weight = (HVX_Vector *)(ctx->vtcm+TILE);
     const uint8_t *tile = encoded;
+    qx_q5_head_pick winner={-INFINITY,0};
     for (unsigned row = 0; row < window->rows; row += WIDTH) {
         Q6_mxclracc_hf();
         for (unsigned block = 0; block < QX_Q5_HEAD_K / 256; ++block) {
             q5_tile_params params;
             q5_load_params(tile, &params);
-            for (unsigned group = 0; group < 8; ++group) {
-                q5_direct_group(tile, &params, group, weight);
-                direct_mac(ctx,&panel,block*256+group*WIDTH);
+            /* The result tile is free until the final accumulator store. */
+            HVX_Vector *next=(HVX_Vector *)ctx->vtcm;
+            for (unsigned group=0;group<8;group+=2) {
+                q5_direct_pair(tile,&params,group,weight,next);
+                direct_mac(ctx,panel,block*256+group*WIDTH,(const uint16_t *)weight);
+                direct_mac(ctx,panel,block*256+(group+1)*WIDTH,(const uint16_t *)next);
             }
             tile += WIDTH * QX_Q5_HEAD_BLOCK_BYTES;
         }
-        direct_store(ctx,m,WIDTH,logits+row,window->rows);
+        if (pick) {
+            int rc=q5_head_reduce_tile(store_hmx_result(ctx),window->first_row+row,&winner);
+            if (rc) return rc;
+        } else direct_store(ctx,m,WIDTH,logits+row,window->rows);
     }
+    if (pick) *pick=winner;
     return 0;
 }
 
@@ -395,3 +700,175 @@ int qx_dsp_compact_expert(qx_dsp_context *ctx,unsigned m,const uint16_t *x,
                        (const uint16_t *)(weights+gate_bytes),
                        (const uint16_t *)(weights+gate_bytes+up_bytes),y,types);
 }
+
+int qx_dsp_staged_expert(qx_dsp_context *ctx,unsigned m,const uint16_t *x,
+                         const uint8_t *weights,const uint32_t types[3],float *y,qx_expert_dma_counts *counts) {
+    enum { H=2048, F=512 };
+    if (!ctx || !m || m>WIDTH || !x || !weights || !types || !y) return AEE_EBADPARM;
+    unsigned gate=qx_dsp_row_bytes(types[0],H),up=qx_dsp_row_bytes(types[1],H);
+    if (!gate || !up || !qx_dsp_row_bytes(types[2],F)) return AEE_EBADPARM;
+
+    int rc=acquire(ctx,H/WIDTH,2u<<20);
+    if (rc) return rc;
+    unsigned middle_offset=(3+H/WIDTH)*TILE;
+    unsigned scratch_bytes=m*(F+QX_WORKER_PANEL)*sizeof(uint16_t);
+    unsigned bank_offset=(middle_offset+scratch_bytes+TILE-1)&~(TILE-1);
+    if (ctx->expert_dma && bank_offset+2*QX_WORKER_PANEL*H*sizeof(uint16_t)<=ctx->vtcm_bytes) {
+        ctx->expert_banks=(uint16_t *)(ctx->vtcm+bank_offset);
+        qx_compact_workers *workers=qx_workers_for_matrix(ctx,types[0],m,F,H);
+        if (workers) {
+            qx_activation_panel panel;
+            const uint8_t *parts[]={weights,weights+F*gate,weights+F*(gate+up)};
+            uint16_t *middle=(uint16_t *)(ctx->vtcm+middle_offset);
+            ctx->expert_heap_peak=0;
+            rc=qx_dsp_prepare_panel(ctx,m,H,x,&panel);
+            if (!rc) rc=qx_compact_expert_dma(ctx,&panel,workers,parts,types,middle,y,counts);
+        } else rc=AEE_EUNSUPPORTED;
+        ctx->expert_banks=NULL;
+        if (rc!=(int)AEE_EUNSUPPORTED || ctx->expert_dma->active) return rc;
+    }
+    *counts=(qx_expert_dma_counts){0};
+    return qx_dsp_compact_expert(ctx,m,x,weights,types,y);
+}
+
+static int slab_expert_panel(qx_dsp_context *ctx,unsigned m,int shared,const uint16_t *x,
+                             const uint8_t *weights,const uint32_t types[3],float *y,qx_expert_dma_counts *counts) {
+    if (!ctx || !m || m>WIDTH || !x || !weights || !types || !y) return AEE_EBADPARM;
+    int packed=shared ? m==WIDTH && types[0]==8 && types[1]==8 && types[2]==8 :
+                        m>=4 && m<WIDTH && types[0]==16 && types[1]==16 && types[2]==21;
+    int previous=ctx->expert_pipeline_mode;
+    if (packed) ctx->expert_pipeline_mode=QX_EXPERT_FORCE;
+    int rc=counts ? qx_dsp_staged_expert(ctx,m,x,weights,types,y,counts) :
+                    qx_dsp_compact_expert(ctx,m,x,weights,types,y);
+    ctx->expert_pipeline_mode=previous;
+    return rc;
+}
+
+enum { WIDE_H=2048, WIDE_F=512 };
+
+typedef struct {
+    const uint8_t *weights;
+    unsigned type,stride;
+} wide_projection;
+
+typedef struct {
+    qx_activation_panel panels[2];
+    uint16_t *activations[2],*middle;
+    __fp16 *gate;
+    float *output;
+} wide_expert_scratch;
+
+static void pack_wide_activations(qx_dsp_context *ctx,wide_expert_scratch *scratch,
+                                  unsigned m,unsigned k,const uint16_t *input) {
+    for (unsigned p=0;p<2;++p) {
+        unsigned first=p*WIDTH;
+        scratch->panels[p]=(qx_activation_panel){input+first*k,span(m-first),k,1};
+        pack_activation_tiles(ctx,scratch->activations[p],&scratch->panels[p],k/WIDTH);
+    }
+}
+
+static void consume_wide_expert_bank(qx_dsp_context *ctx,const wide_expert_scratch *scratch,
+                                     unsigned index,int gate_up) {
+    const uint16_t *bank=qx_expert_bank(ctx,scratch->panels[0].k,index%2);
+    unsigned col=(gate_up?index/2:index)*QX_WORKER_PANEL;
+    for (unsigned p=0;p<2;++p) {
+        unsigned first=p*WIDTH;
+        const qx_activation_panel *panel=&scratch->panels[p];
+        if (gate_up) {
+            uint16_t *middle=index%2?scratch->middle+first*WIDE_F+col:NULL;
+            consume_expert_pair(ctx,panel,scratch->activations[p],bank,
+                                scratch->gate+first*QX_WORKER_PANEL,middle,WIDE_F);
+        } else {
+            consume_expert_tiles(ctx,panel,scratch->activations[p],QX_WORKER_PANEL,bank,
+                                 scratch->output+first*WIDE_H+col,WIDE_H);
+        }
+    }
+}
+
+static void wide_expert_phase(qx_dsp_context *ctx,qx_compact_workers *workers,const wide_expert_scratch *scratch,
+                              const wide_projection *projections,int gate_up,uint32_t *prepared) {
+    unsigned k=scratch->panels[0].k;
+    unsigned stripes=(gate_up?2*WIDE_F:WIDE_H)/QX_WORKER_PANEL;
+    for (unsigned i=0;i<stripes;++i) {
+        const wide_projection *p=&projections[gate_up?i%2:0];
+        unsigned col=(gate_up?i/2:i)*QX_WORKER_PANEL;
+        qx_workers_submit(workers,qx_compact_decode_rows,p->type,p->weights+col*p->stride,
+                          QX_WORKER_PANEL,k,p->stride,i%2,qx_expert_bank(ctx,k,i%2));
+        /* Workers write the next bank while both activation panels use the previous bank. */
+        if (i) consume_wide_expert_bank(ctx,scratch,i-1,gate_up);
+        QX_PROFILE_START(ctx,wait);
+        qx_workers_finish(workers);
+        QX_PROFILE_END(ctx,wait,QX_DSP_WORKER_WAIT);
+        *prepared+=(QX_WORKER_PANEL/WIDTH)*(k/WIDTH);
+    }
+    consume_wide_expert_bank(ctx,scratch,stripes-1,gate_up);
+}
+
+static int wide_expert(qx_dsp_context *ctx,unsigned m,int shared,const uint16_t *x,const uint8_t *weights,
+                       const uint32_t types[3],float *y,int stage_weights,uint32_t *prepared,qx_expert_dma_counts *counts) {
+    if (!ctx || m<=WIDTH || m>2*WIDTH || !x || !weights || !types || !y || !prepared) return AEE_EBADPARM;
+    *prepared=0;
+    if (counts) *counts=(qx_expert_dma_counts){0};
+    unsigned gate=qx_dsp_row_bytes(types[0],WIDE_H),up=qx_dsp_row_bytes(types[1],WIDE_H);
+    unsigned down=qx_dsp_row_bytes(types[2],WIDE_F);
+    if (!gate || !up || !down) return AEE_EBADPARM;
+
+    if (stage_weights) {
+        const unsigned page_words=WIDE_H*WIDTH,bank_words=QX_WORKER_PANEL*WIDE_H;
+        const unsigned bytes=3*TILE+sizeof(uint16_t)*(2*page_words+2*bank_words+m*(WIDE_F+QX_WORKER_PANEL));
+        int rc=acquire(ctx,WIDE_H/WIDTH,(bytes+4095u)&~4095u);
+        if (rc) return rc;
+        if (ctx->vtcm_bytes>=bytes) {
+            uint16_t *first=(void *)(ctx->vtcm+3*TILE);
+            ctx->expert_banks=first+2*page_words;
+            qx_compact_workers *workers=qx_workers_for_matrix(ctx,types[0],WIDTH,WIDE_F,WIDE_H);
+            if (workers) {
+                ctx->expert_heap_peak=0;
+                uint16_t *middle=ctx->expert_banks+2*bank_words;
+                wide_expert_scratch scratch={.activations={first,first+page_words},.middle=middle,
+                                             .gate=(__fp16 *)(middle+m*WIDE_F),.output=y};
+                wide_projection projections[]={
+                    {weights,types[0],gate},
+                    {weights+WIDE_F*gate,types[1],up},
+                    {weights+WIDE_F*(gate+up),types[2],down}
+                };
+                pack_wide_activations(ctx,&scratch,m,WIDE_H,x);
+                wide_expert_phase(ctx,workers,&scratch,projections,1,prepared);
+                pack_wide_activations(ctx,&scratch,m,WIDE_F,middle);
+                wide_expert_phase(ctx,workers,&scratch,projections+2,0,prepared);
+                ctx->expert_banks=NULL;
+                return 0;
+            }
+            ctx->expert_banks=NULL;
+        }
+    }
+    size_t peak_heap=0;
+    for (unsigned first=0;first<m;first+=WIDTH) {
+        qx_expert_dma_counts panel={0};
+        int rc=slab_expert_panel(ctx,span(m-first),shared,x+first*WIDE_H,weights,types,y+first*WIDE_H,counts?&panel:NULL);
+        if (rc) return rc;
+        if (counts) {
+            counts->panels+=panel.panels;
+            counts->handoffs+=panel.handoffs;
+        }
+        if (ctx->expert_heap_peak>peak_heap) peak_heap=ctx->expert_heap_peak;
+    }
+    ctx->expert_heap_peak=peak_heap;
+    return 0;
+}
+
+int qx_dsp_slab_expert(qx_dsp_context *ctx,unsigned m,int shared,const uint16_t *x,
+                       const uint8_t *weights,const uint32_t types[3],float *y,qx_expert_dma_counts *counts,
+                       uint32_t *wide_tiles) {
+    if (m>WIDTH) return wide_expert(ctx,m,shared,x,weights,types,y,1,wide_tiles,counts);
+    if (!wide_tiles) return AEE_EBADPARM;
+    *wide_tiles=0;
+    return slab_expert_panel(ctx,m,shared,x,weights,types,y,counts);
+}
+
+#ifdef QX_BUILD_BENCH
+int qx_dsp_wide_expert(qx_dsp_context *ctx,unsigned m,int shared,const uint16_t *x,const uint8_t *weights,
+                       const uint32_t types[3],float *y,int stage_weights,uint32_t *prepared) {
+    return wide_expert(ctx,m,shared,x,weights,types,y,stage_weights,prepared,NULL);
+}
+#endif

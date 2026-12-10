@@ -25,6 +25,8 @@ typedef struct {
    Keep the file immutable for the lifetime of the handle. Status functions return 0 on success. */
 int qx_weights_open(const char *path, qx_weights **out, char *error, size_t error_capacity);
 int qx_weights_verify(const qx_weights *file, qx_weight_role role, char *error, size_t error_capacity);
+/* Apply best-effort random access advice to the Q8_0 PLE inference handle after verification. */
+void qx_weights_advise_ple_random(const qx_weights *file);
 void qx_weights_close(qx_weights *file);
 /* Row decode calls sample the enable flag at entry. Counters start disabled.
    Times sum wall time across threads for successful batches, including FP16 conversion.
@@ -44,6 +46,10 @@ int qx_weights_raw(const qx_weights *file, const qx_tensor *tensor, uint64_t off
 typedef struct { uint32_t ranges, bytes; } qx_row_io;
 int qx_weights_ple_rows(const qx_weights *file, const qx_tensor *tensor, const uint32_t *rows,
                         size_t count, void *out, size_t capacity, qx_row_io *io);
+/* Apply the same row contract to a panel of up to 512 requests. Merge contiguous rows
+   and duplicates. I/O bytes count only the requested rows. */
+int qx_weights_ple_panel(const qx_weights *file, const qx_tensor *tensor, const uint32_t *rows,
+                         size_t count, void *out, size_t capacity, qx_row_io *io);
 int qx_weights_meta(const qx_weights *file, const char *key, uint32_t *type, uint64_t *bytes);
 int qx_weights_meta_read(const qx_weights *file, const char *key, uint64_t offset, void *out, size_t bytes);
 

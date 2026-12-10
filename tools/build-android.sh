@@ -72,9 +72,11 @@ if [[ "$mode" == bench ]]; then
 fi
 
 if [[ "$mode" == full ]]; then
+    model_flags=(-O2 -Iinclude -Ihx)
+    if [[ ${QX_PREFILL_PROFILE:-0} == 1 ]]; then model_flags+=(-DQX_PREFILL_PROFILE); fi
     "$cc" -std=c11 -O2 -Iinclude -c weights/q5_head.c -o "$out/q5_head.o"
-    "$cc" -std=c11 -O2 -Iinclude -Ihx -c model/graph_host.c -o "$out/graph_host.o"
-    "$cxx" -std=c++17 -O2 -Iinclude -Ihx -static-libstdc++ model/main.cpp "$out/graph_host.o" "$out/q5_head.o" \
+    "$cc" -std=c11 "${model_flags[@]}" -c model/graph_host.c -o "$out/graph_host.o"
+    "$cxx" -std=c++17 "${model_flags[@]}" -static-libstdc++ model/main.cpp "$out/graph_host.o" "$out/q5_head.o" \
         "$tokenizer" "$out/pack.o" "${libs[@]}" -o "$out/qx-run"
 fi
 echo "Built Android $mode target in $out"
