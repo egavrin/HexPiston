@@ -1,0 +1,59 @@
+#ifndef QX_FLOAT_DOT_H
+#define QX_FLOAT_DOT_H
+#include "int_row.h"
+
+/* Convert count FP16 activation values to float32. */
+static inline void qx_float_rows(const uint16_t *input, unsigned count, float *out) {
+    for (unsigned i = 0; i < count; ++i) {
+        __fp16 half;
+        memcpy(&half, input + i, sizeof(half));
+        out[i] = (float)half;
+    }
+}
+
+#if defined(__HVX__)
+/* Project m float32 rows (1 to 3, k values each, 128-byte aligned) through n raw GGUF rows of F32 (type 0)
+   or BF16 (type 30). k is a multiple of 64. Row j writes out[j*stride] to out[j*stride+n-1]. */
+static inline __attribute__((always_inline)) void float_dot_matmul_rows(unsigned type, unsigned n, unsigned k, const uint8_t *raw,
+                                    const float *x, unsigned m, float *out, size_t stride) {
+    enum { MAX_ROWS = 3 };
+    const unsigned row_bytes = type == 30 ? 2*k : 4*k;
+    for (unsigned r = 0; r < n; ++r, raw += row_bytes) {
+        if (r%8 == 0 && r+8 < n) qx_int_fetch(raw + 8*(size_t)row_bytes, (n-r-8 < 8 ? n-r-8 : 8)*(size_t)row_bytes);
+        HVX_Vector total[MAX_ROWS];
+        for (unsigned j = 0; j < m; ++j) total[j] = Q6_V_vzero();
+        for (unsigned i = 0; i < k; i += 64) {
+            HVX_Vector w[2];
+            if (type == 30) {
+                HVX_VectorPair words = Q6_Wuw_vunpack_Vuh(qx_int_load(raw + 2*i));
+                w[0] = Q6_Vw_vasl_VwR(Q6_V_lo_W(words), 16);
+                w[1] = Q6_Vw_vasl_VwR(Q6_V_hi_W(words), 16);
+            } else {
+                w[0] = qx_int_load(raw + 4*i);
+                w[1] = qx_int_load(raw + 4*i + 128);
+            }
+            for (unsigned j = 0; j < m; ++j) {
+                const HVX_Vector *a = (const HVX_Vector *)(x + (size_t)j*k + i);
+                total[j] = Q6_Vsf_vadd_VsfVsf(total[j], Q6_Vsf_vmpy_VsfVsf(w[0], a[0]));
+                total[j] = Q6_Vsf_vadd_VsfVsf(total[j], Q6_Vsf_vmpy_VsfVsf(w[1], a[1]));
+            }
+        }
+        for (unsigned j = 0; j < m; ++j) out[j*stride + r] = qx_int_total(total[j]);
+    }
+}
+
+/* A constant type and row count let the compiler keep the accumulators in registers. */
+static inline void float_dot_matmul(unsigned type, unsigned n, unsigned k, const uint8_t *raw,
+                                    const float *x, unsigned m, float *out, size_t stride) {
+    if (type == 0) {
+        if (m == 1) float_dot_matmul_rows(0, n, k, raw, x, 1, out, stride);
+        else if (m == 2) float_dot_matmul_rows(0, n, k, raw, x, 2, out, stride);
+        else float_dot_matmul_rows(0, n, k, raw, x, 3, out, stride);
+    } else {
+        if (m == 1) float_dot_matmul_rows(30, n, k, raw, x, 1, out, stride);
+        else if (m == 2) float_dot_matmul_rows(30, n, k, raw, x, 2, out, stride);
+        else float_dot_matmul_rows(30, n, k, raw, x, 3, out, stride);
+    }
+}
+#endif
+#endif

@@ -74,24 +74,26 @@ int main(int argc,char **argv) {
     fclose(file);
     const unsigned types[2]={8,23};
     unsigned failures=0;
-    static qx_int_row row;
-    static float actual[N];
-    for (unsigned t=0;t<2;++t) for (unsigned n=0;n<INPUTS;++n) {
-        if (qx_int_quantize(f.input+n*K,K,&row)) return 1;
-        dense_int_matmul(types[t],N,K,t?f.iq4:f.q8,&row,actual);
-        failures+=int_failed("dense_int",types[t],n,actual,f.expected[t]+n*N,N);
-    }
-    /* Counts cover the weight pass for one row. */
-    qx_int_quantize(f.input,K,&row);
-    hexagon_sim_init_timer();
+    static qx_int_row rows[INPUTS];
+    static float actual[INPUTS*N];
+    for (unsigned n=0;n<INPUTS;++n)
+        if (qx_int_quantize(f.input+n*K,K,rows+n)) return 1;
     for (unsigned t=0;t<2;++t) {
+        dense_int_matmul(types[t],N,K,t?f.iq4:f.q8,rows,INPUTS,actual,N);
+        for (unsigned n=0;n<INPUTS;++n)
+            failures+=int_failed("dense_int",types[t],n,actual+n*N,f.expected[t]+n*N,N);
+    }
+    /* Counts cover one weight pass for m rows. */
+    hexagon_sim_init_timer();
+    for (unsigned t=0;t<2;++t) for (unsigned m=1;m<=INPUTS;m+=2) {
         hexagon_sim_clear_timer();
         hexagon_sim_start_timer();
-        dense_int_matmul(types[t],N,K,t?f.iq4:f.q8,&row,actual);
+        dense_int_matmul(types[t],N,K,t?f.iq4:f.q8,rows,m,actual,N);
         hexagon_sim_end_timer();
-        printf("integer_path type=%u weights=%u ",types[t],N*K);
+        printf("integer_path type=%u rows=%u weights=%u ",types[t],m,N*K);
         hexagon_sim_show_timer(stdout);
     }
+    static qx_int_row row;
     hexagon_sim_clear_timer();
     hexagon_sim_start_timer();
     qx_int_quantize(f.input,K,&row);

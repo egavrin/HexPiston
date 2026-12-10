@@ -8,6 +8,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include "k_int.h"
+#include "float_dot.h"
 
 namespace {
 #include "compact_decode.hpp"
@@ -157,26 +158,35 @@ extern "C" int qx_dsp_compact_panel_matmul(qx_dsp_context *ctx,const qx_activati
     unsigned stride=qx_dsp_row_bytes(type,k);
     if (!stride || !n || n>248320 || !weights || !y) return AEE_EBADPARM;
     auto *raw=(const uint8_t *)weights;
-    /* One to three rows of Q4_K or Q5_K take the integer HVX path. Its output is not bit-equal
-       to the HMX path. A non-finite row or a failed allocation leaves all rows to the HMX path. */
-    if (activations->rows<=3 && (type==12 || type==13)) {
-        auto *row=(qx_int_row *)memalign(128,sizeof(qx_int_row));
-        auto *rows=(qx_k_int_row *)memalign(128,activations->rows*sizeof(qx_k_int_row));
-        unsigned done=0;
-        for (;row && rows && done<activations->rows && !qx_int_quantize(activations->input+done*k,k,row);++done)
-            qx_k_int_prepare(row,k,rows+done);
-        if (done==activations->rows) {
-            struct Job { unsigned type,n,k,m,stride; const uint8_t *raw; const qx_k_int_row *rows; float *y; };
-            Job job={type,n,k,done,stride,raw,rows,y};
+    /* One to three rows of Q4_K, Q5_K or Q6_K take the integer HVX path, and F32 or BF16 rows take
+       float32 HVX dot products. The output is not bit-equal to the HMX path.
+       A non-finite row (integer path only) or a failed allocation leaves all rows to the HMX path. */
+    bool real=type==0 || type==30;
+    if (activations->rows<=3 && (real || type==12 || type==13 || type==14)) {
+        unsigned m=activations->rows,done=0;
+        void *rows=memalign(128,m*(real?k*sizeof(float):sizeof(qx_k_int_row)));
+        auto *row=real?nullptr:(qx_int_row *)memalign(128,sizeof(qx_int_row));
+        if (real && rows) {
+            qx_float_rows(activations->input,m*k,(float *)rows);
+            done=m;
+        }
+        for (;row && rows && done<m && !qx_int_quantize(activations->input+done*k,k,row);++done)
+            qx_k_int_prepare(type,row,k,(qx_k_int_row *)rows+done);
+        if (done==m) {
+            struct Job { unsigned type,n,k,m,stride; const uint8_t *raw; const void *rows; float *y; };
+            Job job={type,n,k,m,stride,raw,rows,y};
             qx_workers_run(ctx,[](void *arg,unsigned index,unsigned count) {
                 auto *j=(const Job *)arg;
                 unsigned begin=j->n*index/count,end=j->n*(index+1)/count;
-                if (begin!=end) k_int_matmul(j->type,end-begin,j->k,j->raw+(size_t)begin*j->stride,j->rows,j->m,j->y+begin,j->n);
+                const uint8_t *at=j->raw+(size_t)begin*j->stride;
+                if (begin==end) return;
+                if (j->type==0 || j->type==30) float_dot_matmul(j->type,end-begin,j->k,at,(const float *)j->rows,j->m,j->y+begin,j->n);
+                else k_int_matmul(j->type,end-begin,j->k,at,(const qx_k_int_row *)j->rows,j->m,j->y+begin,j->n);
             },&job);
         }
         free(row);
         free(rows);
-        if (done==activations->rows) return 0;
+        if (done==m) return 0;
     }
     auto *workers=qx_workers_for_matrix(ctx,type,activations->rows,n,k);
     if (workers) {

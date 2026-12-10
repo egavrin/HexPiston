@@ -46,6 +46,7 @@ static inline int qx_int_quantize(const uint16_t *input, unsigned k, qx_int_row 
 
 #if defined(__HVX__)
 #include <hexagon_types.h>
+#include <hexagon_protos.h>
 #include <hvx_hexagon_protos.h>
 
 static inline HVX_Vector qx_int_load(const void *p) {
@@ -63,6 +64,21 @@ static inline HVX_Vector qx_int_splat(float value) {
 /* Move four byte planes of 32 channels so that each word holds one channel. */
 static inline HVX_Vector qx_int_lanes(const uint8_t *planes) {
     return Q6_Vb_vshuff_Vb(Q6_Vb_vshuff_Vb(qx_int_load(planes)));
+}
+
+/* The DSP has no hardware prefetch. Ask for the next bytes of a weight stream before their use. */
+static inline void qx_int_fetch(const uint8_t *next, size_t bytes) {
+    uint32_t width = bytes < 16384 ? (uint32_t)bytes : 16384;
+    if (bytes) Q6_l2fetch_AP((void *)next, Q6_P_combine_RR(width, Q6_R_combine_RlRl(width, (bytes+width-1)/width)));
+}
+
+/* Returns the sum of the 32 float lanes. */
+static inline float qx_int_total(HVX_Vector sum) {
+    for (unsigned step = 64; step >= 4; step /= 2) sum = Q6_Vsf_vadd_VsfVsf(sum, Q6_V_vror_VR(sum, step));
+    int32_t word = Q6_R_vextract_VR(sum, 0);
+    float value;
+    memcpy(&value, &word, sizeof(value));
+    return value;
 }
 #endif
 #endif

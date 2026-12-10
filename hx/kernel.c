@@ -388,8 +388,10 @@ typedef struct {
     unsigned type,n,k;
     const uint8_t *encoded;
     size_t panel_bytes;
-    const qx_int_row *row;
+    const qx_int_row *rows;
+    unsigned m;
     float *out;
+    size_t stride;
 } int_panels;
 
 /* Each worker takes a range of 32-row panels. Type 13 is the vocabulary head. */
@@ -398,8 +400,8 @@ static void int_panels_job(void *arg,unsigned index,unsigned count) {
     unsigned panels=j->n/WIDTH,begin=panels*index/count,end=panels*(index+1)/count;
     const uint8_t *at=j->encoded+begin*j->panel_bytes;
     if (begin==end) return;
-    if (j->type==13) q5_int_window(at,(end-begin)*WIDTH,j->row,j->out+begin*WIDTH);
-    else dense_int_matmul(j->type,(end-begin)*WIDTH,j->k,at,j->row,j->out+begin*WIDTH);
+    if (j->type==13) q5_int_window(at,(end-begin)*WIDTH,j->rows,j->m,j->out+begin*WIDTH,j->stride);
+    else dense_int_matmul(j->type,(end-begin)*WIDTH,j->k,at,j->rows,j->m,j->out+begin*WIDTH,j->stride);
 }
 
 /* One to three rows take the integer HVX path. Its output is not bit-equal to the HMX path.
@@ -408,13 +410,14 @@ static void int_panels_job(void *arg,unsigned index,unsigned count) {
 static int dense_int_route(qx_dsp_context *ctx,unsigned type,unsigned m,unsigned n,unsigned k,
                            const uint16_t *input,const void *encoded,float *out) {
     if (m>3 || n%WIDTH || k>QX_INT_ROW_K) return 0;
-    qx_int_row *row=memalign(128,sizeof(*row));
+    qx_int_row *rows=memalign(128,m*sizeof(*rows));
     unsigned done=0;
-    for (;row && done<m && !qx_int_quantize(input+done*k,k,row);++done) {
-        int_panels job={type,n,k,encoded,qx_dense_bytes(QX_DENSE_V1,type,WIDTH,k),row,out+done*n};
+    while (rows && done<m && !qx_int_quantize(input+done*k,k,rows+done)) ++done;
+    if (done==m) {
+        int_panels job={type,n,k,encoded,qx_dense_bytes(QX_DENSE_V1,type,WIDTH,k),rows,m,out,n};
         qx_workers_run(ctx,int_panels_job,&job);
     }
-    free(row);
+    free(rows);
     return done==m;
 }
 
@@ -618,13 +621,14 @@ int qx_dsp_q5_head_matmul(qx_dsp_context *ctx, const qx_q5_head_window *window,
         (pick ? m!=1 || logits || logit_count : !logits || logit_count<(size_t)m*window->rows)) return AEE_EBADPARM;
 
     /* One to three rows take the integer HVX path. Its logits are not bit-equal to the HMX path.
-       shortcut: each window quantizes its rows again and reads its weights once for each row.
-       Hold the rows for the command and share the weight pass if a profile shows this cost. */
-    struct { qx_int_row row; float logits[QX_Q5_HEAD_WINDOW]; } *work=m<=3 && !(window->rows%WIDTH)?memalign(128,sizeof(*work)):NULL;
+       shortcut: each window quantizes its rows again. Hold the rows for the command if a profile shows this cost. */
+    struct { float logits[QX_Q5_HEAD_WINDOW]; qx_int_row rows[]; } *work=
+        m<=3 && !(window->rows%WIDTH)?memalign(128,sizeof(*work)+m*sizeof(qx_int_row)):NULL;
     unsigned done=0;
-    for (;work && done<m && !qx_int_quantize(input+done*QX_Q5_HEAD_K,QX_Q5_HEAD_K,&work->row);++done) {
-        int_panels job={13,window->rows,QX_Q5_HEAD_K,encoded,WIDTH*QX_Q5_HEAD_ROW_BYTES,&work->row,
-                        pick?work->logits:logits+done*window->rows};
+    while (work && done<m && !qx_int_quantize(input+done*QX_Q5_HEAD_K,QX_Q5_HEAD_K,work->rows+done)) ++done;
+    if (done==m) {
+        int_panels job={13,window->rows,QX_Q5_HEAD_K,encoded,WIDTH*QX_Q5_HEAD_ROW_BYTES,work->rows,m,
+                        pick?work->logits:logits,window->rows};
         qx_workers_run(ctx,int_panels_job,&job);
     }
     int rc=0;

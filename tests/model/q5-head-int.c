@@ -85,26 +85,29 @@ int main(int argc,char **argv) {
     if (!file || fread(&f,sizeof(f),1,file)!=1) return 1;
     fclose(file);
     unsigned failures=0;
-    static qx_int_row row;
-    static float actual[ROWS] __attribute__((aligned(128)));
-    for (unsigned n=0;n<INPUTS;++n) {
-        if (qx_int_quantize(f.input+n*K,K,&row)) return 1;
-        q5_int_window(f.encoded,ROWS,&row,actual);
-        failures+=int_failed("q5_head_int",13,n,actual,f.expected+n*ROWS,ROWS);
-    }
+    static qx_int_row rows[INPUTS];
+    static float actual[INPUTS*ROWS] __attribute__((aligned(128)));
+    for (unsigned n=0;n<INPUTS;++n)
+        if (qx_int_quantize(f.input+n*K,K,rows+n)) return 1;
+    q5_int_window(f.encoded,ROWS,rows,INPUTS,actual,ROWS);
+    for (unsigned n=0;n<INPUTS;++n)
+        failures+=int_failed("q5_head_int",13,n,actual+n*ROWS,f.expected+n*ROWS,ROWS);
     uint16_t bad[K];
     memcpy(bad,f.input,sizeof(bad));
     bad[9]=0x7c00;
+    static qx_int_row row;
     failures+=!qx_int_quantize(bad,K,&row);
 
-    /* Counts cover the weight pass for one row. The FP16 count excludes its HMX work. */
+    /* Counts cover one weight pass for m rows. The FP16 count excludes its HMX work. */
     hexagon_sim_init_timer();
-    qx_int_quantize(f.input,K,&row);
-    hexagon_sim_start_timer();
-    q5_int_window(f.encoded,ROWS,&row,actual);
-    hexagon_sim_end_timer();
-    printf("integer_path weights=%u ",ROWS*K);
-    hexagon_sim_show_timer(stdout);
+    for (unsigned m=1;m<=INPUTS;m+=2) {
+        hexagon_sim_clear_timer();
+        hexagon_sim_start_timer();
+        q5_int_window(f.encoded,ROWS,rows,m,actual,ROWS);
+        hexagon_sim_end_timer();
+        printf("integer_path rows=%u weights=%u ",m,ROWS*K);
+        hexagon_sim_show_timer(stdout);
+    }
     static HVX_Vector even[16],odd[16];
     hexagon_sim_clear_timer();
     hexagon_sim_start_timer();

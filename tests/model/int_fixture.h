@@ -45,9 +45,9 @@ static inline void int_reference(const float *weights,unsigned rows,unsigned k,c
     }
 }
 
-/* Returns 1 when the relative L2 error of one output row exceeds its limit. */
-static inline unsigned int_failed(const char *name,unsigned type,unsigned input,const float *actual,
-                                  const float *expected,unsigned rows) {
+/* Returns 1 when the relative L2 error of one output row exceeds limit. */
+static inline unsigned row_failed(const char *name,unsigned type,unsigned input,const float *actual,
+                                  const float *expected,unsigned rows,double limit) {
     double error=0,norm=0;
     for (unsigned r=0;r<rows;++r) {
         double d=(double)actual[r]-expected[r];
@@ -55,7 +55,12 @@ static inline unsigned int_failed(const char *name,unsigned type,unsigned input,
         norm+=(double)expected[r]*expected[r];
     }
     error=sqrt(error/norm);
-    printf("%s type=%u input=%u rel_l2=%g limit=%g\n",name,type,input,error,int_limit[input]);
-    return !(error<=int_limit[input]);
+    printf("%s type=%u input=%u rel_l2=%g limit=%g\n",name,type,input,error,limit);
+    return !(error<=limit);
+}
+
+static inline unsigned int_failed(const char *name,unsigned type,unsigned input,const float *actual,
+                                  const float *expected,unsigned rows) {
+    return row_failed(name,type,input,actual,expected,rows,int_limit[input]);
 }
 #endif

@@ -21,26 +21,33 @@ static inline HVX_Vector dense_int_sum(HVX_Vector total, HVX_Vector factor, HVX_
     return Q6_Vsf_vadd_VsfVsf(total, Q6_Vsf_vmpy_VsfVsf(factor, sum));
 }
 
-/* Project one row through versioned Q8_0 (type 8) or IQ4_XS (type 23) planes.
-   n is a multiple of 32. The output is not bit-equal to the HMX path. */
-static inline void dense_int_matmul(unsigned type, unsigned n, unsigned k, const uint8_t *block,
-                                    const qx_int_row *row, float *out) {
+/* Project m rows (1 to 3) through versioned Q8_0 (type 8) or IQ4_XS (type 23) planes. n is a multiple of 32.
+   Row j writes out[j*stride] to out[j*stride+n-1]. The output is not bit-equal to the HMX path. */
+static inline __attribute__((always_inline)) void dense_int_matmul_rows(unsigned type, unsigned n, unsigned k, const uint8_t *block,
+                                    const qx_int_row *rows, unsigned m, float *out, size_t stride) {
+    enum { MAX_ROWS = 3 };
     static const int8_t iq4_values[16] = {-127,-104,-83,-65,-49,-35,-22,-10,1,13,25,38,53,69,89,113};
     /* Selector zero reads the even bytes of the table vector. */
     int8_t entries[128] __attribute__((aligned(128))) = {0};
     for (unsigned i = 0; i < 16; ++i) entries[2*i] = iq4_values[i];
     const HVX_Vector table = *(const HVX_Vector *)entries, nibble = Q6_V_vsplat_R(0x0f0f0f0f);
+    const size_t panel_bytes = type == 8 ? (size_t)k*34 : (size_t)k/8*136;
     for (unsigned first = 0; first < n; first += 32) {
-        HVX_Vector total = Q6_V_vzero();
+        if (first+32 < n) qx_int_fetch(block + panel_bytes, panel_bytes);
+        HVX_Vector total[MAX_ROWS], dot[MAX_ROWS], fine[MAX_ROWS];
+        for (unsigned j = 0; j < m; ++j) total[j] = Q6_V_vzero();
         if (type == 8) {
             for (unsigned group = 0; group < k/32; ++group, block += 32*34) {
-                HVX_Vector dot = Q6_V_vzero(), fine = Q6_V_vzero();
+                for (unsigned j = 0; j < m; ++j) dot[j] = fine[j] = Q6_V_vzero();
                 for (unsigned v = 0; v < 8; ++v) {
                     HVX_Vector codes = qx_int_lanes(block + 32*(2+4*v));
-                    dot = Q6_Vw_vrmpyacc_VwVbVb(dot, codes, Q6_V_vsplat_R(row->q[0][8*group+v]));
-                    fine = Q6_Vw_vrmpyacc_VwVbVb(fine, codes, Q6_V_vsplat_R(row->q[1][8*group+v]));
+                    for (unsigned j = 0; j < m; ++j) {
+                        dot[j] = Q6_Vw_vrmpyacc_VwVbVb(dot[j], codes, Q6_V_vsplat_R(rows[j].q[0][8*group+v]));
+                        fine[j] = Q6_Vw_vrmpyacc_VwVbVb(fine[j], codes, Q6_V_vsplat_R(rows[j].q[1][8*group+v]));
+                    }
                 }
-                total = dense_int_sum(total, dense_int_scale(block), dot, fine, row, group);
+                HVX_Vector d = dense_int_scale(block);
+                for (unsigned j = 0; j < m; ++j) total[j] = dense_int_sum(total[j], d, dot[j], fine[j], rows+j, group);
             }
         } else {
             for (unsigned base = 0; base < k/32; base += 8, block += 32*136) {
@@ -51,24 +58,41 @@ static inline void dense_int_matmul(unsigned type, unsigned n, unsigned k, const
                 q5_words high = meta[0] | (meta[1] << 8);
                 for (unsigned g = 0; g < 8; ++g) {
                     unsigned group = base + g;
-                    HVX_Vector dot = Q6_V_vzero(), fine = Q6_V_vzero();
+                    for (unsigned j = 0; j < m; ++j) dot[j] = fine[j] = Q6_V_vzero();
                     for (unsigned v = 0; v < 4; ++v) {
                         HVX_Vector bytes = qx_int_lanes(block + 32*(8+16*g+4*v));
                         /* The low nibbles hold depths 0 to 15 of the group. The high nibbles hold 16 to 31. */
                         HVX_Vector low = Q6_Vb_vlut32_VbVbI(Q6_V_vand_VV(bytes, nibble), table, 0);
                         HVX_Vector top = Q6_Vb_vlut32_VbVbI(Q6_V_vand_VV(Q6_Vuw_vlsr_VuwR(bytes, 4), nibble), table, 0);
-                        dot = Q6_Vw_vrmpyacc_VwVbVb(dot, low, Q6_V_vsplat_R(row->q[0][8*group+v]));
-                        dot = Q6_Vw_vrmpyacc_VwVbVb(dot, top, Q6_V_vsplat_R(row->q[0][8*group+4+v]));
-                        fine = Q6_Vw_vrmpyacc_VwVbVb(fine, low, Q6_V_vsplat_R(row->q[1][8*group+v]));
-                        fine = Q6_Vw_vrmpyacc_VwVbVb(fine, top, Q6_V_vsplat_R(row->q[1][8*group+4+v]));
+                        for (unsigned j = 0; j < m; ++j) {
+                            const qx_int_row *row = rows + j;
+                            dot[j] = Q6_Vw_vrmpyacc_VwVbVb(dot[j], low, Q6_V_vsplat_R(row->q[0][8*group+v]));
+                            dot[j] = Q6_Vw_vrmpyacc_VwVbVb(dot[j], top, Q6_V_vsplat_R(row->q[0][8*group+4+v]));
+                            fine[j] = Q6_Vw_vrmpyacc_VwVbVb(fine[j], low, Q6_V_vsplat_R(row->q[1][8*group+v]));
+                            fine[j] = Q6_Vw_vrmpyacc_VwVbVb(fine[j], top, Q6_V_vsplat_R(row->q[1][8*group+4+v]));
+                        }
                     }
                     q5_words multiplier = (((meta[2+g/2] >> (4*(g%2))) & 15u) | (((high >> (2*g)) & 3u) << 4)) - 32u;
                     HVX_Vector factor = Q6_Vsf_vmpy_VsfVsf(d, Q6_Vsf_equals_Vw((HVX_Vector)multiplier));
-                    total = dense_int_sum(total, factor, dot, fine, row, group);
+                    for (unsigned j = 0; j < m; ++j) total[j] = dense_int_sum(total[j], factor, dot[j], fine[j], rows+j, group);
                 }
             }
         }
-        memcpy(out + first, &total, sizeof(total));
+        for (unsigned j = 0; j < m; ++j) memcpy(out + j*stride + first, &total[j], sizeof(total[j]));
+    }
+}
+
+/* A constant type and row count let the compiler keep the accumulators in registers. */
+static inline void dense_int_matmul(unsigned type, unsigned n, unsigned k, const uint8_t *block,
+                                    const qx_int_row *rows, unsigned m, float *out, size_t stride) {
+    if (type == 8) {
+        if (m == 1) dense_int_matmul_rows(8, n, k, block, rows, 1, out, stride);
+        else if (m == 2) dense_int_matmul_rows(8, n, k, block, rows, 2, out, stride);
+        else dense_int_matmul_rows(8, n, k, block, rows, 3, out, stride);
+    } else {
+        if (m == 1) dense_int_matmul_rows(23, n, k, block, rows, 1, out, stride);
+        else if (m == 2) dense_int_matmul_rows(23, n, k, block, rows, 2, out, stride);
+        else dense_int_matmul_rows(23, n, k, block, rows, 3, out, stride);
     }
 }
 #endif
