@@ -1,0 +1,68 @@
+#ifndef QX_INT_ROW_H
+#define QX_INT_ROW_H
+#include <math.h>
+#include <stdint.h>
+#include <string.h>
+
+enum { QX_INT_ROW_K = 8192 };
+
+/* One activation row as two 8-bit passes for each group of 32 values. Pass 1 holds
+   the rounding error of pass 0. One pass alone gave logit errors near 0.1 on a real row. */
+typedef struct {
+    int32_t q[2][QX_INT_ROW_K/4];
+    float scale[2][QX_INT_ROW_K/32], sum[QX_INT_ROW_K/32];
+} qx_int_row;
+
+/* k is a multiple of 32, at most QX_INT_ROW_K. Returns nonzero for a non-finite input.
+   The caller then uses the FP16 path. */
+static inline int qx_int_quantize(const uint16_t *input, unsigned k, qx_int_row *row) {
+    for (unsigned g = 0; g < k/32; ++g) {
+        float values[32], peak = 0, sum = 0;
+        for (unsigned i = 0; i < 32; ++i) {
+            __fp16 half;
+            memcpy(&half, input + 32*g + i, sizeof(half));
+            values[i] = (float)half;
+            if (!isfinite(values[i])) return 1;
+            peak = fmaxf(peak, fabsf(values[i]));
+            sum += values[i];
+        }
+        row->sum[g] = sum;
+        for (unsigned pass = 0; pass < 2; ++pass) {
+            float inverse = peak ? 127.0f/peak : 0, step = peak*(1.0f/127), next = 0;
+            int8_t bytes[32];
+            for (unsigned i = 0; i < 32; ++i) {
+                float q = values[i]*inverse;
+                bytes[i] = (int8_t)(q + (q < 0 ? -0.5f : 0.5f));
+                values[i] -= (float)bytes[i]*step;
+                next = fmaxf(next, fabsf(values[i]));
+            }
+            memcpy(row->q[pass] + 8*g, bytes, sizeof(bytes));
+            row->scale[pass][g] = step;
+            peak = next;
+        }
+    }
+    return 0;
+}
+
+#if defined(__HVX__)
+#include <hexagon_types.h>
+#include <hvx_hexagon_protos.h>
+
+static inline HVX_Vector qx_int_load(const void *p) {
+    HVX_Vector v;
+    memcpy(&v, p, sizeof(v));
+    return v;
+}
+
+static inline HVX_Vector qx_int_splat(float value) {
+    int32_t bits;
+    memcpy(&bits, &value, sizeof(bits));
+    return Q6_V_vsplat_R(bits);
+}
+
+/* Move four byte planes of 32 channels so that each word holds one channel. */
+static inline HVX_Vector qx_int_lanes(const uint8_t *planes) {
+    return Q6_Vb_vshuff_Vb(Q6_Vb_vshuff_Vb(qx_int_load(planes)));
+}
+#endif
+#endif

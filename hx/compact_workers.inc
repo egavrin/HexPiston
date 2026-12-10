@@ -27,6 +27,8 @@ struct qx_compact_workers {
     uint16_t *buffers,*out,*bank;
     const uint8_t *raw;
     qx_decode_rows decode;
+    qx_worker_job job;
+    void *arg;
     unsigned type,rows,k,stride,stopping;
 };
 static void pack_dense_tiles(struct compact_thread *w) {
@@ -46,7 +48,9 @@ static void compact_worker_entry(void *arg) {
     for (;;) {
         qurt_sem_down(&w->wake);
         if (p->stopping) break;
-        if (p->decode) {
+        if (p->job) {
+            p->job(p->arg,w->index,WORKERS);
+        } else if (p->decode) {
             unsigned begin=p->rows*w->index/WORKERS,end=p->rows*(w->index+1)/WORKERS;
             p->decode(p->type,p->raw+begin*p->stride,end-begin,p->k,p->out+begin*p->k);
             if (p->bank) qx_pack_expert_tiles(p->out+begin*p->k,end-begin,p->k,p->bank+begin*p->k);
@@ -144,6 +148,14 @@ uint16_t *qx_workers_submit(qx_compact_workers *p,qx_decode_rows decode,unsigned
 void qx_workers_submit_dense(qx_compact_workers *p,unsigned type,const uint8_t *raw,unsigned k,uint16_t *bank) {
     p->decode=NULL; p->type=type; p->raw=raw; p->k=k; p->bank=bank;
     for (unsigned i=0;i<WORKERS;++i) qurt_sem_up(&p->threads[i].wake);
+}
+void qx_workers_run(qx_dsp_context *ctx,qx_worker_job job,void *arg) {
+    qx_compact_workers *p=qx_workers_for_dense(ctx);
+    if (!p) { job(arg,0,1); return; }
+    p->job=job; p->arg=arg;
+    for (unsigned i=0;i<WORKERS;++i) qurt_sem_up(&p->threads[i].wake);
+    for (unsigned i=0;i<WORKERS;++i) qurt_sem_down(&p->done);
+    p->job=NULL;
 }
 void qx_workers_finish(qx_compact_workers *p) {
     for (unsigned i=0;i<WORKERS;++i) qurt_sem_down(&p->done);

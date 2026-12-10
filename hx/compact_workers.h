@@ -25,6 +25,9 @@ int qx_compact_expert_dma(qx_dsp_context *,const qx_activation_panel *,qx_compac
 void qx_consume_expert_pair(qx_dsp_context *,const qx_activation_panel *,const uint16_t *bank,
                             __fp16 *gate,uint16_t *middle,unsigned stride);
 void qx_workers_finish(qx_compact_workers *);
+/* Run job(arg,index,count) for each index below count, and wait. Without a worker pool, count is 1. */
+typedef void (*qx_worker_job)(void *arg,unsigned index,unsigned count);
+void qx_workers_run(qx_dsp_context *,qx_worker_job,void *arg);
 #ifdef __cplusplus
 }
 #endif

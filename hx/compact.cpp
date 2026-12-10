@@ -7,6 +7,9 @@
 #endif
 #include <stdlib.h>
 #include <string.h>
+#ifdef QX_INTEGER_DECODE
+#include "k_int.h"
+#endif
 
 namespace {
 #include "compact_decode.hpp"
@@ -156,6 +159,29 @@ extern "C" int qx_dsp_compact_panel_matmul(qx_dsp_context *ctx,const qx_activati
     unsigned stride=qx_dsp_row_bytes(type,k);
     if (!stride || !n || n>248320 || !weights || !y) return AEE_EBADPARM;
     auto *raw=(const uint8_t *)weights;
+#ifdef QX_INTEGER_DECODE
+    /* One to three rows of Q4_K or Q5_K take the integer HVX path. Its output is not bit-equal
+       to the HMX path. A non-finite row or a failed allocation leaves all rows to the HMX path. */
+    if (activations->rows<=3 && (type==12 || type==13)) {
+        auto *row=(qx_int_row *)memalign(128,sizeof(qx_int_row));
+        auto *rows=(qx_k_int_row *)memalign(128,activations->rows*sizeof(qx_k_int_row));
+        unsigned done=0;
+        for (;row && rows && done<activations->rows && !qx_int_quantize(activations->input+done*k,k,row);++done)
+            qx_k_int_prepare(row,k,rows+done);
+        if (done==activations->rows) {
+            struct Job { unsigned type,n,k,m,stride; const uint8_t *raw; const qx_k_int_row *rows; float *y; };
+            Job job={type,n,k,done,stride,raw,rows,y};
+            qx_workers_run(ctx,[](void *arg,unsigned index,unsigned count) {
+                auto *j=(const Job *)arg;
+                unsigned begin=j->n*index/count,end=j->n*(index+1)/count;
+                if (begin!=end) k_int_matmul(j->type,end-begin,j->k,j->raw+(size_t)begin*j->stride,j->rows,j->m,j->y+begin,j->n);
+            },&job);
+        }
+        free(row);
+        free(rows);
+        if (done==activations->rows) return 0;
+    }
+#endif
     auto *workers=qx_workers_for_matrix(ctx,type,activations->rows,n,k);
     if (workers) {
         bool packed=activations->prepacked && n%QX_WORKER_PANEL==0 && qx_expert_bank(ctx,k,0);

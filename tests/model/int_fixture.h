@@ -1,0 +1,61 @@
+#ifndef QX_INT_FIXTURE_H
+#define QX_INT_FIXTURE_H
+#include <math.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <string.h>
+
+/* Shared parts of the integer kernel tests: three FP16 input rows and the row error check. */
+enum { INT_INPUTS=3 };
+/* Rows 0 and 1 carry the error of the second 8-bit pass. Row 2 is exact in 8 bits. */
+static const double int_limit[INT_INPUTS]={0.0001,0.0001,0.00001};
+
+static inline uint32_t lcg(uint32_t *state) { return *state=*state*1664525u+1013904223u; }
+
+static inline uint16_t half(float value) {
+    __fp16 h=(__fp16)value;
+    uint16_t bits;
+    memcpy(&bits,&h,sizeof(bits));
+    return bits;
+}
+
+static inline float single(uint16_t bits) {
+    __fp16 h;
+    memcpy(&h,&bits,sizeof(h));
+    return (float)h;
+}
+
+static inline void int_inputs(uint32_t *state,unsigned k,uint16_t *input) {
+    for (unsigned i=0;i<k;++i) {
+        float random=((int)(lcg(state)>>16)-32768)/4096.0f;
+        /* Row 1 has a zero group and a group with one nonzero value. */
+        float sparse=i/32==2 ? 0 : i==5*32+7 ? 3.0f : i/32==5 ? 0 : random;
+        input[i]=half(random);
+        input[k+i]=half(sparse);
+        /* Row 2 has only full-scale values. */
+        input[2*k+i]=half(i/32==8 ? 1.5f : i%3 ? 1.5f : -1.5f);
+    }
+}
+
+static inline void int_reference(const float *weights,unsigned rows,unsigned k,const uint16_t *input,float *expected) {
+    for (unsigned n=0;n<INT_INPUTS;++n) for (unsigned r=0;r<rows;++r) {
+        double sum=0;
+        for (unsigned i=0;i<k;++i) sum+=(double)weights[r*k+i]*single(input[n*k+i]);
+        expected[n*rows+r]=(float)sum;
+    }
+}
+
+/* Returns 1 when the relative L2 error of one output row exceeds its limit. */
+static inline unsigned int_failed(const char *name,unsigned type,unsigned input,const float *actual,
+                                  const float *expected,unsigned rows) {
+    double error=0,norm=0;
+    for (unsigned r=0;r<rows;++r) {
+        double d=(double)actual[r]-expected[r];
+        error+=d*d;
+        norm+=(double)expected[r]*expected[r];
+    }
+    error=sqrt(error/norm);
+    printf("%s type=%u input=%u rel_l2=%g limit=%g\n",name,type,input,error,int_limit[input]);
+    return !(error<=int_limit[input]);
+}
+#endif
