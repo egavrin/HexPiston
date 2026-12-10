@@ -57,7 +57,8 @@ static int mtp_round(qx_model *m,uint32_t anchor,unsigned drafts,int stop,uint32
     TRY(rpc(m,QG_VERIFY_MARK,(qg_request){.rows=n},0,NULL,0));
     int resident=m->epoch!=0;
     uint32_t picks[5];
-    if (resident) TRY(resident_plan(m,QG_VERIFY_START,inputs,n,picks));
+    int can_commit_prefix=0;
+    if (resident) TRY(resident_plan(m,QG_VERIFY_START,inputs,n,picks,&can_commit_prefix));
     else {
         m->verifying=1;m->next=picks;
         int rc=qx_model_forward(m,inputs,n,NULL,NULL,NULL);
@@ -66,9 +67,18 @@ static int mtp_round(qx_model *m,uint32_t anchor,unsigned drafts,int stop,uint32
     unsigned used=verified_prefix(inputs,picks,n,stop);
     if (used==n) TRY(rpc(m,QG_VERIFY_COMMIT,(qg_request){0},0,NULL,0));
     uint64_t replay_start=m->rpc_count,replay_matrix_start=m->matrix_rpc_count;
-    if (used<n) {
+    double prefix_seconds=0;
+    unsigned prefix_rows=0,replay_rows=0;
+    if (used<n && can_commit_prefix) {
+        double start=now();
+        qg_request p={.layer=m->epoch,.start=base,.rows=used};
+        TRY(rpc(m,QG_VERIFY_PREFIX_COMMIT,p,0,NULL,0));
+        prefix_seconds=now()-start;
+        prefix_rows=used;
+    } else if (used<n) {
+        replay_rows=used;
         TRY(rpc(m,QG_VERIFY_REWIND,(qg_request){0},0,NULL,0));
-        if (resident) TRY(resident_plan(m,QG_REPLAY_START,inputs,used,NULL));
+        if (resident) TRY(resident_plan(m,QG_REPLAY_START,inputs,used,NULL,NULL));
         else {
             m->position=base;
             TRY(qx_model_forward(m,inputs,used,NULL,NULL,NULL));
@@ -81,12 +91,13 @@ static int mtp_round(qx_model *m,uint32_t anchor,unsigned drafts,int stop,uint32
     memcpy(out,picks,used*sizeof(*out));
     fprintf(stderr,"mtp_round base=%u draft=%u verified=%u accepted_draft=%u emitted=%u replay_rows=%u"
             " resident_verify=%d catchup_rpc=%llu draft_rpc=%llu verify_rpc=%llu replay_rpc=%llu"
-            " verify_target_matrix_rpc=%llu replay_target_matrix_rpc=%llu\n",
-            base,n-1,n,(used<n && inputs[used]==picks[used-1])?used:used-1,used,used<n?used:0,resident,
+            " verify_target_matrix_rpc=%llu replay_target_matrix_rpc=%llu"
+            " rejected_rows=%u prefix_commit_rows=%u prefix_commit_rpc=%d prefix_commit_us=%.0f\n",
+            base,n-1,n,(used<n && inputs[used]==picks[used-1])?used:used-1,used,replay_rows,resident,
             (unsigned long long)(draft_start-round_start),(unsigned long long)(verify_start-draft_start),
-            (unsigned long long)(replay_start-verify_start),(unsigned long long)(m->rpc_count-replay_start),
+            (unsigned long long)(replay_start-verify_start),(unsigned long long)(replay_rows?m->rpc_count-replay_start:0),
             (unsigned long long)(replay_matrix_start-verify_matrix_start),
-            (unsigned long long)(m->matrix_rpc_count-replay_matrix_start));
+            (unsigned long long)(m->matrix_rpc_count-replay_matrix_start),n-used,prefix_rows,prefix_rows!=0,1e6*prefix_seconds);
     *emitted=used;return 0;
 }
 int qx_model_mtp_step(qx_model *m,uint32_t anchor,unsigned width,unsigned remaining,int stop_at_eos,

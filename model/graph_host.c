@@ -573,7 +573,7 @@ int qx_model_predict(qx_model *m,const uint32_t *ids,unsigned count,float *trace
         if (*ids>=QG_VOCAB) return -1;
         if (m->mtp) m->mtp_ids[m->position]=*ids;
         uint64_t hits=m->cache.hits,misses=m->cache.misses,hit_bytes=m->cache.hit_bytes,read_bytes=m->cache.read_bytes;
-        int rc=resident_plan(m,QG_DECODE_START,ids,1,next);
+        int rc=resident_plan(m,QG_DECODE_START,ids,1,next,NULL);
         fprintf(stderr,"expert_cache_pos=%u budget_bytes=%zu hits=%llu misses=%llu hit_bytes=%llu source_read_bytes=%llu rc=%d\n",
                     m->position,m->cache.budget,(unsigned long long)(m->cache.hits-hits),
                     (unsigned long long)(m->cache.misses-misses),(unsigned long long)(m->cache.hit_bytes-hit_bytes),

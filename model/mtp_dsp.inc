@@ -2,12 +2,66 @@ static int mtp_save_anchor(graph *g,unsigned pos,const float *residual) {
     if (pos>=g->limit) return -1;
     unsigned page=pos/QG_CHUNK;
     if (!g->mtp->anchor[page]) {
-        g->mtp->anchor[page]=malloc(QG_CHUNK*QG_X*sizeof(float));
+        g->mtp->anchor[page]=graph_malloc(g,QG_CHUNK*QG_X*sizeof(float));
         if (!g->mtp->anchor[page]) return -2;
         ++g->mtp->anchor_pages; record_peak(g,0);
     }
     memcpy(g->mtp->anchor[page]+(pos%QG_CHUNK)*QG_X,residual,QG_X*4); return 0;
 }
+
+static void mtp_capture_gdn(graph *g,unsigned layer,const compact_bank *bank) {
+    mtp_prefix *prefix=g->mtp->prefix;
+    mtp_gdn_prefix *capture=&prefix->gdn[mtp_gdn_index(layer)];
+    capture->slot=(unsigned)(bank-g->bank);
+    capture->bank_stamp=bank->used;
+    for (unsigned j=0;j+1<g->count;++j) {
+        memcpy(capture->row[j].qkv,g->rows[j].qkv,sizeof(capture->row[j].qkv));
+        memcpy(capture->row[j].ba,g->rows[j].ba,sizeof(capture->row[j].ba));
+    }
+    prefix->layers|=UINT64_C(1)<<layer;
+}
+
+static int mtp_prefix_available(const graph *g) {
+    const mtp_prefix *prefix=g->mtp->prefix;
+    if (!prefix || prefix->layers!=(UINT64_C(1)<<40)-1) return 0;
+    for (unsigned l=0;l<40;++l) if (l%4!=3) {
+        const mtp_gdn_prefix *saved=&prefix->gdn[mtp_gdn_index(l)];
+        /* A bank can be evicted during verification. Its use stamp identifies the weights. */
+        if (g->bank[saved->slot].used!=saved->bank_stamp) return 0;
+    }
+    return 1;
+}
+
+static void mtp_prefix_commit(graph *g,unsigned used) {
+    mtp_state *s=g->mtp;
+    unsigned base=s->mark_pos;
+    for (unsigned l=0;l<40;++l) {
+        if (l%4==3) {
+            /* The cursor hides rejected KV and completed index entries. */
+            memcpy(g->attn[l].tail,s->prefix->qsa_tail[l/4][used-1],sizeof(g->attn[l].tail));
+        } else {
+            const mtp_gdn_prefix *saved=&s->prefix->gdn[mtp_gdn_index(l)];
+            memcpy(g->delta[l],s->saved[l],sizeof(*g->delta[l]));
+            for (unsigned j=0;j<used;++j) {
+                memcpy(g->rows[j].qkv,saved->row[j].qkv,sizeof(saved->row[j].qkv));
+                memcpy(g->rows[j].ba,saved->row[j].ba,sizeof(saved->row[j].ba));
+            }
+            gdn_update(g->delta[l],(const float *)g->bank[saved->slot].data,base,used,g->rows);
+        }
+        g->indexed[l]=base+used;
+    }
+    for (unsigned j=used;j<s->verifying;++j) {
+        unsigned p=(base+j)%9;
+        memcpy(g->ple_history[p],s->ple[p],sizeof(s->ple[p]));
+    }
+    memcpy(g->previous,s->previous,sizeof(g->previous));
+    for (unsigned j=0;j<used;++j) advance_previous(g->previous,g->rows[j].token);
+    /* QG_END saved the accepted residuals. The position hides rejected anchors. */
+    g->pos=base+used;
+    g->count=used;
+    g->logit_rows=0;
+}
+
 static int mtp_command(graph *g,unsigned op,const qg_request *p,const uint8_t *raw,size_t bytes,size_t no) {
     if (g->running || g->slab || no || (op!=QG_MTP_CELL && bytes)) return -1;
     mtp_state *s=g->mtp;
@@ -70,7 +124,14 @@ static int mtp_command(graph *g,unsigned op,const qg_request *p,const uint8_t *r
         memcpy(s->ple,g->ple_history,sizeof(s->ple));s->verifying=p->rows;return 0;
     }
     if (!s->verifying || g->pos!=s->mark_pos+s->verifying) return -1;
-    if (op==QG_VERIFY_REWIND) {
+    if (op==QG_VERIFY_PREFIX_COMMIT) {
+        if (!s->resident_verified || !s->prefix || p->layer!=g->epoch ||
+            p->start!=s->mark_pos || !p->rows || p->rows>=s->verifying) return -1;
+        for (unsigned j=1;j<p->rows;++j)
+            if (g->rows[j].token!=s->picks[j-1]) return -1;
+        /* Resident verification blocks bank changes until this transaction ends. */
+        mtp_prefix_commit(g,p->rows);
+    } else if (op==QG_VERIFY_REWIND) {
         if (s->resident_verified) s->replay_limit=s->verifying-1;
         g->pos=s->mark_pos;memcpy(g->previous,s->previous,sizeof(g->previous));
         for (unsigned l=0;l<40;++l) {
@@ -80,6 +141,7 @@ static int mtp_command(graph *g,unsigned op,const qg_request *p,const uint8_t *r
         }
         memcpy(g->ple_history,s->ple,sizeof(s->ple));
     } else if (op!=QG_VERIFY_COMMIT) return -1;
+    mtp_release_prefix(g);
     s->verifying=s->resident_verified=0;return 0;
 }
 

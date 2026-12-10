@@ -6,6 +6,9 @@
 #include <math.h>
 #include <stdlib.h>
 #include <string.h>
+#ifdef __hexagon__
+#include "kernel.h"
+#endif
 
 #ifndef QG_CLOCK_US
 #ifdef __hexagon__
@@ -63,17 +66,32 @@ typedef struct {
     float output[QG_CHUNK*QG_H];
 } prefill_slab;
 
+enum { QG_MTP_RESIDENT_ROWS=QX_OPPO_MTP_WIDTH+1, MTP_PREFIX_ROWS=QG_MTP_RESIDENT_ROWS-1 };
+_Static_assert(QG_MTP_RESIDENT_ROWS+2*QG_TIME_COUNT<QG_VERIFY_CAPABILITIES,"Verify reply fields overlap");
+typedef struct {
+    struct { float qkv[12288], ba[64]; } row[MTP_PREFIX_ROWS];
+    uint64_t bank_stamp;
+    unsigned slot;
+} mtp_gdn_prefix;
+typedef struct {
+    mtp_gdn_prefix gdn[30];
+    float qsa_tail[10][MTP_PREFIX_ROWS][128];
+    uint64_t layers;
+} mtp_prefix;
+
+static inline unsigned mtp_gdn_index(unsigned layer) { return layer-layer/4; }
+
 /* Draft and target share immutable weights only. Speculative target writes append to KV.
    Restoring each layer's cursor and compression tail hides its uncommitted suffix. */
 typedef struct {
     float *anchor[QG_CONTEXT/QG_CHUNK];
     delta_cache *saved[40];
+    mtp_prefix *prefix;
     float ple[9][QG_X], tails[40][128], draft_tail[128], chain[QG_X];
     unsigned mark_pos,previous[2],draft_mark,anchor_pages;
     unsigned drafting,marked,verifying,resident_verified,replay_limit;
     uint32_t picks[5]; float best[5];
 } mtp_state;
-enum { QG_MTP_RESIDENT_ROWS=QX_OPPO_MTP_WIDTH+1 };
 typedef struct {
     qg_bank_spec spec;
     const uint8_t *data;
@@ -118,6 +136,20 @@ typedef struct {
     uint32_t indexed[41];
 } graph;
 
+static int mtp_release_prefix(void *state) {
+    graph *g=state;
+    if (!g->mtp || !g->mtp->prefix) return 0;
+    free(g->mtp->prefix);
+    g->mtp->prefix=NULL;
+    return 1;
+}
+
+static void *graph_malloc(graph *g,size_t bytes) {
+    void *allocation=malloc(bytes);
+    if (!allocation && mtp_release_prefix(g)) allocation=malloc(bytes);
+    return allocation;
+}
+
 /* Count live allocation requests. Exclude allocator overhead, stack, RPC mappings, and VTCM. */
 static uint64_t retained(const graph *g) {
     uint64_t bytes=(uint64_t)g->plan_count*sizeof(qg_instruction)+g->bank_bytes[0]+g->bank_bytes[1]-g->mapped_bytes+sizeof(*g)+(uint64_t)g->row_capacity*sizeof(token_row);
@@ -125,6 +157,7 @@ static uint64_t retained(const graph *g) {
     if (g->batch) bytes+=sizeof(*g->batch);
     if (g->mtp) {
         bytes+=sizeof(*g->mtp)+(uint64_t)g->mtp->anchor_pages*QG_CHUNK*QG_X*4;
+        if (g->mtp->prefix) bytes+=sizeof(*g->mtp->prefix);
         for (unsigned l=0;l<40;++l) if (g->mtp->saved[l]) bytes+=sizeof(delta_cache);
         if (g->attn[40].kv) bytes+=(uint64_t)g->limit*1024*2;
         if (g->attn[40].index) bytes+=((g->limit+3)/4)*128*4;
@@ -186,6 +219,7 @@ int qx_dsp_graph_close(void *state) {
     if (g->mtp) {
         for (unsigned i=0;i<40;++i) free(g->mtp->saved[i]);
         for (unsigned i=0;i<QG_CONTEXT/QG_CHUNK;++i) free(g->mtp->anchor[i]);
+        mtp_release_prefix(g);
         free(g->attn[40].kv); free(g->attn[40].index); free(g->mtp);
     }
     free_slab(g->slab); free(g->plan); free(g->batch);
@@ -247,9 +281,9 @@ static int upload(graph *g,unsigned slot,const uint8_t *data,size_t bytes,uint32
     *accepted=0;
     unsigned group=qg_copy_group(&s);
     if (g->copy_bytes[group]+size>qg_copy_limit(group)) return -1;
-    uint8_t *buffer=malloc(size);
+    uint8_t *buffer=graph_malloc(g,size);
     if (!buffer) return 0;
-    void *reserve=malloc(QX_HMX_SLOT_BYTES);
+    void *reserve=graph_malloc(g,QX_HMX_SLOT_BYTES);
     if (!reserve) { free(buffer); return 0; }
     record_peak(g,(uint64_t)size+QX_HMX_SLOT_BYTES);
     free(reserve);
@@ -358,8 +392,8 @@ static int matrix(qx_dsp_context *ctx,graph *g,const qg_request *p,const void *w
         (uint64_t)n*qx_dsp_row_bytes(type,k)!=bytes ||
         (!p->flag && (p->start>reg_width(p->dst) || n>reg_width(p->dst)-p->start)) ||
         ((p->flag&2) && p->start!=g->logit_rows)) return -1;
-    uint16_t *a=malloc(2*m*k);
-    float *y=malloc(4*m*n);
+    uint16_t *a=graph_malloc(g,2*m*k);
+    float *y=graph_malloc(g,4*m*n);
     int rc=-2;
     if (a && y) {
         record_peak(g,m*k*2u+m*n*4u+(!head && !dense_version ? 32*k*2 : 0));
@@ -418,14 +452,11 @@ static void hyper(graph *g,unsigned op,const float *w) {
 #define QG_GDN_HVX 1
 #endif
 
-static int gdn(graph *g,unsigned layer,const float *w) {
-    if (prepare_cache(g,layer)) return -2;
-    delta_cache *cache=g->delta[layer];
-    record_peak(g,0);
+static void gdn_update(delta_cache *cache,const float *w,unsigned pos,unsigned count,token_row *rows) {
     const float *a=w+8192*4, *dt=a+32, *norm=dt+32;
-    for (unsigned j=0; j<g->count; ++j) {
-        token_row *r=g->rows+j;
-        unsigned p=(g->pos+j)%4;
+    for (unsigned j=0; j<count; ++j) {
+        token_row *r=rows+j;
+        unsigned p=(pos+j)%4;
         for (unsigned c=0; c<8192; ++c) {
             float current=r->qkv[c];
             r->qkv[c]=qx_silu(w[c*4]*cache->conv[(p+1)%4][c]+w[c*4+1]*cache->conv[(p+2)%4][c]+
@@ -440,8 +471,8 @@ static int gdn(graph *g,unsigned layer,const float *w) {
     }
     /* Each head owns an independent 64 KiB state. Advance its tokens in causal order. */
     for (unsigned h=0; h<32; ++h) {
-        for (unsigned j=0; j<g->count; ++j) {
-            token_row *r=g->rows+j;
+        for (unsigned j=0; j<count; ++j) {
+            token_row *r=rows+j;
             float *q=r->qkv+(h%16)*128, *k=q+2048, *v=r->qkv+4096+h*128;
             float *z=v+4096, *out=r->core+h*128;
             float alpha=r->ba[32+h]+dt[h], beta=qx_sigmoid(r->ba[h]);
@@ -462,6 +493,12 @@ static int gdn(graph *g,unsigned layer,const float *w) {
             for (unsigned d=0; d<128; ++d) out[d]*=qx_sigmoid(z[d]);
         }
     }
+}
+
+static int gdn(graph *g,unsigned layer,const float *w) {
+    if (prepare_cache(g,layer)) return -2;
+    record_peak(g,0);
+    gdn_update(g->delta[layer],w,g->pos,g->count,g->rows);
     return 0;
 }
 
@@ -494,9 +531,9 @@ static void select_groups(const float *query,const float *index,unsigned full,ra
 static int qsa(graph *g,unsigned layer,const float *w) {
     if (prepare_cache(g,layer)) return -2;
     attention_cache *c=g->attn+layer;
-    float *scores=malloc(8*g->limit*sizeof(*scores));
-    ranked_group *groups=malloc(((g->limit+3)/4)*sizeof(*groups));
-    uint8_t *keep=malloc((g->limit+3)/4);
+    float *scores=graph_malloc(g,8*g->limit*sizeof(*scores));
+    ranked_group *groups=graph_malloc(g,((g->limit+3)/4)*sizeof(*groups));
+    uint8_t *keep=graph_malloc(g,(g->limit+3)/4);
     if (!c->kv || !c->index || !scores || !groups || !keep) { free(scores); free(groups); free(keep); return -2; }
     record_peak(g,8*g->limit*sizeof(*scores)+((g->limit+3)/4)*(sizeof(*groups)+sizeof(*keep)));
     for (unsigned j=0; j<g->count; ++j) {
@@ -512,6 +549,11 @@ static int qsa(graph *g,unsigned layer,const float *w) {
         if (total%4==0) {
             float *key=c->index+(full-1)*128;
             rms(c->tail,key,w+640,128); rotate(key,pos-3); memset(c->tail,0,sizeof(c->tail));
+        }
+        if (g->running==QG_VERIFY_START && g->mtp->prefix && j+1<g->count) {
+            mtp_prefix *prefix=g->mtp->prefix;
+            memcpy(prefix->qsa_tail[layer/4][j],c->tail,sizeof(c->tail));
+            prefix->layers|=UINT64_C(1)<<layer;
         }
         select_groups(r->iq,c->index,full,groups,keep);
         for (unsigned base=0;base<16;base+=8) {
@@ -625,7 +667,7 @@ static int expert(qx_dsp_context *ctx,graph *g,unsigned id,const uint8_t *w,cons
         else for (unsigned k=0; k<QG_TOP; ++k) if (r->experts[k]==id) { picked[m]=j; scales[m++]=r->route[k]; break; }
     }
     if (!m) return -1;
-    uint16_t *a=malloc(2*m*QG_H); float *y=malloc(4*m*QG_H);
+    uint16_t *a=graph_malloc(g,2*m*QG_H); float *y=graph_malloc(g,4*m*QG_H);
     int rc=-2;
     if (a && y) {
         for (unsigned j=0; j<m; ++j) for (unsigned i=0; i<QG_H; ++i) a[j*QG_H+i]=half_bits(g->rows[picked[j]].mixed[i]);
@@ -638,6 +680,11 @@ static int expert(qx_dsp_context *ctx,graph *g,unsigned id,const uint8_t *w,cons
     free(a); free(y); return rc;
 }
 
+
+static void advance_previous(uint32_t previous[2],uint32_t token) {
+    previous[1]=token==QG_EOS?QG_EOS:previous[0];
+    previous[0]=token;
+}
 
 #include "mtp_dsp.inc"
 
@@ -669,7 +716,8 @@ static int command_impl(qx_dsp_context *ctx,void **state,uint32_t op,const void 
         record_peak(g,0);
         uint64_t memory[]={retained(g),g->peak}; memcpy(output,memory,sizeof(memory)); return 0;
     }
-    if (op>=QG_MTP_ENABLE && op<=QG_VERIFY_REWIND) return mtp_command(g,op,&p,data,bytes,no);
+    if ((op>=QG_MTP_ENABLE && op<=QG_VERIFY_REWIND) || op==QG_VERIFY_PREFIX_COMMIT)
+        return mtp_command(g,op,&p,data,bytes,no);
     if (op==QG_FIXED_WINDOW) return no==sizeof(uint32_t)?fixed_window(g,p,data,bytes,output):-1;
     if (op==QG_BEGIN) return no ? -1 : begin(g,&p,data,bytes);
     if (!g->active && op!=QG_COMPACT_DROP && op!=QG_COMPACT_UPLOAD) return -1;
@@ -692,6 +740,7 @@ static int command_impl(qx_dsp_context *ctx,void **state,uint32_t op,const void 
         uint32_t dropped[]={p.id,g->bank[p.id].spec.key};
         memcpy(output,dropped,sizeof(dropped)); p.start=dropped[1]; no=0;
     }
+    const compact_bank *param_bank=NULL;
     if (op==QG_COMPACT_MATRIX || op==QG_COMPACT_EXPERT || op==QG_COMPACT_PARAM || op==QG_COMPACT_DROP) {
         if (bytes || p.id>=QG_BANKS || !g->bank[p.id].data) return -1;
         compact_bank *b=&g->bank[p.id];
@@ -718,6 +767,7 @@ static int command_impl(qx_dsp_context *ctx,void **state,uint32_t op,const void 
             return expert(ctx,g,p.src,b->data,b->spec.type);
         }
         if (b->spec.kind!=QG_BANK_PARAM || b->spec.key!=p.start || b->spec.type[0]!=p.src) return -1;
+        param_bank=b;
         op=p.src; bytes=b->bytes; w=(const float *)b->data;
     }
     switch (op) {
@@ -740,6 +790,8 @@ static int command_impl(qx_dsp_context *ctx,void **state,uint32_t op,const void 
         }
         if (no || p.layer<g->first || p.layer>g->last || g->indexed[p.layer]!=g->pos ||
             (op==QG_QSA)!=(p.layer%4==3) || bytes!=(op==QG_QSA ? 768u : (8192*4+32+32+128))*4u) return -1;
+        if (op==QG_GDN && g->running==QG_VERIFY_START && g->mtp->prefix && param_bank)
+            mtp_capture_gdn(g,p.layer,param_bank);
         { int rc=op==QG_QSA ? qsa(g,p.layer,w) : gdn(g,p.layer,w); if (!rc) g->indexed[p.layer]+=g->count; return rc; }
     case QG_PLE_ROWS:
         if (bytes || no!=g->count*16*4) return -1;
@@ -775,7 +827,7 @@ static int command_impl(qx_dsp_context *ctx,void **state,uint32_t op,const void 
         for (unsigned layer=g->first; layer<=g->last; ++layer) if (g->indexed[layer]!=g->pos+g->count) return -1;
         if (g->mtp) for (unsigned j=0;j<g->count;++j)
             if (mtp_save_anchor(g,g->pos+j,g->rows[j].hyper)) return -2;
-        for (unsigned j=0; j<g->count; ++j) { unsigned t=g->rows[j].token; g->previous[1]=t==QG_EOS ? QG_EOS : g->previous[0]; g->previous[0]=t; }
+        for (unsigned j=0; j<g->count; ++j) advance_previous(g->previous,g->rows[j].token);
         g->pos+=g->count; g->active=0; return 0;
     default: return -1;
     }
