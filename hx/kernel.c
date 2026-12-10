@@ -85,6 +85,24 @@ __attribute__((noinline)) static void hmx_mac(const uint16_t *act,const uint16_t
     __asm__ volatile("" ::: "memory");
 }
 
+static void gdn_hmx_clear(void) { Q6_mxclracc_hf(); }
+
+static void gdn_hmx_store(qx_dsp_context *ctx,unsigned out_tile,unsigned bias_tile,int retain) {
+    Q6_bias_mxmem2_A(ctx->vtcm+bias_tile*TILE);
+    if (retain) Q6_mxmem_AR_after_retain_hf(ctx->vtcm+out_tile*TILE,0);
+    else Q6_mxmem_AR_after_hf(ctx->vtcm+out_tile*TILE,0);
+    __asm__ volatile("" ::: "memory");
+}
+
+#include "gdn_hmx.inc"
+
+int qx_dsp_gdn_workspace(qx_dsp_context *ctx,int *enabled) {
+    int rc=acquire(ctx,QX_GDN_HMX_WORKSPACE/TILE-3,0);
+    *enabled=!rc && ctx->vtcm_bytes>=QX_GDN_HMX_WORKSPACE;
+    if (*enabled) gdn_hmx_init(ctx);
+    return ctx->resource?rc:0;
+}
+
 /* A 32x64 binary16 block contains a 32x32 matrix of adjacent K pairs.
    Each HVX shuffle exchanges one row-index bit with one word-index bit. */
 static void pack_two_weights(const uint16_t *src,unsigned k,HVX_Vector *first,HVX_Vector *second) {

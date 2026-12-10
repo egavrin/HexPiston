@@ -27,6 +27,33 @@ static int slab_ple(graph *g,qg_slab_reply *reply) {
     return 0;
 }
 
+#ifdef QG_GDN_CHUNK
+/* Only row-local instructions can precede GDN in a paired panel. */
+static int slab_pair_prefix(const graph *g) {
+    for (unsigned pc=g->pc;pc<g->plan_count;++pc) {
+        const qg_instruction *ins=g->plan+pc;
+        switch (ins->op) {
+        case QG_HC_DOWN: case QG_HC_MIX: break;
+        case QG_COMPACT_MATRIX: if (ins->p.flag) return 0; break;
+        case QG_COMPACT_PARAM:
+            if (ins->p.src==QG_GDN) return 1;
+            if (ins->p.src!=QG_HC_NORM) return 0;
+            break;
+        default: return 0;
+        }
+    }
+    return 0;
+}
+#endif
+
+static int slab_instruction(qx_dsp_context *ctx,graph *g,unsigned op,const qg_request *p,token_row *rows) {
+    token_row *saved=g->rows;
+    g->rows=rows;
+    int rc=execute_instruction(ctx,g,op,p,NULL,0);
+    g->rows=saved;
+    return rc;
+}
+
 static int slab_step(qx_dsp_context *ctx,graph *g,qg_slab_reply *reply) {
     prefill_slab *s=g->slab;
     uint64_t start=QG_CLOCK_US();
@@ -41,12 +68,27 @@ static int slab_step(qx_dsp_context *ctx,graph *g,qg_slab_reply *reply) {
                 p.rows=s->count-s->cursor;
                 if (p.rows>QG_CHUNK) p.rows=QG_CHUNK;
                 rc=slab_panel(g,&p);
+#ifdef QG_GDN_CHUNK
+                if (!rc && s->pair_rows && s->count-s->cursor>=GDN_TOKENS && s->layer%4!=3 && slab_pair_prefix(g)) {
+                    slab_load_rows(s,s->cursor+QG_CHUNK,QG_CHUNK,s->pair_rows);
+                    s->pair=SLAB_PAIR_PREFIX;
+                }
+#endif
             }
         } else if (s->stage==SLAB_ROUTED) {
             rc=slab_save(g);
             if (!rc) {
                 ++s->panels;
-                if (s->cursor<s->count) g->pc=s->layer_pc;
+                if (s->pair==SLAB_PAIR_FIRST) {
+                    /* Advance the cursor before revisiting the suffix across a wait. */
+                    slab_position(g,s->cursor);
+                    s->pair=SLAB_PAIR_SECOND;
+                    s->stage=SLAB_PANEL_ACTIVE;
+                    g->pc=s->pair_next_pc;
+                } else {
+                    s->pair=SLAB_SINGLE;
+                    if (s->cursor<s->count) g->pc=s->layer_pc;
+                }
             }
         } else if (s->stage==SLAB_GROUPED) {
             unsigned e=s->expert;
@@ -80,6 +122,7 @@ static int slab_step(qx_dsp_context *ctx,graph *g,qg_slab_reply *reply) {
             reply->step=(qg_reply){.kind=QG_DONE,.count=s->want_head,.pc=g->pc,
                                    .value={s->want_head?g->next_token:0,s->panels,g->resident_experts}};
             memcpy(reply->step.value+3,g->service_us,sizeof(g->service_us));
+            reply->step.value[QG_SLAB_GDN_CHUNKS]=s->gdn_hmx_chunks;
             reply->layer=s->layer; reply->cursor=s->count;
             rc=slab_command(ctx,g,QG_SLAB_CLOSE,&p,NULL,0,NULL,0);
             if (!rc) g->running=0;
@@ -91,7 +134,10 @@ static int slab_step(qx_dsp_context *ctx,graph *g,qg_slab_reply *reply) {
             qg_instruction *ins=g->plan+g->pc;
             p=ins->p;
             if (ins->op==QG_PLE_ROWS) {
+                token_row *saved=g->rows;
+                g->rows=slab_rows(g);
                 rc=slab_ple(g,reply);
+                g->rows=saved;
                 if (!rc && reply->step.kind==QG_NEED_PLE) return 0;
             } else {
                 if (ins->op==QG_COMPACT_EXPERT) return -1;
@@ -101,7 +147,14 @@ static int slab_step(qx_dsp_context *ctx,graph *g,qg_slab_reply *reply) {
                     if (p.id==QG_BANKS) return suspend_decode(g,QG_NEED_BANK,&key,1,&reply->step);
                     ins->p.id=p.id;
                 }
-                rc=execute_instruction(ctx,g,ins->op,&p,NULL,0);
+                rc=slab_instruction(ctx,g,ins->op,&p,slab_rows(g));
+                if (!rc && s->pair==SLAB_PAIR_PREFIX) {
+                    if (ins->op==QG_COMPACT_PARAM && p.src==QG_GDN) {
+                        /* Both panels now have GDN output. Finish the first panel. */
+                        s->pair=SLAB_PAIR_FIRST;
+                        s->pair_next_pc=g->pc+1;
+                    } else rc=slab_instruction(ctx,g,ins->op,&p,s->pair_rows);
+                }
                 if (!rc) ++g->pc;
             }
         }
@@ -133,9 +186,10 @@ static int slab_graph_command(qx_dsp_context *ctx,graph *g,unsigned op,qg_reques
         data+=sizeof(generation); bytes-=sizeof(generation);
         if (w->kind==QG_NEED_PLE) {
             if (bytes!=136*w->count) return -1;
+            token_row *rows=slab_rows(g);
             for (unsigned i=0;i<w->count;++i) {
                 unsigned slot=s->ple_slots[i];
-                int rc=qx_dsp_decode_f32(8,data+136*i,128,g->rows[slot/16].mixed+128*(slot%16));
+                int rc=qx_dsp_decode_f32(8,data+136*i,128,rows[slot/16].mixed+128*(slot%16));
                 if (rc) { g->poisoned=1;return rc; }
                 remember_ple(g,s->ple_keys[i],data+136*i);
             }

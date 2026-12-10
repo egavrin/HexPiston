@@ -73,7 +73,8 @@ typedef struct {
 /* Start supplies the plan epoch, slab base, extent, and a head flag.
    Resume also supplies kind in src, slab layer in dst, cursor in cols, ticket
    in id, PC in flag, and a uint64_t lease generation before any PLE bytes.
-   Completion returns a token, panel count, expert count, and timing totals. */
+   Completion returns a token, panel count, expert count, timing totals, and HMX GDN chunk count. */
+enum { QG_SLAB_GDN_CHUNKS=3+2*QG_TIME_COUNT };
 typedef struct {
     qg_reply step;
     uint32_t layer, cursor;

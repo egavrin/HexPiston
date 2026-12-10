@@ -14,6 +14,12 @@ typedef struct qx_dsp_context qx_dsp_context;
 size_t qx_dsp_expert_heap_bytes(const qx_dsp_context *ctx);
 unsigned qx_dsp_workspace_bytes(const qx_dsp_context *ctx);
 
+/* One GDN head uses up to 48 operand tiles and six temporary tiles. */
+enum { QX_GDN_TOKENS=64, QX_GDN_WIDTH=128, QX_GDN_HMX_WORKSPACE=112*1024 };
+int qx_dsp_gdn_workspace(qx_dsp_context *ctx,int *enabled);
+void qx_dsp_gdn_matmul(qx_dsp_context *ctx,unsigned m,unsigned n,unsigned k,
+                        const float *a,const float *b,float *dst);
+
 /* These functions run on the DSP during a synchronous graph or matrix command. */
 /* Prepare at most 32 activation rows. Consume the panel before another prepare on this context. */
 typedef struct {

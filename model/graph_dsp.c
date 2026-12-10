@@ -56,10 +56,14 @@ typedef struct {
     uint32_t token;
 } slab_row;
 enum { SLAB_FILL, SLAB_PANELS, SLAB_PANEL_ACTIVE, SLAB_ROUTED, SLAB_GROUPED, SLAB_COMPLETE, SLAB_OUTPUT };
+enum { SLAB_SINGLE, SLAB_PAIR_PREFIX, SLAB_PAIR_FIRST, SLAB_PAIR_SECOND };
 typedef struct {
     slab_row *pages[QG_SLAB_MAX/QG_CHUNK];
     unsigned base,count,cursor,layer,stage,expert,previous[2];
     unsigned layer_pc,panels,want_head,expert_offset;
+    unsigned pair,pair_next_pc,gdn_hmx_chunks;
+    token_row *pair_rows;
+    void *gdn_scratch;
     uint64_t bytes;
     uint16_t counts[QG_EXPERTS+1],members[QG_SLAB_MAX*QG_TOP];
     uint16_t ple_slots[QG_CHUNK*16];
@@ -205,7 +209,7 @@ static void release_bank(compact_bank *b) {
 static void free_slab(prefill_slab *slab) {
     if (!slab) return;
     for (unsigned i=0;i<QG_SLAB_MAX/QG_CHUNK;++i) free(slab->pages[i]);
-    free(slab);
+    free(slab->pair_rows); free(slab->gdn_scratch); free(slab);
 }
 int qx_dsp_graph_close(void *state) {
     graph *g=state;
@@ -453,10 +457,10 @@ static void hyper(graph *g,unsigned op,const float *w) {
 #if __HVX_LENGTH__ == 128 && __HEXAGON_ARCH__ >= 81
 #include "gdn_recurrence.h"
 #define QG_GDN_HVX 1
+#define QG_GDN_CHUNK 1
 #endif
 
-static void gdn_update(delta_cache *cache,const float *w,unsigned pos,unsigned count,token_row *rows) {
-    const float *a=w+8192*4, *dt=a+32, *norm=dt+32;
+static void gdn_prepare(delta_cache *cache,const float *w,unsigned pos,unsigned count,token_row *rows) {
     for (unsigned j=0; j<count; ++j) {
         token_row *r=rows+j;
         unsigned p=(pos+j)%4;
@@ -472,6 +476,20 @@ static void gdn_update(delta_cache *cache,const float *w,unsigned pos,unsigned c
             for (unsigned d=0; d<128; ++d) { q[d]*=qs; k[d]*=ks; }
         }
     }
+}
+
+static float gdn_decay(float a,float alpha) {
+    return expf(a*(fmaxf(alpha,0)+log1pf(expf(-fabsf(alpha)))));
+}
+
+static void gdn_gate(float *out,const float *norm,const float *z) {
+    rms(out,out,norm,128);
+    for (unsigned d=0;d<128;++d) out[d]*=qx_sigmoid(z[d]);
+}
+
+static void gdn_update(delta_cache *cache,const float *w,unsigned pos,unsigned count,token_row *rows) {
+    const float *a=w+8192*4, *dt=a+32, *norm=dt+32;
+    gdn_prepare(cache,w,pos,count,rows);
     /* Each head owns an independent 64 KiB state. Advance its tokens in causal order. */
     for (unsigned h=0; h<32; ++h) {
         for (unsigned j=0; j<count; ++j) {
@@ -479,7 +497,7 @@ static void gdn_update(delta_cache *cache,const float *w,unsigned pos,unsigned c
             float *q=r->qkv+(h%16)*128, *k=q+2048, *v=r->qkv+4096+h*128;
             float *z=v+4096, *out=r->core+h*128;
             float alpha=r->ba[32+h]+dt[h], beta=qx_sigmoid(r->ba[h]);
-            float decay=expf(a[h]*(fmaxf(alpha,0)+log1pf(expf(-fabsf(alpha)))));
+            float decay=gdn_decay(a[h],alpha);
 #ifdef QG_GDN_HVX
             gdn_recurrence_hvx(cache->memory[h],q,k,v,beta,decay,out);
 #else
@@ -492,11 +510,33 @@ static void gdn_update(delta_cache *cache,const float *w,unsigned pos,unsigned c
                 float *s=&cache->memory[h][i][d]; *s+=k[i]*delta[d]; out[d]+=q[i]*(*s);
             }
 #endif
-            rms(out,out,norm,128);
-            for (unsigned d=0; d<128; ++d) out[d]*=qx_sigmoid(z[d]);
+            gdn_gate(out,norm,z);
         }
     }
 }
+
+#ifdef QG_GDN_CHUNK
+#include "gdn_chunk.inc"
+
+static int gdn_pair(qx_dsp_context *ctx,graph *g,unsigned layer,const float *w) {
+    if (prepare_cache(g,layer)) return -2;
+    int enabled;
+    int rc=qx_dsp_gdn_workspace(ctx,&enabled);
+    if (rc) return rc;
+    prefill_slab *s=g->slab;
+    if (enabled) {
+        gdn_update_chunk(g->delta[layer],w,g->pos,g->rows,s->pair_rows,s->gdn_scratch,ctx);
+        ++s->gdn_hmx_chunks;
+        unsigned workspace=qx_dsp_workspace_bytes(ctx);
+        if (workspace>g->peak_vtcm) g->peak_vtcm=workspace;
+    } else {
+        gdn_update(g->delta[layer],w,g->pos,QG_CHUNK,g->rows);
+        gdn_update(g->delta[layer],w,g->pos+QG_CHUNK,QG_CHUNK,s->pair_rows);
+    }
+    record_peak(g,0);
+    return 0;
+}
+#endif
 
 static int gdn(graph *g,unsigned layer,const float *w) {
     if (prepare_cache(g,layer)) return -2;
@@ -795,6 +835,13 @@ static int command_impl(qx_dsp_context *ctx,void **state,uint32_t op,const void 
             (op==QG_QSA)!=(p.layer%4==3) || bytes!=(op==QG_QSA ? 768u : (8192*4+32+32+128))*4u) return -1;
         if (op==QG_GDN && g->running==QG_VERIFY_START && g->mtp->prefix && param_bank)
             mtp_capture_gdn(g,p.layer,param_bank);
+#ifdef QG_GDN_CHUNK
+        if (op==QG_GDN && g->running==QG_SLAB_START && g->slab->pair==SLAB_PAIR_PREFIX) {
+            int rc=gdn_pair(ctx,g,p.layer,w);
+            if (!rc) g->indexed[p.layer]+=GDN_TOKENS;
+            return rc;
+        }
+#endif
         { int rc=op==QG_QSA ? qsa(g,p.layer,w) : gdn(g,p.layer,w); if (!rc) g->indexed[p.layer]+=g->count; return rc; }
     case QG_PLE_ROWS:
         if (bytes || no!=g->count*16*4) return -1;

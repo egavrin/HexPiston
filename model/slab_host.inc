@@ -27,10 +27,10 @@ static int slab_run(qx_model *m,const uint32_t *ids,unsigned count,unsigned pane
         generation=reply.generation;
         m->route_stage_pending=generation!=0;
         if (step->kind==QG_DONE) {
-            unsigned experts=step->value[2];
+            unsigned experts=step->value[2],gdn_chunks=step->value[QG_SLAB_GDN_CHUNKS];
             if (reply.layer!=40 || reply.cursor!=count || step->count!=(unsigned)(next!=NULL) ||
                 step->value[1]!=panels || experts<40*(QG_TOP+1) || experts>40*(QG_EXPERTS+1) ||
-                (next && step->value[0]>=QG_VOCAB)) return -1;
+                gdn_chunks>30*(count/(2*QG_CHUNK)) || (next && step->value[0]>=QG_VOCAB)) return -1;
             uint64_t us[QG_TIME_COUNT];
             memcpy(us,step->value+3,sizeof(us));
             m->stats.resident_head_us+=us[QG_TIME_HEAD];m->stats.resident_dense_us+=us[QG_TIME_DENSE];
@@ -44,8 +44,8 @@ static int slab_run(qx_model *m,const uint32_t *ids,unsigned count,unsigned pane
             if (next) m->stats.compact_head_windows+=(QG_VOCAB+QG_HEAD_ROWS-1)/QG_HEAD_ROWS;
             if (allocated>m->stats.slab_peak_bytes) m->stats.slab_peak_bytes=allocated;
             ++m->stats.prefill_slabs;
-            fprintf(stderr,"prefill_slab start=%u rows=%u panel=%u layers=40 panel_visits=%u expert_records=%u route_assignments=%u scratch_bytes=%llu\n",
-                    m->position,count,panel,panels,experts,count*40*QG_TOP,(unsigned long long)allocated);
+            fprintf(stderr,"prefill_slab start=%u rows=%u panel=%u layers=40 panel_visits=%u expert_records=%u route_assignments=%u scratch_bytes=%llu gdn_hmx_chunks=%u\n",
+                    m->position,count,panel,panels,experts,count*40*QG_TOP,(unsigned long long)allocated,gdn_chunks);
             if (next) *next=step->value[0];
             return 0;
         }

@@ -13,6 +13,17 @@ static int slab_open(graph *g,const qg_request *p,uint64_t *allocated) {
         if (!s->pages[offset/QG_CHUNK]) { free_slab(s); return -2; }
         s->bytes+=(uint64_t)n*sizeof(slab_row);
     }
+#ifdef QG_GDN_CHUNK
+    if (s->count>=GDN_TOKENS) {
+        s->pair_rows=malloc(QG_CHUNK*sizeof(token_row));
+        s->gdn_scratch=malloc(sizeof(gdn_chunk_scratch));
+        if (s->pair_rows && s->gdn_scratch) s->bytes+=QG_CHUNK*sizeof(token_row)+sizeof(gdn_chunk_scratch);
+        else {
+            free(s->pair_rows); s->pair_rows=NULL;
+            free(s->gdn_scratch); s->gdn_scratch=NULL;
+        }
+    }
+#endif
     g->slab=s; g->active=1; g->logit_rows=0; *allocated=s->bytes; record_peak(g,0); return 0;
 }
 static void slab_position(graph *g,unsigned offset) {
@@ -36,24 +47,32 @@ static int slab_fill(graph *g,const qg_request *p,const uint8_t *data,size_t byt
     if (s->cursor==s->count) { s->cursor=0; s->stage=SLAB_PANELS; }
     return 0;
 }
+static void slab_load_rows(prefill_slab *s,unsigned offset,unsigned count,token_row *rows) {
+    memset(rows,0,count*sizeof(*rows));
+    for (unsigned i=0;i<count;++i) {
+        slab_row *r=slab_at(s,offset+i);
+        memcpy(rows[i].hyper,r->hyper,sizeof(r->hyper)); rows[i].token=r->token;
+    }
+}
+static token_row *slab_rows(graph *g) {
+    return g->slab->pair==SLAB_PAIR_SECOND?g->slab->pair_rows:g->rows;
+}
 static int slab_panel(graph *g,const qg_request *p) {
     prefill_slab *s=g->slab;
     if (s->stage!=SLAB_PANELS || p->start!=s->cursor || !p->rows || p->rows>QG_CHUNK ||
         p->rows>s->count-s->cursor || g->indexed[s->layer]!=s->base+s->cursor) return -1;
     slab_position(g,s->cursor); g->count=p->rows;
     if (prepare_rows(g,g->count)) return -2;
-    memset(g->rows,0,g->count*sizeof(token_row));
-    for (unsigned i=0;i<g->count;++i) {
-        slab_row *r=slab_at(s,s->cursor+i);
-        memcpy(g->rows[i].hyper,r->hyper,sizeof(r->hyper)); g->rows[i].token=r->token;
-    }
+    slab_load_rows(s,s->cursor,g->count,g->rows);
     s->stage=SLAB_PANEL_ACTIVE; return 0;
 }
 static int slab_save(graph *g) {
     prefill_slab *s=g->slab;
-    if (s->stage!=SLAB_ROUTED || g->indexed[s->layer]!=g->pos+g->count) return -1;
+    unsigned extra=s->pair==SLAB_PAIR_FIRST?QG_CHUNK:0;
+    if (s->stage!=SLAB_ROUTED || g->indexed[s->layer]!=g->pos+g->count+extra) return -1;
+    token_row *rows=slab_rows(g);
     for (unsigned i=0;i<g->count;++i) {
-        slab_row *r=slab_at(s,s->cursor+i); token_row *src=g->rows+i;
+        slab_row *r=slab_at(s,s->cursor+i); token_row *src=rows+i;
         memcpy(r->hyper,src->hyper,sizeof(r->hyper)); memcpy(r->inject,src->down+256,sizeof(r->inject));
         memcpy(r->route,src->route,sizeof(r->route)); r->shared=src->shared;
         for (unsigned k=0;k<QG_TOP;++k) {
