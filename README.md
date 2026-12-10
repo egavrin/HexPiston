@@ -117,10 +117,8 @@ QX_EXPERT_PACK=VERIFIED_PACK qx-run benchmark VERIFIED_TRUNK VERIFIED_PLE TIKTOK
 
 ### Integer decode path
 
-Set `QX_INTEGER_DECODE=1` for `tools/build-android.sh full` to build the integer HVX decode path. The default build does not include it.
-
-With this flag, a matrix command with one to three activation rows does not use HMX for these weights: the Q5_K vocabulary head, versioned Q8_0 and IQ4_XS matrices, and raw Q4_K and Q5_K matrices. The kernels multiply the quantized weight codes by two 8-bit passes of each activation row on the worker threads. The output is not bit-equal to the HMX path. A non-finite activation row uses the HMX path.
+A matrix command with one to three activation rows does not use HMX for these weights: the Q5_K vocabulary head, versioned Q8_0 and IQ4_XS matrices, and raw Q4_K and Q5_K matrices. The kernels multiply the quantized weight codes by two 8-bit passes of each activation row on the worker threads. The output is not bit-equal to the HMX path. A non-finite activation row uses the HMX path.
 
 `tests/model/q5-head-int.sh`, `tests/model/dense-int.sh`, and `tests/model/k-int.sh` check the kernels in the v81 simulator. They need `QX_TOOLS_ROOT` and Docker.
 
-On the OPPO CPH2765, one decode step with one row took 6.70 s with the flag and 14.27 s without it, with equal output text for a five-prediction benchmark. Prefill does not change.
+On the OPPO CPH2765, one decode step with one row took 6.70 s with this path and 14.27 s with the HMX path, with equal output text for a five-prediction benchmark. Prefill does not change.

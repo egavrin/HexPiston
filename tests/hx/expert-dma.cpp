@@ -63,6 +63,7 @@ uint16_t *qx_workers_submit(qx_compact_workers *w,qx_decode_rows decode,unsigned
     worker_pending=true;
     return bank;
 }
+void qx_workers_run(qx_dsp_context *,qx_worker_job job,void *arg) { job(arg,0,1); }
 void qx_workers_finish(qx_compact_workers *w) {
     assert(worker_pending);
     w->decode(w->type,w->raw,QX_WORKER_PANEL,w->k,w->bank);

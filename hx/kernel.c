@@ -14,10 +14,8 @@
 #include "activation.h"
 #include "q5_head_tile.h"
 #include "q5_head_argmax.h"
-#ifdef QX_INTEGER_DECODE
 #include "q5_head_int.h"
 #include "dense_int.h"
-#endif
 
 enum { WIDTH = 32, TILE = 2048 };
 enum { MIN_WORKSPACE=4*TILE, MAX_WORKSPACE=1u<<20 };
@@ -386,7 +384,6 @@ static unsigned dense_panel_matmul(qx_dsp_context *ctx,const qx_activation_panel
     return (1+(n-1)/WIDTH)*(panel->k/WIDTH);
 }
 
-#ifdef QX_INTEGER_DECODE
 typedef struct {
     unsigned type,n,k;
     const uint8_t *encoded;
@@ -420,15 +417,12 @@ static int dense_int_route(qx_dsp_context *ctx,unsigned type,unsigned m,unsigned
     free(row);
     return done==m;
 }
-#endif
 
 int qx_dsp_dense_panel_matmul(qx_dsp_context *ctx,const qx_activation_panel *panel,
                               unsigned version,unsigned type,unsigned n,const void *encoded,size_t bytes,float *out) {
     if (!ctx || !ctx->locked || !panel || !panel->input || !encoded || !out || !panel->rows || panel->rows>WIDTH ||
         !bytes || bytes!=qx_dense_bytes(version,type,n,panel->k)) return AEE_EBADPARM;
-#ifdef QX_INTEGER_DECODE
     if (dense_int_route(ctx,type,panel->rows,n,panel->k,panel->input,encoded,out)) return 0;
-#endif
     dense_panel_matmul(ctx,panel,type,n,encoded,bytes,out);
     return 0;
 }
@@ -498,9 +492,7 @@ int qx_dsp_dense_matmul(qx_dsp_context *ctx,unsigned version,unsigned type,unsig
                         const uint16_t *input,const void *encoded,size_t bytes,float *out) {
     if (!ctx || !input || !encoded || !out || !m || m>WIDTH || !bytes ||
         bytes!=qx_dense_bytes(version,type,n,k)) return AEE_EBADPARM;
-#ifdef QX_INTEGER_DECODE
     if (dense_int_route(ctx,type,m,n,k,input,encoded,out)) return 0;
-#endif
     if (n>=WIDTH) {
         unsigned tiles=k/WIDTH;
         /* Reserve three fixed tiles, alignment space, and one bank or two full banks. */
@@ -625,7 +617,6 @@ int qx_dsp_q5_head_matmul(qx_dsp_context *ctx, const qx_q5_head_window *window,
     if (!ctx || !input || !encoded || !m || m>WIDTH || !bytes || encoded_bytes!=bytes ||
         (pick ? m!=1 || logits || logit_count : !logits || logit_count<(size_t)m*window->rows)) return AEE_EBADPARM;
 
-#ifdef QX_INTEGER_DECODE
     /* One to three rows take the integer HVX path. Its logits are not bit-equal to the HMX path.
        shortcut: each window quantizes its rows again and reads its weights once for each row.
        Hold the rows for the command and share the weight pass if a profile shows this cost. */
@@ -648,7 +639,6 @@ int qx_dsp_q5_head_matmul(qx_dsp_context *ctx, const qx_q5_head_window *window,
     free(work);
     /* A non-finite input row or a failed allocation uses the HMX path for all rows. */
     if (done==m) return rc;
-#endif
     qx_activation_panel local={0};
     if (!panel) panel=&local;
     if (!panel->input) {

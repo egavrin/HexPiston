@@ -7,9 +7,7 @@
 #endif
 #include <stdlib.h>
 #include <string.h>
-#ifdef QX_INTEGER_DECODE
 #include "k_int.h"
-#endif
 
 namespace {
 #include "compact_decode.hpp"
@@ -159,7 +157,6 @@ extern "C" int qx_dsp_compact_panel_matmul(qx_dsp_context *ctx,const qx_activati
     unsigned stride=qx_dsp_row_bytes(type,k);
     if (!stride || !n || n>248320 || !weights || !y) return AEE_EBADPARM;
     auto *raw=(const uint8_t *)weights;
-#ifdef QX_INTEGER_DECODE
     /* One to three rows of Q4_K or Q5_K take the integer HVX path. Its output is not bit-equal
        to the HMX path. A non-finite row or a failed allocation leaves all rows to the HMX path. */
     if (activations->rows<=3 && (type==12 || type==13)) {
@@ -181,7 +178,6 @@ extern "C" int qx_dsp_compact_panel_matmul(qx_dsp_context *ctx,const qx_activati
         free(rows);
         if (done==activations->rows) return 0;
     }
-#endif
     auto *workers=qx_workers_for_matrix(ctx,type,activations->rows,n,k);
     if (workers) {
         bool packed=activations->prepacked && n%QX_WORKER_PANEL==0 && qx_expert_bank(ctx,k,0);
