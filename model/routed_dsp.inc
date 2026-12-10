@@ -6,19 +6,30 @@ static int resident_expert_selected(const graph *g,unsigned expert) {
     return 0;
 }
 
-static int suspend_expert_group(graph *g,unsigned layer,qg_reply *reply) {
-    uint32_t keys[QG_TOP];
+static unsigned expert_group(const graph *g,unsigned layer,unsigned first,uint32_t keys[QG_TOP],
+                             unsigned *end) {
     unsigned n=0,selected=0;
-    /* Protect only the next group, including cache hits between its misses. */
-    for (unsigned e=g->expert_cursor;e<QG_EXPERTS && selected<QG_TOP;++e) {
+    for (unsigned e=first;e<QG_EXPERTS && selected<QG_TOP;++e) {
         if (!resident_expert_selected(g,e)) continue;
         ++selected;
-        g->batch->group_end=e;
+        *end=e;
         unsigned key=qg_expert_key(layer,e);
         if (resident_slot(g,key,QG_BANKS)==QG_BANKS) keys[n++]=key;
     }
+    return n;
+}
+static int suspend_expert_group(graph *g,unsigned layer,qg_reply *reply) {
+    uint32_t keys[QG_TOP];
+    unsigned n=expert_group(g,layer,g->expert_cursor,keys,&g->batch->group_end);
     g->batch->filled=0;
     return suspend_decode(g,QG_NEED_EXPERTS,keys,n,reply);
+}
+static unsigned prefetch_expert_group(const graph *g,unsigned layer,uint32_t keys[QG_TOP]) {
+    unsigned next=g->batch->group_end+1;
+    while (next<QG_EXPERTS && (!resident_expert_selected(g,next) ||
+           resident_slot(g,qg_expert_key(layer,next),QG_BANKS)!=QG_BANKS)) ++next;
+    unsigned end;
+    return expert_group(g,layer,next,keys,&end);
 }
 
 static unsigned layer_misses(graph *g,unsigned layer,qg_reply *reply) {

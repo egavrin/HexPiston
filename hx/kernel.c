@@ -58,6 +58,8 @@ size_t qx_dsp_expert_heap_bytes(const qx_dsp_context *ctx) { return ctx->expert_
 unsigned qx_dsp_workspace_bytes(const qx_dsp_context *ctx) { return ctx->vtcm_bytes; }
 
 int qx_dsp_release(qx_dsp_context *ctx) {
+    /* The engine can still access VTCM after a failed drain. The PD owns the resource until teardown. */
+    if (ctx->expert_dma && ctx->expert_dma->active) return AEE_EBADSTATE;
     int rc = 0;
     if (ctx->locked) rc=HAP_compute_res_hmx_unlock2(ctx->resource,HAP_COMPUTE_RES_HMX_NON_SHARED);
     if (ctx->powered) {
@@ -412,4 +414,34 @@ int qx_dsp_compact_expert(qx_dsp_context *ctx,unsigned m,const uint16_t *x,
     return expert_impl(ctx,m,2048,512,x,(const uint16_t *)weights,
                        (const uint16_t *)(weights+gate_bytes),
                        (const uint16_t *)(weights+gate_bytes+up_bytes),y,types);
+}
+
+int qx_dsp_staged_expert(qx_dsp_context *ctx,unsigned m,const uint16_t *x,
+                         const uint8_t *weights,const uint32_t types[3],float *y,qx_expert_dma_counts *counts) {
+    enum { H=2048, F=512 };
+    if (!ctx || !m || m>WIDTH || !x || !weights || !types || !y) return AEE_EBADPARM;
+    unsigned gate=qx_dsp_row_bytes(types[0],H),up=qx_dsp_row_bytes(types[1],H);
+    if (!gate || !up || !qx_dsp_row_bytes(types[2],F)) return AEE_EBADPARM;
+
+    int rc=acquire(ctx,H/WIDTH,2u<<20);
+    if (rc) return rc;
+    unsigned middle_offset=(3+H/WIDTH)*TILE;
+    unsigned scratch_bytes=m*(F+QX_WORKER_PANEL)*sizeof(uint16_t);
+    unsigned bank_offset=(middle_offset+scratch_bytes+TILE-1)&~(TILE-1);
+    if (ctx->expert_dma && bank_offset+2*QX_WORKER_PANEL*H*sizeof(uint16_t)<=ctx->vtcm_bytes) {
+        ctx->expert_banks=(uint16_t *)(ctx->vtcm+bank_offset);
+        qx_compact_workers *workers=qx_workers_for_matrix(ctx,types[0],m,F,H);
+        if (workers) {
+            qx_activation_panel panel;
+            const uint8_t *parts[]={weights,weights+F*gate,weights+F*(gate+up)};
+            uint16_t *middle=(uint16_t *)(ctx->vtcm+middle_offset);
+            ctx->expert_heap_peak=0;
+            rc=qx_dsp_prepare_panel(ctx,m,H,x,&panel);
+            if (!rc) rc=qx_compact_expert_dma(ctx,&panel,workers,parts,types,middle,y,counts);
+        } else rc=AEE_EUNSUPPORTED;
+        ctx->expert_banks=NULL;
+        if (rc!=(int)AEE_EUNSUPPORTED || ctx->expert_dma->active) return rc;
+    }
+    *counts=(qx_expert_dma_counts){0};
+    return qx_dsp_compact_expert(ctx,m,x,weights,types,y);
 }

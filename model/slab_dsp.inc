@@ -101,7 +101,7 @@ static int slab_groups(prefill_slab *s,void *output) {
     s->stage=SLAB_GROUPED; return 0;
 }
 static int slab_apply_expert(qx_dsp_context *ctx,graph *g,unsigned e,const uint8_t *weights,
-                             const uint32_t types[3],unsigned limit) {
+                             const uint32_t types[3],unsigned limit,int staged) {
     prefill_slab *s=g->slab;
     unsigned end=s->counts[e];
     if (end-s->expert_offset>limit) end=s->expert_offset+limit;
@@ -117,8 +117,12 @@ static int slab_apply_expert(qx_dsp_context *ctx,graph *g,unsigned e,const uint8
             rows[i]=slab_at(s,row); scales[i]=e==QG_EXPERTS?rows[i]->shared:rows[i]->route[rank];
             memcpy(s->input+i*QG_H,rows[i]->input,sizeof(rows[i]->input));
         }
-        int rc=qx_dsp_compact_expert(ctx,n,s->input,weights,types,s->output);
+        qx_expert_dma_counts dma={0};
+        int rc=staged ? qx_dsp_staged_expert(ctx,n,s->input,weights,types,s->output,&dma) :
+                        qx_dsp_compact_expert(ctx,n,s->input,weights,types,s->output);
         if (rc) return rc;
+        s->dma.panels+=dma.panels;
+        s->dma.handoffs+=dma.handoffs;
         record_peak(g,qx_dsp_expert_heap_bytes(ctx));
         for (unsigned i=0;i<n;++i) for (unsigned d=0;d<QG_H;++d)
             rows[i]->result[d]+=scales[i]*s->output[i*QG_H+d];
@@ -137,7 +141,7 @@ static int slab_expert(qx_dsp_context *ctx,graph *g,const qg_request *p,unsigned
     compact_bank *b=&g->bank[p->id];
     if (!b->data || b->spec.kind!=QG_BANK_EXPERT || b->spec.key!=qg_expert_key(s->layer,e)) return -1;
     b->used=++g->bank_clock;
-    return slab_apply_expert(ctx,g,e,b->data,b->spec.type,limit);
+    return slab_apply_expert(ctx,g,e,b->data,b->spec.type,limit,0);
 }
 static int slab_command(qx_dsp_context *ctx,graph *g,unsigned op,const qg_request *p,
                         const uint8_t *data,size_t bytes,void *output,size_t no) {

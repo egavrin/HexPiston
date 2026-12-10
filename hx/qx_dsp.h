@@ -54,6 +54,10 @@ int qx_dsp_dense_hvx(unsigned version,unsigned type,unsigned n,unsigned k,const 
 void qx_dsp_dense_tile(unsigned type,const uint8_t *block,unsigned lanes,unsigned group,uint16_t *out);
 int qx_dsp_compact_expert(qx_dsp_context *ctx, unsigned m, const uint16_t *x,
                           const uint8_t *weights,const uint32_t types[3],float *y);
+typedef struct { unsigned panels,handoffs; } qx_expert_dma_counts;
+/* The caller holds a mapped bank lease until this call and its DMA transfers finish. */
+int qx_dsp_staged_expert(qx_dsp_context *ctx,unsigned m,const uint16_t *x,
+                         const uint8_t *weights,const uint32_t types[3],float *y,qx_expert_dma_counts *counts);
 unsigned qx_dsp_row_bytes(unsigned type,unsigned cols);
 int qx_dsp_decode_f32(unsigned type,const void *src,unsigned count,float *out);
 

@@ -7,7 +7,8 @@ static uint64_t fake_clock(void);
 #include <stdio.h>
 
 static int fail_decode,run_expert;
-static unsigned releases;
+static unsigned releases,order[16],order_count;
+static int check_order;
 static uint64_t fake_clock(void) {
     static uint64_t now;
     return now+=UINT64_C(4000000);
@@ -25,8 +26,18 @@ int qx_dsp_compact_expert(qx_dsp_context *ctx,unsigned rows,const uint16_t *inpu
                           const uint8_t *weights,const uint32_t types[3],float *out) {
     (void)ctx; (void)input; (void)weights; (void)types;
     if (!run_expert) return -7;
-    for (unsigned i=0;i<rows*QG_H;++i) out[i]=1;
+    float value=1;
+    if (check_order) {
+        order[order_count++]=*weights;
+        value=*weights==1 ? 0x1p24f : *weights==2 ? -0x1p24f : 1;
+    }
+    for (unsigned i=0;i<rows*QG_H;++i) out[i]=value;
     return 0;
+}
+int qx_dsp_staged_expert(qx_dsp_context *ctx,unsigned rows,const uint16_t *input,
+                         const uint8_t *weights,const uint32_t types[3],float *out,qx_expert_dma_counts *counts) {
+    *counts=(qx_expert_dma_counts){0};
+    return qx_dsp_compact_expert(ctx,rows,input,weights,types,out);
 }
 int qx_dsp_compact_matmul(qx_dsp_context *ctx,unsigned type,unsigned m,unsigned n,unsigned k,
                          const uint16_t *input,const void *weights,float *out) {
@@ -143,9 +154,56 @@ static void check_yield_with_lease(void) {
     assert(qx_dsp_graph_close(state)==0 && releases==1);
 }
 
+static void check_next_group_and_order(void) {
+    graph *g=calloc(1,sizeof(*g));
+    prefill_slab *s=calloc(1,sizeof(*s));
+    routed_batch *batch=calloc(1,sizeof(*batch));
+    g->running=QG_SLAB_START;
+    g->slab=s;
+    g->batch=batch;
+    s->count=s->cursor=1;
+    s->stage=SLAB_PANELS;
+    s->pages[0]=calloc(1,sizeof(slab_row));
+    slab_row *row=slab_at(s,0);
+    const unsigned routed[]={21,12,30,17,28,8,7,3};
+    for (unsigned k=0;k<QG_TOP;++k) {
+        row->expert[k]=routed[k];
+        row->route[k]=1;
+        s->counts[routed[k]]=1;
+    }
+    assert(slab_groups(s,NULL)==0 && s->expert==3);
+    const uint8_t weights[]={1,2,3};
+    unsigned slot=QG_FIXED_SLOTS;
+    g->bank[slot]=(compact_bank){.spec={.key=qg_expert_key(0,7)},.data=malloc(1)};
+    qg_slab_reply reply={0};
+    g->expert_cursor=3;
+    assert(suspend_expert_group(g,0,&reply.step)==0);
+    reply.prefetch_count=prefetch_expert_group(g,0,reply.prefetch);
+    assert(reply.step.count==7 && reply.step.value[0]==qg_expert_key(0,3) && !reply.prefetch_count);
+
+    /* Add a sparse later group with one resident expert. */
+    s->counts[31]=s->counts[40]=s->counts[255]=1;
+    g->bank[slot+1]=(compact_bank){.spec={.key=qg_expert_key(0,31)},.data=malloc(1)};
+    assert(suspend_expert_group(g,0,&reply.step)==0);
+    reply.prefetch_count=prefetch_expert_group(g,0,reply.prefetch);
+    assert(reply.prefetch_count==2 && reply.prefetch[0]==qg_expert_key(0,40) &&
+           reply.prefetch[1]==qg_expert_key(0,255));
+
+    check_order=run_expert=1;
+    for (unsigned i=0;i<3;++i) {
+        unsigned expert=s->expert;
+        assert(expert==((unsigned[]){3,7,8})[i]);
+        assert(slab_apply_expert(NULL,g,expert,weights+i,(uint32_t[]){16,16,21},1,1)==0);
+    }
+    assert(order_count==3 && !memcmp(order,(unsigned[]){1,2,3},3*sizeof(unsigned)));
+    assert(row->result[0]==1 && row->result[QG_H-1]==1);
+    assert(qx_dsp_graph_close(g)==0);
+}
+
 int main(void) {
     check_partial_ple();
     check_yield_with_lease();
-    puts("PASS slab stale resumes, partial writes, expert yield, and lease release");
+    check_next_group_and_order();
+    puts("PASS slab stale resumes, expert yield, lease release, next group, and accumulation order");
     return 0;
 }

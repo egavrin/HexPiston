@@ -73,12 +73,15 @@ typedef struct {
 /* Start supplies the plan epoch, slab base, extent, and a head flag.
    Resume also supplies kind in src, slab layer in dst, cursor in cols, ticket
    in id, PC in flag, and a uint64_t lease generation before any PLE bytes.
-   Completion returns a token, panel count, expert count, timing totals, and HMX GDN chunk count. */
-enum { QG_SLAB_GDN_CHUNKS=3+2*QG_TIME_COUNT };
+   An expert wait can include keys for the next selected group in this layer.
+   Completion returns a token, panel count, expert count, timing totals, HMX GDN chunks,
+   DMA panels consumed by HMX, and DMA submissions ahead of HMX consumption of an earlier panel. */
+enum { QG_SLAB_GDN_CHUNKS=3+2*QG_TIME_COUNT, QG_SLAB_DMA_PANELS, QG_SLAB_DMA_HANDOFFS };
 typedef struct {
     qg_reply step;
     uint32_t layer, cursor;
     uint64_t generation;
+    uint32_t prefetch_count,prefetch[QG_TOP];
     uint32_t ple_ids[QG_CHUNK*16];
 } qg_slab_reply;
 /* Inline publish packets and shared spans contain repeated [uint32 bytes, qg_bank_spec, raw bytes].

@@ -43,6 +43,102 @@ extern "C" void qx_compact_expert_pair(qx_dsp_context *ctx,const qx_activation_p
     }
 }
 
+namespace {
+
+struct Projection {
+    const uint8_t *weights;
+    unsigned type,stride;
+};
+
+int wait_expert_dma(qx_dma *dma) {
+    int rc=qx_dma_wait(dma,100000);
+    if (rc && dma->active) qx_dma_wait(dma,100000);
+    return rc;
+}
+
+int expert_dma_panels(qx_dsp_context *ctx,const qx_activation_panel *panel,qx_compact_workers *workers,
+                      const Projection *projections,unsigned panels,size_t raw_offset,size_t raw_size,
+                      __fp16 *gate,uint16_t *middle,float *output,qx_expert_dma_counts &counts) {
+    const unsigned k=panel->k;
+    const unsigned stride=gate?512:2048;
+    const uint8_t *raw[2];
+    auto start=[&](unsigned i) {
+        const Projection &p=projections[gate?i%2:0];
+        unsigned row=(gate?i/2:i)*QX_WORKER_PANEL;
+        const uint8_t *src=p.weights+row*p.stride;
+        unsigned bytes=QX_WORKER_PANEL*p.stride;
+        unsigned prefix=(-reinterpret_cast<uintptr_t>(src))&127;
+        unsigned length=(bytes-prefix)&~127u;
+        size_t dest=raw_offset+(i%2)*raw_size+128;
+        uint8_t *dst=ctx->vtcm+dest-prefix;
+        raw[i%2]=dst;
+        // Transfer the aligned interior. Keep both fringes inside the mapped record.
+        memcpy(dst,src,prefix);
+        memcpy(dst+prefix+length,src+prefix+length,bytes-prefix-length);
+        return qx_dma_start(ctx->expert_dma,src,bytes,prefix,ctx->vtcm,ctx->vtcm_bytes,dest,length);
+    };
+    auto consume=[&](unsigned i) {
+        const uint16_t *bank=qx_expert_bank(ctx,k,i%2);
+        if (gate) {
+            unsigned row=i/2*QX_WORKER_PANEL;
+            qx_consume_expert_pair(ctx,panel,bank,gate,i%2?middle+row:nullptr,stride);
+        } else qx_consume_expert_tiles(ctx,panel,QX_WORKER_PANEL,bank,output+i*QX_WORKER_PANEL,stride);
+    };
+
+    if (start(0)) return AEE_EUNSUPPORTED;
+    int rc=wait_expert_dma(ctx->expert_dma);
+    if (rc) return rc;
+    for (unsigned i=0;i<panels;++i) {
+        bool next=i+1<panels;
+        if (next && start(i+1)) return AEE_EUNSUPPORTED;
+        const Projection &p=projections[gate?i%2:0];
+        qx_workers_submit(workers,decode_rows,p.type,raw[i%2],QX_WORKER_PANEL,k,p.stride,
+                          i%2,qx_expert_bank(ctx,k,i%2));
+        if (i) {
+            consume(i-1);
+            ++counts.panels;
+            // Another DMA submission preceded this HMX consume.
+            counts.handoffs+=next;
+        }
+        qx_workers_finish(workers);
+        if (next && (rc=wait_expert_dma(ctx->expert_dma))) return rc;
+    }
+    consume(panels-1);
+    ++counts.panels;
+    return 0;
+}
+}
+
+extern "C" int qx_compact_expert_dma(qx_dsp_context *ctx,const qx_activation_panel *panel,
+                                     qx_compact_workers *workers,const uint8_t *const weights[3],
+                                     const uint32_t types[3],uint16_t *middle,float *y,qx_expert_dma_counts *counts) {
+    *counts={};
+    const unsigned h=2048, f=512;
+    Projection p[]={
+        {weights[0],types[0],qx_dsp_row_bytes(types[0],h)},
+        {weights[1],types[1],qx_dsp_row_bytes(types[1],h)},
+        {weights[2],types[2],qx_dsp_row_bytes(types[2],f)}
+    };
+    unsigned max_stride=p[0].stride;
+    for (unsigned i=1;i<3;++i) if (p[i].stride>max_stride) max_stride=p[i].stride;
+    size_t raw_size=QX_WORKER_PANEL*max_stride+128;
+    auto *end=(uint8_t *)(qx_expert_bank(ctx,h,0)+2*QX_WORKER_PANEL*h);
+    size_t raw_offset=end-ctx->vtcm;
+    if (raw_offset+2*raw_size>ctx->vtcm_bytes || qx_dma_open(ctx->expert_dma))
+        return AEE_EUNSUPPORTED;
+
+    auto *gate=(__fp16 *)(middle+panel->rows*f);
+    qx_expert_dma_counts completed={};
+    int rc=expert_dma_panels(ctx,panel,workers,p,2*f/QX_WORKER_PANEL,raw_offset,raw_size,
+                             gate,middle,nullptr,completed);
+    qx_activation_panel down;
+    if (!rc) rc=qx_dsp_prepare_panel(ctx,panel->rows,f,middle,&down);
+    if (!rc) rc=expert_dma_panels(ctx,&down,workers,p+2,h/QX_WORKER_PANEL,raw_offset,raw_size,
+                                 nullptr,nullptr,y,completed);
+    if (!rc) *counts=completed;
+    return rc;
+}
+
 extern "C" int qx_dsp_compact_panel_matmul(qx_dsp_context *ctx,const qx_activation_panel *activations,
                                             unsigned type,unsigned n,const void *weights,float *y) {
     if (!ctx || !activations || !activations->input || !activations->rows || activations->rows>32 || activations->k%256)

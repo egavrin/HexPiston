@@ -20,10 +20,11 @@ static int read_job(routed_reader *r,routed_read *job) {
         memcpy(job->data,routed_cache_data(job->cache_slot),bytes);
         return 0;
     }
-    TRY(qx_pack_read(r->model->pack,r->layer,job->expert,job->data,bytes));
+    uint8_t *dst=job->data ? job->data : routed_cache_data(job->cache_slot);
+    TRY(qx_pack_read(r->model->pack,r->layer,job->expert,dst,bytes));
     r->bytes+=bytes;
     if (job->cache_slot) {
-        memcpy(routed_cache_data(job->cache_slot),job->data,bytes);
+        if (job->data) memcpy(routed_cache_data(job->cache_slot),job->data,bytes);
         job->cache_slot->valid=1;
     }
     return 0;
@@ -95,6 +96,45 @@ static void close_routed_pool(qx_model *m) {
 static double overlap(double a,double b,double c,double d) {
     double lo=a>c?a:c,hi=b<d?b:d;return hi>lo?hi-lo:0;
 }
+static void queue_reads(routed_pool *pool,routed_reader workers[2]) {
+    pthread_mutex_lock(&pool->lock);
+    pool->demand=workers;pool->next=0;pool->pending=workers[0].count;
+    pthread_cond_broadcast(&pool->changed);
+    pthread_mutex_unlock(&pool->lock);
+}
+static int finish_reads(qx_model *m,routed_pool *pool,routed_reader workers[2],
+                        double compute_start,double compute_end,uint64_t *overlap_us) {
+    if (pool) {
+        pthread_mutex_lock(&pool->lock);
+        while (pool->pending) pthread_cond_wait(&pool->changed,&pool->lock);
+        pool->demand=NULL;
+        pthread_mutex_unlock(&pool->lock);
+    }
+    double lo=0,hi=0,concurrent=0,io=0;
+    int rc=0;
+    for (unsigned i=0;i<2;++i) {
+        routed_reader *r=workers+i;
+        if (!r->start) continue;
+        if (!lo || r->start<lo) lo=r->start;
+        if (r->end>hi) hi=r->end;
+        m->stats.compact_read_bytes+=r->bytes;
+        m->cache.read_bytes+=r->bytes;
+        io+=r->end-r->start;
+        concurrent+=overlap(compute_start,compute_end,r->start,r->end);
+        if (!rc) rc=r->rc;
+    }
+    if (workers[0].start && workers[1].start) {
+        double a=workers[0].start>workers[1].start?workers[0].start:workers[1].start;
+        double b=workers[0].end<workers[1].end?workers[0].end:workers[1].end;
+        concurrent-=overlap(compute_start,compute_end,a,b);
+        if (b>a) io-=b-a;
+    }
+    double wall=hi-lo;
+    m->stats.compact_read_seconds+=io;
+    m->stats.routed_read_wall_us+=(uint64_t)(wall*1e6);
+    *overlap_us=(uint64_t)((concurrent>0?concurrent:0)*1e6);
+    return rc;
+}
 static int read_layer(qx_model *m,const qg_reply *reply,routed_read jobs[QG_TOP],int run_ready) {
     ++m->cache.batch;
     for (unsigned i=0;i<reply->count;++i) {
@@ -109,12 +149,8 @@ static int read_layer(qx_model *m,const qg_reply *reply,routed_read jobs[QG_TOP]
     for (unsigned i=0;i<2;++i)
         workers[i]=(routed_reader){.model=m,.jobs=jobs,.layer=m->layer,.count=reply->count};
     routed_pool *pool=open_routed_pool(m);
-    if (pool) {
-        pthread_mutex_lock(&pool->lock);
-        pool->demand=workers;pool->next=0;pool->pending=reply->count;
-        pthread_cond_broadcast(&pool->changed);
-        pthread_mutex_unlock(&pool->lock);
-    } else {
+    if (pool) queue_reads(pool,workers);
+    else {
         routed_reader *r=workers;
         r->start=now();
         for (unsigned j=0;j<reply->count && !r->rc;++j) r->rc=read_job(r,jobs+j);
@@ -127,38 +163,14 @@ static int read_layer(qx_model *m,const qg_reply *reply,routed_read jobs[QG_TOP]
         if (!rc && ready!=reply->value[QG_REPLY_READY]) rc=-1;
     }
     double ready_end=now();
-    if (pool) {
-        pthread_mutex_lock(&pool->lock);
-        while (pool->pending) pthread_cond_wait(&pool->changed,&pool->lock);
-        pool->demand=NULL;
-        pthread_mutex_unlock(&pool->lock);
-    }
-    double lo=now(),hi=0,concurrent=0,io=0;
-    for (unsigned i=0;i<2;++i) {
-        routed_reader *r=workers+i;
-        if (!r->start) continue;
-        if (r->start<lo) lo=r->start;
-        if (r->end>hi) hi=r->end;
-        m->stats.compact_read_bytes+=r->bytes;
-        m->cache.read_bytes+=r->bytes;
-        io+=r->end-r->start;
-        concurrent+=overlap(ready_start,ready_end,r->start,r->end);
-        if (!rc) rc=r->rc;
-    }
-    if (workers[0].start && workers[1].start) {
-        double a=workers[0].start>workers[1].start?workers[0].start:workers[1].start;
-        double b=workers[0].end<workers[1].end?workers[0].end:workers[1].end;
-        concurrent-=overlap(ready_start,ready_end,a,b);
-        if (b>a) io-=b-a;
-    }
-    m->stats.compact_read_seconds+=io;
-    m->stats.routed_read_wall_us+=(uint64_t)((hi-lo)*1e6);
+    uint64_t overlap_us;
+    int read_status=finish_reads(m,pool,workers,ready_start,ready_end,&overlap_us);
     if (run_ready && reply->value[QG_REPLY_READY]) {
         m->stats.routed_ready_rpc_us+=(uint64_t)((ready_end-ready_start)*1e6);
-        m->stats.routed_overlap_us+=(uint64_t)((concurrent>0?concurrent:0)*1e6);
+        m->stats.routed_overlap_us+=overlap_us;
         m->stats.routed_ready_experts+=ready;
     }
-    return rc;
+    return rc ? rc : read_status;
 }
 static int apply_ack(qx_model *m,const qg_layer_ack *ack,routed_read jobs[QG_TOP],unsigned first,unsigned n) {
     if (ack->count!=n || ack->dropped>QG_ROUTED_SLOTS) return -1;

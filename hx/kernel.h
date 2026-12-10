@@ -1,6 +1,7 @@
 #ifndef QX_KERNEL_H
 #define QX_KERNEL_H
 #include "qx_dsp.h"
+#include "dma.h"
 #include <HAP_compute_res.h>
 enum { QX_EXPERT_AUTO, QX_EXPERT_REFERENCE, QX_EXPERT_FORCE };
 struct qx_dsp_context {
@@ -10,6 +11,7 @@ struct qx_dsp_context {
     int powered, locked;
     uint64_t tiles;
     uint16_t *expert_banks;
+    qx_dma *expert_dma;
     size_t expert_heap_peak;
     void *worker_owner;
     int worker_probe, expert_pipeline_mode;

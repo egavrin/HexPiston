@@ -61,7 +61,8 @@ typedef struct {
     slab_row *pages[QG_SLAB_MAX/QG_CHUNK];
     unsigned base,count,cursor,layer,stage,expert,previous[2];
     unsigned layer_pc,panels,want_head,expert_offset;
-    unsigned pair,pair_next_pc,gdn_hmx_chunks;
+    unsigned pair,pair_next_pc,pair_ple_second,gdn_hmx_chunks;
+    qx_expert_dma_counts dma;
     token_row *pair_rows;
     void *gdn_scratch;
     uint64_t bytes;

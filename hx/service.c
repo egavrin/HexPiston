@@ -4,6 +4,7 @@
 #include <AEEStdErr.h>
 #include <HAP_farf.h>
 #include <HAP_perf.h>
+#include <stdatomic.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -13,7 +14,13 @@ int qb_dsp(qx_dsp_context *,uint32_t,const void *,size_t,void *,size_t);
 #endif
 
 #include "compact_workers.h"
-typedef struct { void *graph; qx_compact_workers *workers; int workers_disabled; } session;
+typedef struct {
+    void *graph;
+    qx_compact_workers *workers;
+    int workers_disabled;
+    atomic_uint busy;
+    qx_dma expert_dma;
+} session;
 #include "compact_workers.inc"
 
 __attribute__((weak)) int qx_dsp_graph_command(qx_dsp_context *ctx,void **state,uint32_t op,
@@ -25,15 +32,16 @@ __attribute__((weak)) int qx_dsp_graph_close(void *state) { (void)state; return 
 
 int qx_rpc_open(const char *uri, remote_handle64 *handle) {
     (void)uri;
-    session *s=calloc(1,sizeof(*s));
+    session *s=memalign(128,sizeof(*s));
     if (!s) return AEE_ENOMEMORY;
+    memset(s,0,sizeof(*s));
+    atomic_init(&s->busy,0);
     *handle=(uintptr_t)s;
     FARF(ALWAYS,"QX_V81 cDSP session open");
     return 0;
 }
-int qx_rpc_reset(remote_handle64 handle) {
-    session *s=(session *)(uintptr_t)handle;
-    if (!s) return AEE_EBADPARM;
+static int reset_session(session *s) {
+    if (s->expert_dma.active) return AEE_EBADSTATE;
     int rc=compact_workers_close(&s->workers);
     if (rc) return rc;
     s->workers_disabled=0;
@@ -42,11 +50,17 @@ int qx_rpc_reset(remote_handle64 handle) {
     s->graph=NULL;
     return 0;
 }
-int qx_rpc_close(remote_handle64 handle) {
-    int rc=qx_rpc_reset(handle);
-    if (!rc) free((void *)(uintptr_t)handle);
+static int close_session(remote_handle64 handle,int close) {
+    session *s=(session *)(uintptr_t)handle;
+    if (!s) return AEE_EBADPARM;
+    if (atomic_exchange_explicit(&s->busy,1,memory_order_acquire)) return AEE_EBADSTATE;
+    int rc=reset_session(s);
+    if (!rc && close) free(s);
+    else atomic_store_explicit(&s->busy,0,memory_order_release);
     return rc;
 }
+int qx_rpc_reset(remote_handle64 handle) { return close_session(handle,0); }
+int qx_rpc_close(remote_handle64 handle) { return close_session(handle,1); }
 static int matrix_command(qx_dsp_context *ctx,uint32_t op,const uint8_t *in,size_t ni,
                           uint8_t *out,size_t no) {
     qx_dims d;
@@ -66,8 +80,14 @@ int qx_rpc_run(remote_handle64 handle, unsigned int op, const unsigned char *in,
     session *s=(session *)(uintptr_t)handle;
     if (!s || !tiles || !dsp_time_us || ni<0 || no<0 || (unsigned)ni>QX_HMX_SLOT_BYTES ||
         (unsigned)no>QX_HMX_SLOT_BYTES || (ni && !in) || (no && !out)) return AEE_EBADPARM;
+    if (atomic_exchange_explicit(&s->busy,1,memory_order_acquire)) return AEE_EBADSTATE;
+    if (s->expert_dma.active) {
+        atomic_store_explicit(&s->busy,0,memory_order_release);
+        return AEE_EBADSTATE;
+    }
     uint64 start=HAP_perf_get_time_us();
     qx_dsp_context ctx={0};
+    ctx.expert_dma=&s->expert_dma;
     ctx.worker_owner=s;
     int rc=AEE_EUNSUPPORTED;
     if (op==QX_OP_MATMUL || op==QX_OP_EXPERT)
@@ -81,5 +101,6 @@ int qx_rpc_run(remote_handle64 handle, unsigned int op, const unsigned char *in,
     int release=qx_dsp_release(&ctx);
     *dsp_time_us=HAP_perf_get_time_us()-start;
     *tiles=ctx.tiles;
+    atomic_store_explicit(&s->busy,0,memory_order_release);
     return rc ? rc : release;
 }

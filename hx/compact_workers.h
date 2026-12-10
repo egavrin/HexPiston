@@ -16,6 +16,9 @@ void qx_consume_expert_tiles(qx_dsp_context *,const qx_activation_panel *,unsign
                              float *dst,unsigned stride);
 void qx_compact_expert_pair(qx_dsp_context *,const qx_activation_panel *,qx_compact_workers *,
                             const void *gate,const void *up,uint16_t *middle);
+int qx_compact_expert_dma(qx_dsp_context *,const qx_activation_panel *,qx_compact_workers *,
+                          const uint8_t *const weights[3],const uint32_t types[3],uint16_t *middle,float *y,
+                          qx_expert_dma_counts *counts);
 void qx_consume_expert_pair(qx_dsp_context *,const qx_activation_panel *,const uint16_t *bank,
                             __fp16 *gate,uint16_t *middle,unsigned stride);
 void qx_workers_finish(qx_compact_workers *);
