@@ -32,6 +32,7 @@ struct qx_model {
     unsigned context, first, last, layer, count, position;
     int failed, recording;
     unsigned plan_count, epoch, mtp, draft_pos, verifying;
+    unsigned mtp_target_only_at;
     unsigned fixed_prepared;
     fixed_catalog *catalog;
     qx_hmx_bank *windows[QG_WINDOWS], *route_stage;
