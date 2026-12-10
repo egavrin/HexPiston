@@ -28,7 +28,7 @@ static int slab_fill(graph *g,const qg_request *p,const uint8_t *data,size_t byt
     for (unsigned j=0;j<p->rows;++j) {
         slab_row *r=slab_at(s,s->cursor+j); memcpy(&r->token,data+4*j,4);
         const uint8_t *raw=data+4*p->rows+2*j*QG_H;
-        if (r->token>=QG_VOCAB || qx_dsp_decode_f32(30,raw,QG_H,r->hyper)) return -1;
+        if (r->token>=QG_VOCAB || qx_dsp_decode_f32(30,raw,QG_H,r->hyper)) { g->poisoned=1;return -1; }
         remember_token(g,r->token,raw);
         for (unsigned h=1;h<4;++h) memcpy(r->hyper+h*QG_H,r->hyper,QG_H*4);
     }
@@ -77,19 +77,18 @@ static int slab_groups(prefill_slab *s,void *output) {
         for (unsigned k=0;k<QG_TOP;++k) s->members[next[r->expert[k]]++]=row*QG_TOP+k;
     }
     s->counts[QG_EXPERTS]=s->count;
-    memcpy(output,s->counts,sizeof(s->counts));
+    if (output) memcpy(output,s->counts,sizeof(s->counts));
     s->expert=0; while (!s->counts[s->expert]) ++s->expert;
     s->stage=SLAB_GROUPED; return 0;
 }
-static int slab_expert(qx_dsp_context *ctx,graph *g,const qg_request *p) {
-    prefill_slab *s=g->slab; unsigned e=p->src;
-    if (s->stage!=SLAB_GROUPED || e>QG_EXPERTS || e!=s->expert || p->id>=QG_BANKS) return -1;
-    compact_bank *b=&g->bank[p->id];
-    if (!b->data || b->spec.kind!=QG_BANK_EXPERT || b->spec.key!=qg_expert_key(s->layer,e)) return -1;
-    b->used=++g->bank_clock;
-    unsigned total=s->counts[e];
-    for (unsigned offset=0;offset<total;offset+=QG_CHUNK) {
-        unsigned n=total-offset<QG_CHUNK?total-offset:QG_CHUNK;
+static int slab_apply_expert(qx_dsp_context *ctx,graph *g,unsigned e,const uint8_t *weights,
+                             const uint32_t types[3],unsigned limit) {
+    prefill_slab *s=g->slab;
+    unsigned end=s->counts[e];
+    if (end-s->expert_offset>limit) end=s->expert_offset+limit;
+    while (s->expert_offset<end) {
+        unsigned offset=s->expert_offset;
+        unsigned n=end-offset<QG_CHUNK?end-offset:QG_CHUNK;
         slab_row *rows[QG_CHUNK]; float scales[QG_CHUNK];
         for (unsigned i=0;i<n;++i) {
             unsigned row=offset+i,rank=0;
@@ -99,15 +98,27 @@ static int slab_expert(qx_dsp_context *ctx,graph *g,const qg_request *p) {
             rows[i]=slab_at(s,row); scales[i]=e==QG_EXPERTS?rows[i]->shared:rows[i]->route[rank];
             memcpy(s->input+i*QG_H,rows[i]->input,sizeof(rows[i]->input));
         }
-        int rc=qx_dsp_compact_expert(ctx,n,s->input,b->data,b->spec.type,s->output);
+        int rc=qx_dsp_compact_expert(ctx,n,s->input,weights,types,s->output);
         if (rc) return rc;
         record_peak(g,qx_dsp_expert_heap_bytes(ctx));
         for (unsigned i=0;i<n;++i) for (unsigned d=0;d<QG_H;++d)
             rows[i]->result[d]+=scales[i]*s->output[i*QG_H+d];
+        s->expert_offset+=n;
     }
     unsigned workspace=qx_dsp_workspace_bytes(ctx); if (workspace>g->peak_vtcm) g->peak_vtcm=workspace;
-    do { ++s->expert; } while (s->expert<=QG_EXPERTS && !s->counts[s->expert]);
+    if (s->expert_offset==s->counts[e]) {
+        s->expert_offset=0;
+        do { ++s->expert; } while (s->expert<=QG_EXPERTS && !s->counts[s->expert]);
+    }
     return 0;
+}
+static int slab_expert(qx_dsp_context *ctx,graph *g,const qg_request *p,unsigned limit) {
+    prefill_slab *s=g->slab; unsigned e=p->src;
+    if (s->stage!=SLAB_GROUPED || e>QG_EXPERTS || e!=s->expert || p->id>=QG_BANKS) return -1;
+    compact_bank *b=&g->bank[p->id];
+    if (!b->data || b->spec.kind!=QG_BANK_EXPERT || b->spec.key!=qg_expert_key(s->layer,e)) return -1;
+    b->used=++g->bank_clock;
+    return slab_apply_expert(ctx,g,e,b->data,b->spec.type,limit);
 }
 static int slab_command(qx_dsp_context *ctx,graph *g,unsigned op,const qg_request *p,
                         const uint8_t *data,size_t bytes,void *output,size_t no) {
@@ -120,7 +131,7 @@ static int slab_command(qx_dsp_context *ctx,graph *g,unsigned op,const qg_reques
     case QG_SLAB_PANEL: return slab_panel(g,p);
     case QG_SLAB_SAVE: return slab_save(g);
     case QG_SLAB_GROUPS: return no!=sizeof(s->counts)?-1:slab_groups(s,output);
-    case QG_SLAB_EXPERT: return slab_expert(ctx,g,p);
+    case QG_SLAB_EXPERT: return slab_expert(ctx,g,p,QG_SLAB_MAX);
     case QG_SLAB_ADVANCE:
         if (s->stage!=SLAB_GROUPED || s->expert!=QG_EXPERTS+1) return -1;
         for (unsigned i=0;i<s->count;++i) { slab_row *r=slab_at(s,i); inject(r->hyper,r->inject,r->result); }

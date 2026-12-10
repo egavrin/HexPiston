@@ -95,7 +95,8 @@ static int resident_plan(qx_model *m,unsigned start,const uint32_t *ids,unsigned
             bytes=2*QG_H;
             TRY(compact_read(m,m->trunk,t,(uint64_t)token*bytes,0,payload(m),bytes));
         } else if (reply.kind==QG_NEED_EXPERTS) {
-            TRY(refill_layer(m,&reply,ordinary));
+            qg_request publish={.layer=m->epoch,.start=m->position,.id=ticket};
+            TRY(refill_layer(m,&reply,ordinary,publish,NULL));
         } else if (reply.kind==QG_NEED_BANK) {
             unsigned key=reply.value[0];
             if (reply.count!=1 || key>=qg_expert_key(40,0) || find_bank(m,key)!=QG_BANKS) return -1;

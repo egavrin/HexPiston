@@ -1,4 +1,5 @@
 static int resident_expert_selected(const graph *g,unsigned expert) {
+    if (g->running==QG_SLAB_START) return g->slab->counts[expert]!=0;
     for (unsigned j=0;j<g->count;++j)
         for (unsigned k=0;k<QG_TOP;++k)
             if (g->rows[j].experts[k]==expert) return 1;
@@ -134,7 +135,11 @@ static int publish_layer(graph *g,qg_request p,unsigned layer,const uint8_t *dat
 static int routed_command(qx_dsp_context *ctx,graph *g,unsigned op,qg_request p,
                           const uint8_t *data,size_t bytes,void *out,size_t no) {
     if (!g || !g->running || g->wait.kind!=QG_NEED_EXPERTS || !g->batch ||
-        p.id!=g->wait.ticket || p.start!=g->pos || p.layer!=g->epoch || g->pc!=g->wait.pc) return -1;
+        p.id!=g->wait.ticket || p.layer!=g->epoch || g->pc!=g->wait.pc) return -1;
+    if (g->running==QG_SLAB_START) {
+        prefill_slab *s=g->slab;
+        if (p.start!=s->base || p.dst!=s->layer || p.cols!=s->cursor || s->stage!=SLAB_GROUPED) return -1;
+    } else if (p.start!=g->pos) return -1;
     unsigned layer=g->plan[g->pc].p.layer;
     if (op==QG_ROUTED_READY) {
         if (g->running!=QG_DECODE_START || bytes || no!=4) return -1;
@@ -161,15 +166,16 @@ static routed_stage_record *stage_expert(graph *g,unsigned key) {
         }
     return NULL;
 }
+static int stage_consumed(graph *g,routed_stage_record *record) {
+    record->data=NULL;
+    return --g->batch->stage_remaining?0:finish_stage(g,0);
+}
 static int consume_stage_expert(qx_dsp_context *ctx,graph *g,routed_stage_record *record,unsigned expert_id) {
     uint64_t start=QG_CLOCK_US();
     int rc=expert(ctx,g,expert_id,record->data,record->spec.type);
     if (rc) return rc;
-    record->data=NULL;
-    if (!--g->batch->stage_remaining) {
-        rc=finish_stage(g,0);
-        if (rc) return rc;
-    }
+    rc=stage_consumed(g,record);
+    if (rc) return rc;
     g->service_us[QG_TIME_MOE]+=QG_CLOCK_US()-start;
     ++g->resident_experts;
     return 0;

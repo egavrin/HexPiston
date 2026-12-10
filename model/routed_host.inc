@@ -182,7 +182,7 @@ static int apply_ack(qx_model *m,const qg_layer_ack *ack,routed_read jobs[QG_TOP
     if (live>m->stats.copy_peak_bytes) m->stats.copy_peak_bytes=live;
     return 0;
 }
-static int publish_reads(qx_model *m,const qg_reply *reply,routed_read jobs[QG_TOP]) {
+static int publish_reads(qx_model *m,const qg_reply *reply,routed_read jobs[QG_TOP],qg_request p) {
     for (unsigned first=0;first<reply->count;) {
         unsigned n=0,bytes=0;uint8_t *buf=payload(m);
         while (first+n<reply->count) {
@@ -193,14 +193,15 @@ static int publish_reads(qx_model *m,const qg_reply *reply,routed_read jobs[QG_T
             memcpy(buf+bytes,j->data,size);bytes+=size;++n;
         }
         if (!n) return -1;
-        qg_layer_ack ack;qg_request p={.layer=m->epoch,.start=m->position,.id=reply->ticket,.src=first,.rows=n};
+        qg_layer_ack ack;
+        p.src=first; p.rows=n;
         TRY(rpc(m,QG_ROUTED_PUBLISH,p,bytes,&ack,sizeof(ack)));
         TRY(apply_ack(m,&ack,jobs,first,n));
         ++m->stats.routed_groups;first+=n;
     }
     return 0;
 }
-static int refill_layer(qx_model *m,const qg_reply *reply,int run_ready) {
+static int refill_layer(qx_model *m,const qg_reply *reply,int run_ready,qg_request publish,uint64_t *generation) {
     if (!reply->count || reply->count>QG_TOP || reply->value[QG_REPLY_READY]>QG_TOP+1-reply->count ||
         m->plan[reply->pc].op!=QG_COMPACT_EXPERT) return -1;
     m->layer=m->plan[reply->pc].p.layer;
@@ -232,7 +233,8 @@ static int refill_layer(qx_model *m,const qg_reply *reply,int run_ready) {
             TRY(read_layer(m,reply,jobs,run_ready));ran_ready=1;
             qx_bank_span span;
             if (!qx_hmx_bank_publish(m->route_stage,wire) && !qx_hmx_bank_slice(m->route_stage,0,wire,&span)) {
-                qg_request p={.layer=m->epoch,.start=m->position,.id=reply->ticket,.rows=reply->count,.flag=QG_PUBLISH_SHARED};
+                qg_request p=publish;
+                p.rows=reply->count; p.flag=QG_PUBLISH_SHARED;
                 memcpy(payload(m),&span,sizeof(span));qg_layer_ack ack;
                 /* A failed RPC can leave a live lease until reset. */
                 m->route_stage_pending=1;
@@ -241,6 +243,7 @@ static int refill_layer(qx_model *m,const qg_reply *reply,int run_ready) {
                 if (ack.count) {
                     for (unsigned i=0;i<reply->count;++i)
                         if (ack.slot[i]!=QG_BANKS) return -1;
+                    if (generation) *generation=span.generation;
                     ++m->stats.routed_groups;
                     return 0;
                 }
@@ -253,6 +256,6 @@ static int refill_layer(qx_model *m,const qg_reply *reply,int run_ready) {
     unsigned offset=0;
     for (unsigned i=0;i<reply->count;++i) {jobs[i].data=buf+offset;offset+=jobs[i].record.total;}
     int rc=read_layer(m,reply,jobs,run_ready && !ran_ready);
-    if (!rc) rc=publish_reads(m,reply,jobs);
+    if (!rc) rc=publish_reads(m,reply,jobs,publish);
     free(buf);return rc;
 }

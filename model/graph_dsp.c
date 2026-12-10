@@ -59,8 +59,11 @@ enum { SLAB_FILL, SLAB_PANELS, SLAB_PANEL_ACTIVE, SLAB_ROUTED, SLAB_GROUPED, SLA
 typedef struct {
     slab_row *pages[QG_SLAB_MAX/QG_CHUNK];
     unsigned base,count,cursor,layer,stage,expert,previous[2];
+    unsigned layer_pc,panels,want_head,expert_offset;
     uint64_t bytes;
     uint16_t counts[QG_EXPERTS+1],members[QG_SLAB_MAX*QG_TOP];
+    uint16_t ple_slots[QG_CHUNK*16];
+    uint32_t ple_keys[QG_CHUNK*16];
     unsigned starts[QG_EXPERTS+1];
     uint16_t input[QG_CHUNK*QG_H];
     float output[QG_CHUNK*QG_H];

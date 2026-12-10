@@ -5,22 +5,32 @@ static int install_plan(graph *g,qg_request p,const uint8_t *data,size_t bytes) 
     qg_instruction *plan=malloc(bytes);
     if (!plan) return -2;
     memcpy(plan,data,bytes);
-    unsigned trunk_count=0;
+    unsigned trunk_count=0,layer=0,head_rows=0;
     for (unsigned i=0;i<p.rows;++i) {
         qg_instruction *s=plan+i;
         switch (s->op) {
-        case QG_INJECT: trunk_count=i+1; break;
+        case QG_INJECT:
+            if (i && plan[i-1].op==QG_COMPACT_EXPERT) { trunk_count=i+1;++layer; }
+            break;
         case QG_HC_DOWN: case QG_HC_MIX: case QG_PLE_ROWS: break;
         case QG_COMPACT_MATRIX:
             if (s->p.layer>=QG_DENSE_KEYS || (s->p.flag!=0 && s->p.flag!=2)) goto invalid;
+            if (s->p.flag) {
+                if (layer!=40 || s->p.start!=head_rows || !s->p.rows || s->p.rows>QG_VOCAB-head_rows) goto invalid;
+                head_rows+=s->p.rows;
+            }
             break;
-        case QG_COMPACT_PARAM: if (s->p.start>=QG_DENSE_KEYS) goto invalid; break;
+        case QG_COMPACT_PARAM:
+            if (s->p.start>=QG_DENSE_KEYS || s->p.layer!=layer) goto invalid;
+            break;
         case QG_COMPACT_EXPERT:
-            if (s->p.layer>=40 || !i || plan[i-1].op!=QG_COMPACT_PARAM || plan[i-1].p.src!=QG_ROUTER) goto invalid;
+            if (layer>=40 || s->p.layer!=layer || !i || i+1==p.rows || plan[i+1].op!=QG_INJECT ||
+                plan[i-1].op!=QG_COMPACT_PARAM || plan[i-1].p.src!=QG_ROUTER) goto invalid;
             break;
         default: goto invalid;
         }
     }
+    if (layer!=40 || head_rows!=QG_VOCAB) goto invalid;
     if (!(g->batch=calloc(1,sizeof(*g->batch)))) { free(plan); return -2; }
     g->plan=plan; g->plan_count=p.rows; g->trunk_count=trunk_count; g->epoch=p.id; record_peak(g,0); return 0;
 invalid:
@@ -59,6 +69,15 @@ static unsigned instruction_timer(unsigned op,const qg_request *p) {
         if (p->src==QG_QSA) return QG_TIME_QSA;
     }
     return QG_TIME_COUNT;
+}
+static int execute_instruction(qx_dsp_context *ctx,graph *g,unsigned op,const qg_request *p,
+                               void *output,size_t bytes) {
+    void *state=g;
+    unsigned timer=instruction_timer(op,p);
+    uint64_t start=timer<QG_TIME_COUNT?QG_CLOCK_US():0;
+    int rc=command_impl(ctx,&state,op,p,sizeof(*p),output,bytes);
+    if (!rc && timer<QG_TIME_COUNT) g->service_us[timer]+=QG_CLOCK_US()-start;
+    return rc;
 }
 static int step_plan(qx_dsp_context *ctx,graph *g,qg_reply *reply) {
     void *state=g;
@@ -125,10 +144,8 @@ static int step_plan(qx_dsp_context *ctx,graph *g,qg_reply *reply) {
         }
         uint32_t router_ids[QG_MTP_RESIDENT_ROWS*QG_TOP];
         int router=op==QG_COMPACT_PARAM && p.src==QG_ROUTER;
-        unsigned timer=instruction_timer(op,&p);uint64_t t0=timer<QG_TIME_COUNT?QG_CLOCK_US():0;
-        rc=command_impl(ctx,&state,op,&p,sizeof(p),router?router_ids:NULL,router?g->count*QG_TOP*sizeof(*router_ids):0);
+        rc=execute_instruction(ctx,g,op,&p,router?router_ids:NULL,router?g->count*QG_TOP*sizeof(*router_ids):0);
         if (rc) return rc;
-        if (timer<QG_TIME_COUNT) g->service_us[timer]+=QG_CLOCK_US()-t0;
         if (op==QG_COMPACT_EXPERT) {
             ++g->resident_experts;
             if (g->expert_cursor<QG_EXPERTS) { ++g->expert_cursor; continue; }
@@ -236,6 +253,8 @@ static int decode_command(qx_dsp_context *ctx,graph *g,unsigned op,qg_request p,
     else if (g->stage_lease.held) reply->pc|=QG_REPLY_STAGE_HELD;
     return rc;
 }
+#include "slab_graph_dsp.inc"
+
 int qx_dsp_graph_command(qx_dsp_context *ctx,void **state,uint32_t op,const void *input,size_t ni,void *output,size_t no) {
     if (!state || !input || ni<sizeof(qg_request) || (no && !output)) return -1;
     graph *g=*state;
@@ -247,15 +266,17 @@ int qx_dsp_graph_command(qx_dsp_context *ctx,void **state,uint32_t op,const void
         ((g->mtp->replay_limit && op!=QG_REPLAY_START) ||
          (g->mtp->resident_verified && op!=QG_VERIFY_COMMIT && op!=QG_VERIFY_REWIND &&
           op!=QG_VERIFY_PREFIX_COMMIT))) return -1;
+    if (op==QG_SLAB_START || op==QG_SLAB_RESUME)
+        return !g || no!=sizeof(qg_slab_reply)?-1:slab_graph_command(ctx,g,op,p,data,bytes,output);
     if (op>=QG_SLAB_OPEN && op<=QG_SLAB_CLOSE)
         return !g || g->running?-1:slab_command(ctx,g,op,&p,data,bytes,output,no);
-    if (g && g->slab && op!=QG_MEMORY && op!=QG_COMPACT_DROP && op!=QG_COMPACT_UPLOAD) {
+    if (op==QG_ROUTED_READY || op==QG_ROUTED_PUBLISH)
+        return routed_command(ctx,g,op,p,data,bytes,output,no);
+    if (g && g->slab && !g->running && op!=QG_MEMORY && op!=QG_COMPACT_DROP && op!=QG_COMPACT_UPLOAD) {
         if (g->slab->stage!=SLAB_PANEL_ACTIVE && g->slab->stage!=SLAB_OUTPUT) return -1;
         if (op!=QG_COMPACT_MATRIX && op!=QG_COMPACT_PARAM && op!=QG_HC_DOWN && op!=QG_HC_MIX &&
             op!=QG_INJECT && op!=QG_PLE_ROWS && op!=QG_PLE_EMBED && op!=QG_ARGMAX) return -1;
     }
-    if (op==QG_ROUTED_READY || op==QG_ROUTED_PUBLISH)
-        return routed_command(ctx,g,op,p,data,bytes,output,no);
     if (op==QG_INSTALL_PLAN) return !g || no?-1:install_plan(g,p,data,bytes);
     if (op==QG_DECODE_START || op==QG_DECODE_RESUME || (op>=QG_VERIFY_START && op<=QG_REPLAY_RESUME))
         return !g || no!=sizeof(qg_reply)?-1:decode_command(ctx,g,op,p,data,bytes,output);

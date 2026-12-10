@@ -4,9 +4,11 @@ static int enumerate_fixed(qx_model *m) {
     for (m->layer=0;m->layer<40;++m->layer) {
         TRY(layer_prefix(m));
         TRY(route_panel(m,NULL));
-        unsigned slot;TRY(ensure_expert(m,QG_EXPERTS,&slot));
+        TRY(compact_expert(m,QG_EXPERTS));
+        TRY(rpc(m,QG_INJECT,(qg_request){0},0,NULL,0));
     }
     TRY(output_head(m));
+    m->recording=0;
     m->catalog->target_count=m->catalog->count;
     if (m->mtp) {
         const part norms[]={{"nextn.enorm.weight",1,QG_H},{"nextn.hnorm.weight",1,QG_X}};
@@ -119,10 +121,13 @@ static int publish_fixed(qx_model *m,fixed_catalog *c,unsigned w,unsigned capaci
 static int prepare_fixed(qx_model *m) {
     if (m->fixed_prepared) return 0;
     fixed_catalog *c=calloc(1,sizeof(*c));if (!c) return -2;
+    m->plan=calloc(QG_PLAN_LIMIT,sizeof(*m->plan));
+    if (!m->plan) { free(c); return -2; }
     unsigned count=m->count,layer=m->layer;qx_model_stats saved=m->stats;
     m->catalog=c;
+    m->recording=1;
     int rc=enumerate_fixed(m);
-    m->stats=saved;m->catalog=NULL;
+    m->stats=saved;m->catalog=NULL;m->recording=0;
     m->mtp_map_staging=m->mtp!=0;
     unsigned used[QG_WINDOWS]={0},windows=rc?0:pack_windows(c,used,m->mtp_map_staging);
     uint8_t *scratch=malloc(QX_Q5_HEAD_WINDOW*QX_Q5_HEAD_ROW_BYTES);

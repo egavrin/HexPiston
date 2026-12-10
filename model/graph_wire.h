@@ -18,7 +18,8 @@ enum qg_opcode {
     QG_MTP_ENABLE, QG_MTP_CELL, QG_MTP_NORM, QG_MTP_MERGE, QG_MTP_END, QG_MTP_MARK,
     QG_MTP_REWIND, QG_VERIFY_MARK, QG_VERIFY_COMMIT, QG_VERIFY_REWIND, QG_FIXED_WINDOW, QG_ROUTED_READY, QG_ROUTED_PUBLISH,
     QG_VERIFY_START, QG_VERIFY_RESUME, QG_REPLAY_START, QG_REPLAY_RESUME,
-    QG_DRAFT_HEAD_BATCH=314, QG_VERIFY_PREFIX_COMMIT=315
+    QG_DRAFT_HEAD_BATCH=314, QG_VERIFY_PREFIX_COMMIT=315,
+    QG_SLAB_START=316, QG_SLAB_RESUME=317
 };
 enum { QG_HEAD_ROWS=1024, QG_DENSE_KEYS=911*256, QG_FIXED_SLOTS=2048, QG_ROUTED_SLOTS=512,
        QG_BANKS=QG_FIXED_SLOTS+QG_ROUTED_SLOTS, QG_FIXED_LIMIT=1800u<<20, QG_ROUTED_LIMIT=512u<<20 };
@@ -69,6 +70,16 @@ enum { QG_PUBLISH_INLINE=0, QG_PUBLISH_SHARED=2 };
 typedef struct {
     uint32_t kind, ticket, count, pc, value[16];
 } qg_reply;
+/* Start supplies the plan epoch, slab base, extent, and a head flag.
+   Resume also supplies kind in src, slab layer in dst, cursor in cols, ticket
+   in id, PC in flag, and a uint64_t lease generation before any PLE bytes.
+   Completion returns a token, panel count, expert count, and timing totals. */
+typedef struct {
+    qg_reply step;
+    uint32_t layer, cursor;
+    uint64_t generation;
+    uint32_t ple_ids[QG_CHUNK*16];
+} qg_slab_reply;
 /* Inline publish packets and shared spans contain repeated [uint32 bytes, qg_bank_spec, raw bytes].
    A shared acknowledgment uses QG_BANKS for each accepted record. */
 typedef struct {
