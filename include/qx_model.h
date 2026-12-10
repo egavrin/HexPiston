@@ -12,6 +12,10 @@ typedef struct qx_model qx_model;
 typedef struct {
     uint64_t routed_batches, routed_reads, routed_groups, routed_ready_experts, routed_overlap_us, routed_peak_batch;
     uint64_t routed_read_wall_us, routed_ready_rpc_us, routed_staged_bytes, routed_rpc_bytes, routed_map_fallbacks;
+    uint64_t routed_demand_wait_us,routed_publish_calls;
+    /* Graph host copies exclude the FastRPC input-slot copy. */
+    uint64_t routed_graph_host_copy_bytes,routed_dsp_copy_bytes;
+    uint64_t routed_shared_groups,routed_shared_bytes,routed_shared_revisits,routed_shared_reread_bytes;
     uint64_t resident_head_us,resident_dense_us,resident_moe_us,resident_gdn_us,resident_qsa_us;
     uint64_t fixed_windows, fixed_window_bytes, fixed_window_extent, fixed_records, fixed_head_bytes, direct_head_bytes;
     uint64_t fixed_read_bytes, fixed_upload_bytes, fixed_window_stops;

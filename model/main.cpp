@@ -102,6 +102,14 @@ struct Session {
                          a.routed_ready_rpc_us-b.routed_ready_rpc_us,a.routed_overlap_us-b.routed_overlap_us,a.routed_peak_batch,
                          a.routed_staged_bytes-b.routed_staged_bytes,a.routed_rpc_bytes-b.routed_rpc_bytes,
                          a.routed_map_fallbacks-b.routed_map_fallbacks);
+            std::fprintf(stderr,"resident_stream step=%u demand_wait_us=%" PRIu64 " publish_attempts=%" PRIu64
+                         " graph_host_copy_bytes=%" PRIu64 " dsp_copy_bytes=%" PRIu64
+                         " shared_groups=%" PRIu64 " shared_bytes=%" PRIu64
+                         " shared_revisits=%" PRIu64 " shared_reread_bytes=%" PRIu64 "\n",
+                         step,a.routed_demand_wait_us-b.routed_demand_wait_us,a.routed_publish_calls-b.routed_publish_calls,
+                         a.routed_graph_host_copy_bytes-b.routed_graph_host_copy_bytes,a.routed_dsp_copy_bytes-b.routed_dsp_copy_bytes,
+                         a.routed_shared_groups-b.routed_shared_groups,a.routed_shared_bytes-b.routed_shared_bytes,
+                         a.routed_shared_revisits-b.routed_shared_revisits,a.routed_shared_reread_bytes-b.routed_shared_reread_bytes);
         }
     }
     void report() const {

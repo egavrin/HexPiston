@@ -47,6 +47,10 @@ static int resident_plan(qx_model *m,unsigned start,const uint32_t *ids,unsigned
                     m->position,last_pc,p.src,ticket,m->plan_count);
             return rc;
         }
+        int held=!!(reply.pc&QG_REPLY_STAGE_HELD);
+        reply.pc&=~QG_REPLY_STAGE_HELD;
+        if (held && (!m->route_stage_pending || reply.kind==QG_DONE)) return -1;
+        m->route_stage_pending=held;
         if (reply.kind==QG_DONE) {
             /* Each layer runs at least eight routed experts and one shared expert. */
             enum { MIN_EXPERTS=40*(QG_TOP+1) };

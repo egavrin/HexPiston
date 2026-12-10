@@ -14,6 +14,10 @@ uint16_t *qx_expert_bank(qx_dsp_context *,unsigned k,unsigned buffer);
 void qx_pack_expert_tiles(const uint16_t *,unsigned rows,unsigned k,uint16_t *bank);
 void qx_consume_expert_tiles(qx_dsp_context *,const qx_activation_panel *,unsigned n,const uint16_t *bank,
                              float *dst,unsigned stride);
+void qx_compact_expert_pair(qx_dsp_context *,const qx_activation_panel *,qx_compact_workers *,
+                            const void *gate,const void *up,uint16_t *middle);
+void qx_consume_expert_pair(qx_dsp_context *,const qx_activation_panel *,const uint16_t *bank,
+                            __fp16 *gate,uint16_t *middle,unsigned stride);
 void qx_workers_finish(qx_compact_workers *);
 #ifdef __cplusplus
 }

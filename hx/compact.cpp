@@ -19,6 +19,30 @@ void decode_rows(unsigned type,const uint8_t *raw,unsigned rows,unsigned k,uint1
 }
 }
 
+extern "C" void qx_compact_expert_pair(qx_dsp_context *ctx,const qx_activation_panel *panel,
+                                       qx_compact_workers *workers,const void *gate,const void *up,uint16_t *middle) {
+    const unsigned k=panel->k, n=512, type=16;
+    const unsigned stride=qx_dsp_row_bytes(type,k);
+    auto *gate_raw=(const uint8_t *)gate;
+    auto *up_raw=(const uint8_t *)up;
+    auto *gate_bank=qx_expert_bank(ctx,k,0);
+    auto *up_bank=qx_expert_bank(ctx,k,1);
+    auto *gate_panel=(__fp16 *)(middle+panel->rows*n);
+
+    // Workers fill one bank while HMX reads the other bank.
+    qx_workers_submit(workers,decode_rows,type,gate_raw,QX_WORKER_PANEL,k,stride,0,gate_bank);
+    qx_workers_finish(workers);
+    for (unsigned j=0;j<n;j+=QX_WORKER_PANEL) {
+        qx_workers_submit(workers,decode_rows,type,up_raw+j*stride,QX_WORKER_PANEL,k,stride,1,up_bank);
+        qx_consume_expert_pair(ctx,panel,gate_bank,gate_panel,nullptr,n);
+        qx_workers_finish(workers);
+        unsigned next=j+QX_WORKER_PANEL;
+        if (next<n) qx_workers_submit(workers,decode_rows,type,gate_raw+next*stride,QX_WORKER_PANEL,k,stride,0,gate_bank);
+        qx_consume_expert_pair(ctx,panel,up_bank,gate_panel,middle+j,n);
+        if (next<n) qx_workers_finish(workers);
+    }
+}
+
 extern "C" int qx_dsp_compact_panel_matmul(qx_dsp_context *ctx,const qx_activation_panel *activations,
                                             unsigned type,unsigned n,const void *weights,float *y) {
     if (!ctx || !activations || !activations->input || !activations->rows || activations->rows>32 || activations->k%256)
