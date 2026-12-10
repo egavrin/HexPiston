@@ -130,7 +130,7 @@ static int publish_reads(qx_model *m,const qg_reply *reply,routed_read jobs[QG_T
     }
     return 0;
 }
-static int refill_layer(qx_model *m,const qg_reply *reply) {
+static int refill_layer(qx_model *m,const qg_reply *reply,int run_ready) {
     if (!reply->count || reply->count>QG_TOP || reply->value[QG_TOP]>QG_TOP+1-reply->count ||
         m->plan[reply->pc].op!=QG_COMPACT_EXPERT) return -1;
     m->layer=m->plan[reply->pc].p.layer;
@@ -159,7 +159,7 @@ static int refill_layer(qx_model *m,const qg_reply *reply) {
                 memcpy(dst,&r->spec,sizeof(r->spec));dst+=sizeof(r->spec);
                 jobs[i].data=dst;dst+=r->total;
             }
-            TRY(read_layer(m,reply,jobs,1));ran_ready=1;
+            TRY(read_layer(m,reply,jobs,run_ready));ran_ready=1;
             qx_bank_span span;
             if (!qx_hmx_bank_publish(m->route_stage,wire) && !qx_hmx_bank_slice(m->route_stage,0,wire,&span)) {
                 qg_request p={.layer=m->epoch,.start=m->position,.id=reply->ticket,.rows=reply->count,.flag=1};
@@ -176,7 +176,7 @@ static int refill_layer(qx_model *m,const qg_reply *reply) {
     uint8_t *buf=malloc(total);if (!buf) return -2;
     unsigned offset=0;
     for (unsigned i=0;i<reply->count;++i) {jobs[i].data=buf+offset;offset+=jobs[i].record.total;}
-    int rc=read_layer(m,reply,jobs,!ran_ready);
+    int rc=read_layer(m,reply,jobs,run_ready && !ran_ready);
     if (!rc) rc=publish_reads(m,reply,jobs);
     free(buf);return rc;
 }

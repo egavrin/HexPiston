@@ -71,6 +71,7 @@ static int mtp_command(graph *g,unsigned op,const qg_request *p,const uint8_t *r
     }
     if (!s->verifying || g->pos!=s->mark_pos+s->verifying) return -1;
     if (op==QG_VERIFY_REWIND) {
+        if (s->resident_verified) s->replay_limit=s->verifying-1;
         g->pos=s->mark_pos;memcpy(g->previous,s->previous,sizeof(g->previous));
         for (unsigned l=0;l<40;++l) {
             g->indexed[l]=g->pos;
@@ -79,5 +80,5 @@ static int mtp_command(graph *g,unsigned op,const qg_request *p,const uint8_t *r
         }
         memcpy(g->ple_history,s->ple,sizeof(s->ple));
     } else if (op!=QG_VERIFY_COMMIT) return -1;
-    s->verifying=0;return 0;
+    s->verifying=s->resident_verified=0;return 0;
 }

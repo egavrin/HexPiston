@@ -5,10 +5,12 @@ static int install_plan(graph *g,qg_request p,const uint8_t *data,size_t bytes) 
     qg_instruction *plan=malloc(bytes);
     if (!plan) return -2;
     memcpy(plan,data,bytes);
+    unsigned trunk_count=0;
     for (unsigned i=0;i<p.rows;++i) {
         qg_instruction *s=plan+i;
         switch (s->op) {
-        case QG_HC_DOWN: case QG_HC_MIX: case QG_INJECT: case QG_PLE_ROWS: break;
+        case QG_INJECT: trunk_count=i+1; break;
+        case QG_HC_DOWN: case QG_HC_MIX: case QG_PLE_ROWS: break;
         case QG_COMPACT_MATRIX:
             if (s->p.layer>=QG_DENSE_KEYS || (s->p.flag!=0 && s->p.flag!=2)) goto invalid;
             break;
@@ -20,7 +22,7 @@ static int install_plan(graph *g,qg_request p,const uint8_t *data,size_t bytes) 
         }
     }
     if (!(g->batch=calloc(1,sizeof(*g->batch)))) { free(plan); return -2; }
-    g->plan=plan; g->plan_count=p.rows; g->epoch=p.id; record_peak(g,0); return 0;
+    g->plan=plan; g->plan_count=p.rows; g->trunk_count=trunk_count; g->epoch=p.id; record_peak(g,0); return 0;
 invalid:
     free(plan); return -1;
 }
@@ -42,6 +44,9 @@ static int begin_token(graph *g,const uint8_t *raw) {
     qg_request p={.rows=1,.flag=2};
     return begin(g,&p,input,sizeof(input));
 }
+static void advance_ple_row(graph *g) {
+    if (++g->ple_row==g->count) { g->ple_row=0; ++g->pc; }
+}
 /* Return the HMX resource to FastRPC between long runs of resident instructions. */
 #include "routed_dsp.inc"
 
@@ -59,7 +64,8 @@ static int step_plan(qx_dsp_context *ctx,graph *g,qg_reply *reply) {
     void *state=g;
     uint64_t start=QG_CLOCK_US();
     unsigned progressed=0;
-    while (g->pc<g->plan_count) {
+    unsigned end_pc=g->running==QG_REPLAY_START?g->trunk_count:g->plan_count;
+    while (g->pc<end_pc) {
         if (progressed && QG_CLOCK_US()-start>=UINT64_C(4000000)) {
             if (g->ticket==UINT32_MAX) return -1;
             g->wait=(qg_reply){.kind=QG_YIELD,.ticket=++g->ticket,.pc=g->pc};
@@ -71,35 +77,36 @@ static int step_plan(qx_dsp_context *ctx,graph *g,qg_reply *reply) {
         unsigned op=ins->op; uint32_t key=0;
         int with_bank=0,rc=0;
         if (op==QG_PLE_ROWS) {
-            ple_rows(g,g->ple_ids);
+            if (!g->ple_row) ple_rows(g,g->ple_ids);
+            uint32_t *ids=g->ple_ids+16*g->ple_row;
+            float *mixed=g->rows[g->ple_row].mixed;
             uint32_t missing[16]; unsigned n=0;
             for (unsigned h=0;h<16;++h) {
-                const uint8_t *raw=cached_ple(g,g->ple_ids[h]);
-                if (!raw) { g->ple_missing[n]=h; missing[n++]=g->ple_ids[h]; }
-                else if (qx_dsp_decode_f32(8,raw,128,g->rows[0].mixed+h*128)) return -1;
+                const uint8_t *raw=cached_ple(g,ids[h]);
+                if (!raw) { g->ple_missing[n]=h; missing[n++]=ids[h]; }
+                else if (qx_dsp_decode_f32(8,raw,128,mixed+h*128)) return -1;
             }
             if (n) return suspend_decode(g,QG_NEED_PLE,missing,n,reply);
-            ++g->pc; continue;
+            advance_ple_row(g);
+            continue;
         }
         if (op==QG_COMPACT_EXPERT) {
-            if (g->batch && !g->batch->checked) {
+            if (g->running==QG_DECODE_START && g->batch && !g->batch->checked) {
                 unsigned n=layer_misses(g,p.layer,reply);
                 if (n) return n==UINT32_MAX?-1:0;
             }
             unsigned e=g->expert_cursor;
-            while (e<QG_EXPERTS) {
-                unsigned k=0;
-                while (k<QG_TOP && g->rows[0].experts[k]!=e) ++k;
-                if (k<QG_TOP) break;
-                ++e;
-            }
+            while (e<QG_EXPERTS && !resident_expert_selected(g,e)) ++e;
             g->expert_cursor=e; p.src=e; key=qg_expert_key(p.layer,e); with_bank=1;
+            if (g->running!=QG_DECODE_START && g->batch && e<QG_EXPERTS &&
+                resident_slot(g,key,p.id)==QG_BANKS)
+                return suspend_expert_group(g,p.layer,reply);
         } else if (op==QG_COMPACT_MATRIX || op==QG_COMPACT_PARAM) {
             key=op==QG_COMPACT_MATRIX?p.layer:p.start; with_bank=1;
         }
-        uint64_t merge_start=0;
-        if (op==QG_COMPACT_EXPERT && g->batch && g->batch->ready_mask) merge_start=QG_CLOCK_US();
-        if (op==QG_COMPACT_EXPERT && g->batch && g->batch->ready_mask && merge_ready(g,p.src)) {
+        int ready=op==QG_COMPACT_EXPERT && g->running==QG_DECODE_START && g->batch && g->batch->ready_mask;
+        uint64_t merge_start=ready?QG_CLOCK_US():0;
+        if (ready && merge_ready(g,p.src)) {
             g->service_us[QG_TIME_MOE]+=QG_CLOCK_US()-merge_start;
             if (p.src<QG_EXPERTS) { ++g->expert_cursor;continue; }
             g->expert_cursor=0;g->batch->checked=0;++g->pc;continue;
@@ -109,48 +116,86 @@ static int step_plan(qx_dsp_context *ctx,graph *g,qg_reply *reply) {
             if (p.id==QG_BANKS) return suspend_decode(g,QG_NEED_BANK,&key,1,reply);
             ins->p.id=p.id;
         }
-        uint32_t router_ids[QG_TOP];
+        uint32_t router_ids[QG_MTP_RESIDENT_ROWS*QG_TOP];
         int router=op==QG_COMPACT_PARAM && p.src==QG_ROUTER;
         unsigned timer=instruction_timer(op,&p);uint64_t t0=timer<QG_TIME_COUNT?QG_CLOCK_US():0;
-        rc=command_impl(ctx,&state,op,&p,sizeof(p),router?router_ids:NULL,router?sizeof(router_ids):0);
+        rc=command_impl(ctx,&state,op,&p,sizeof(p),router?router_ids:NULL,router?g->count*QG_TOP*sizeof(*router_ids):0);
         if (rc) return rc;
         if (timer<QG_TIME_COUNT) g->service_us[timer]+=QG_CLOCK_US()-t0;
-        if (op==QG_COMPACT_EXPERT && g->expert_cursor<QG_EXPERTS) { ++g->expert_cursor; continue; }
+        if (op==QG_COMPACT_EXPERT) {
+            ++g->resident_experts;
+            if (g->expert_cursor<QG_EXPERTS) { ++g->expert_cursor; continue; }
+        }
         if (op==QG_COMPACT_EXPERT && g->batch) g->batch->checked=0;
         g->expert_cursor=0; ++g->pc;
     }
-    if (g->logit_rows!=QG_VOCAB) return -1;
+    if (g->running!=QG_REPLAY_START && g->logit_rows!=QG_VOCAB) return -1;
     qg_request end={0};
     int rc=command_impl(ctx,&state,QG_END,&end,sizeof(end),NULL,0);
     if (rc) return rc;
-    *reply=(qg_reply){.kind=QG_DONE,.count=1,.value={g->next_token}};
-    memcpy(reply->value+1,g->service_us,sizeof(g->service_us));
+    *reply=(qg_reply){.kind=QG_DONE};
+    if (g->running==QG_DECODE_START) {
+        reply->count=1;
+        reply->value[0]=g->next_token;
+    } else if (g->running==QG_VERIFY_START) {
+        g->mtp->resident_verified=1;
+        reply->count=g->count;
+        memcpy(reply->value,g->mtp->picks,g->count*sizeof(*g->mtp->picks));
+    }
+    memcpy(reply->value+reply->count,g->service_us,sizeof(g->service_us));
+    if (g->running!=QG_DECODE_START)
+        reply->value[reply->count+2*QG_TIME_COUNT]=g->resident_experts;
     g->running=0; return 0;
 }
+static void start_plan(graph *g,unsigned op) {
+    memset(g->service_us,0,sizeof(g->service_us));
+    g->running=op;
+    g->pc=g->expert_cursor=g->ple_row=g->resident_experts=0;
+}
+
 static int decode_command(qx_dsp_context *ctx,graph *g,unsigned op,qg_request p,
                           const uint8_t *data,size_t bytes,qg_reply *reply) {
-    if ((g->mtp && (g->mtp->verifying || g->mtp->marked || g->mtp->drafting)) ||
-        !g->plan || p.layer!=g->epoch || p.start!=g->pos || g->pos>=g->limit || g->poisoned) return -1;
+    mtp_state *s=g->mtp;
+    if (!g->plan || p.layer!=g->epoch || p.start!=g->pos || g->pos>=g->limit || g->poisoned) return -1;
     if (op==QG_DECODE_START) {
-        if (g->running || g->active || bytes || p.id>=QG_VOCAB) return -1;
-        memset(g->service_us,0,sizeof(g->service_us));
-        g->running=1; g->pc=g->expert_cursor=0; g->token=p.id;
+        if (g->running || g->active || bytes || p.id>=QG_VOCAB ||
+            (s && (s->verifying || s->marked || s->drafting || s->replay_limit))) return -1;
+        start_plan(g,op);
+        g->token=p.id;
         unsigned slot=p.id%QG_TOKEN_CACHE;
         if (g->tokens[slot].key!=p.id+1) return suspend_decode(g,QG_NEED_TOKEN,&p.id,1,reply);
         if (begin_token(g,g->tokens[slot].raw)) { g->poisoned=1; return -1; }
+    } else if (op==QG_VERIFY_START || op==QG_REPLAY_START) {
+        if (!s || !g->trunk_count || g->running || g->active || s->marked || s->drafting || p.flag!=2 ||
+            !p.rows || p.rows>QG_MTP_RESIDENT_ROWS || bytes!=p.rows*(4+2*QG_H)) return -1;
+        if (op==QG_VERIFY_START) {
+            if (s->resident_verified || p.rows<2 || p.rows!=s->verifying || s->mark_pos!=g->pos) return -1;
+        } else {
+            if (p.rows>s->replay_limit) return -1;
+            for (unsigned j=0;j<p.rows;++j) {
+                uint32_t token;
+                memcpy(&token,data+j*4,4);
+                if (token!=g->rows[j].token) return -1;
+            }
+        }
+        int rc=begin(g,&p,data,bytes);
+        if (rc) { g->poisoned=1; return rc; }
+        s->replay_limit=0;
+        start_plan(g,op);
     } else {
         const qg_reply *w=&g->wait;
-        if (!g->running || !w->kind || p.id!=w->ticket || p.src!=w->kind || p.rows!=w->count) return -1;
+        if (!g->running || op!=g->running+1 || !w->kind || p.id!=w->ticket || p.src!=w->kind ||
+            p.rows!=w->count) return -1;
         if (w->kind==QG_NEED_TOKEN) {
             if (bytes!=2*QG_H) return -1;
             if (begin_token(g,data)) { g->poisoned=1; return -1; }
         } else if (w->kind==QG_NEED_PLE) {
             if (bytes!=136*w->count) return -1;
             for (unsigned i=0;i<w->count;++i) {
-                if (qx_dsp_decode_f32(8,data+i*136,128,g->rows[0].mixed+128*g->ple_missing[i])) return -1;
+                if (qx_dsp_decode_f32(8,data+i*136,128,g->rows[g->ple_row].mixed+128*g->ple_missing[i])) return -1;
                 remember_ple(g,w->value[i],data+i*136);
             }
-            ++g->pc;
+            advance_ple_row(g);
         } else if (w->kind==QG_NEED_BANK) {
             if (bytes || resident_slot(g,w->value[0],QG_BANKS)==QG_BANKS) return -1;
         } else if (w->kind==QG_NEED_EXPERTS) {
@@ -171,6 +216,9 @@ int qx_dsp_graph_command(qx_dsp_context *ctx,void **state,uint32_t op,const void
     const uint8_t *data=(const uint8_t *)input+sizeof(p);
     size_t bytes=ni-sizeof(p);
     if (g && g->poisoned) return -1;
+    if (g && g->mtp && op!=QG_MEMORY &&
+        ((g->mtp->replay_limit && op!=QG_REPLAY_START) ||
+         (g->mtp->resident_verified && op!=QG_VERIFY_COMMIT && op!=QG_VERIFY_REWIND))) return -1;
     if (op>=QG_SLAB_OPEN && op<=QG_SLAB_CLOSE)
         return !g || g->running?-1:slab_command(ctx,g,op,&p,data,bytes,output,no);
     if (g && g->slab && op!=QG_MEMORY && op!=QG_COMPACT_DROP && op!=QG_COMPACT_UPLOAD) {
@@ -181,7 +229,7 @@ int qx_dsp_graph_command(qx_dsp_context *ctx,void **state,uint32_t op,const void
     if (op==QG_ROUTED_READY || op==QG_ROUTED_PUBLISH)
         return routed_command(ctx,g,op,p,data,bytes,output,no);
     if (op==QG_INSTALL_PLAN) return !g || no?-1:install_plan(g,p,data,bytes);
-    if (op==QG_DECODE_START || op==QG_DECODE_RESUME)
+    if (op==QG_DECODE_START || op==QG_DECODE_RESUME || (op>=QG_VERIFY_START && op<=QG_REPLAY_RESUME))
         return !g || no!=sizeof(qg_reply)?-1:decode_command(ctx,g,op,p,data,bytes,output);
     if (g && g->running && op!=QG_MEMORY) {
         if (g->poisoned || g->wait.kind!=QG_NEED_BANK) return -1;

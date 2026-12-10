@@ -1,3 +1,25 @@
+static int resident_expert_selected(const graph *g,unsigned expert) {
+    for (unsigned j=0;j<g->count;++j)
+        for (unsigned k=0;k<QG_TOP;++k)
+            if (g->rows[j].experts[k]==expert) return 1;
+    return 0;
+}
+
+static int suspend_expert_group(graph *g,unsigned layer,qg_reply *reply) {
+    uint32_t keys[QG_TOP];
+    unsigned n=0,selected=0;
+    /* Protect only the next group, including cache hits between its misses. */
+    for (unsigned e=g->expert_cursor;e<QG_EXPERTS && selected<QG_TOP;++e) {
+        if (!resident_expert_selected(g,e)) continue;
+        ++selected;
+        g->batch->group_end=e;
+        unsigned key=qg_expert_key(layer,e);
+        if (resident_slot(g,key,QG_BANKS)==QG_BANKS) keys[n++]=key;
+    }
+    g->batch->filled=0;
+    return suspend_decode(g,QG_NEED_EXPERTS,keys,n,reply);
+}
+
 static unsigned layer_misses(graph *g,unsigned layer,qg_reply *reply) {
     routed_batch *b=g->batch; token_row *r=g->rows;
     b->checked=1;b->ready_called=b->ready_mask=b->filled=0;
@@ -52,9 +74,14 @@ static int drop_unselected(graph *g,unsigned layer,qg_layer_ack *ack) {
     for (unsigned i=QG_FIXED_SLOTS;i<QG_BANKS;++i) {
         compact_bank *b=g->bank+i;
         if (!b->data || (best!=QG_BANKS && g->bank[best].used<=b->used)) continue;
-        unsigned k=0;
-        while (k<QG_TOP && b->spec.key!=qg_expert_key(layer,g->rows[0].experts[k])) ++k;
-        if (k==QG_TOP) best=i;
+        unsigned base=qg_expert_key(layer,0);
+        if (b->spec.key>=base && b->spec.key<base+QG_EXPERTS) {
+            unsigned expert=b->spec.key-base;
+            if ((g->running==QG_DECODE_START ||
+                 (expert>=g->expert_cursor && expert<=g->batch->group_end)) &&
+                resident_expert_selected(g,expert)) continue;
+        }
+        best=i;
     }
     if (best==QG_BANKS || ack->dropped>=QG_ROUTED_SLOTS) return -2;
     compact_bank *b=g->bank+best;unsigned i=ack->dropped++;
@@ -100,7 +127,7 @@ static int routed_command(qx_dsp_context *ctx,graph *g,unsigned op,qg_request p,
         p.id!=g->wait.ticket || p.start!=g->pos || p.layer!=g->epoch || g->pc!=g->wait.pc) return -1;
     unsigned layer=g->plan[g->pc].p.layer;
     if (op==QG_ROUTED_READY) {
-        if (bytes || no!=4) return -1;
+        if (g->running!=QG_DECODE_START || bytes || no!=4) return -1;
         uint64_t t0=QG_CLOCK_US();int rc=compute_ready(ctx,g,layer,out);
         if (!rc) g->service_us[QG_TIME_MOE]+=QG_CLOCK_US()-t0;
         return rc;

@@ -36,11 +36,13 @@ static unsigned verified_prefix(const uint32_t *inputs,const uint32_t *target,un
     return used;
 }
 static int mtp_round(qx_model *m,uint32_t anchor,unsigned drafts,int stop,uint32_t out[5],unsigned *emitted) {
+    uint64_t round_start=m->rpc_count;
     unsigned base=m->position;
     while (m->draft_pos+1<base) {
         TRY(draft_cell(m,m->mtp_ids[m->draft_pos+1],m->draft_pos,0,NULL));
         ++m->draft_pos;
     }
+    uint64_t draft_start=m->rpc_count;
     TRY(rpc(m,QG_MTP_MARK,(qg_request){0},0,NULL,0));
     uint32_t inputs[5]={anchor};
     unsigned n=1;
@@ -51,18 +53,40 @@ static int mtp_round(qx_model *m,uint32_t anchor,unsigned drafts,int stop,uint32
     }
     TRY(rpc(m,QG_MTP_REWIND,(qg_request){0},0,NULL,0));
     ++m->draft_pos;
+    uint64_t verify_start=m->rpc_count,verify_matrix_start=m->matrix_rpc_count;
     TRY(rpc(m,QG_VERIFY_MARK,(qg_request){.rows=n},0,NULL,0));
-    m->verifying=1;m->next=out;
-    int rc=qx_model_forward(m,inputs,n,NULL,NULL,NULL);
-    m->next=NULL;m->verifying=0;if (rc) return rc;
-    unsigned used=verified_prefix(inputs,out,n,stop);
-    TRY(rpc(m,used==n?QG_VERIFY_COMMIT:QG_VERIFY_REWIND,(qg_request){0},0,NULL,0));
-    if (used<n) {
-        m->position=base;
-        TRY(qx_model_forward(m,inputs,used,NULL,NULL,NULL));
+    int resident=m->epoch!=0;
+    uint32_t picks[5];
+    if (resident) TRY(resident_plan(m,QG_VERIFY_START,inputs,n,picks));
+    else {
+        m->verifying=1;m->next=picks;
+        int rc=qx_model_forward(m,inputs,n,NULL,NULL,NULL);
+        m->next=NULL;m->verifying=0;if (rc) return rc;
     }
-    fprintf(stderr,"mtp_round base=%u draft=%u verified=%u accepted_draft=%u emitted=%u replay_rows=%u\n",
-            base,n-1,n,(used<n && inputs[used]==out[used-1])?used:used-1,used,used<n?used:0);
+    unsigned used=verified_prefix(inputs,picks,n,stop);
+    if (used==n) TRY(rpc(m,QG_VERIFY_COMMIT,(qg_request){0},0,NULL,0));
+    uint64_t replay_start=m->rpc_count,replay_matrix_start=m->matrix_rpc_count;
+    if (used<n) {
+        TRY(rpc(m,QG_VERIFY_REWIND,(qg_request){0},0,NULL,0));
+        if (resident) TRY(resident_plan(m,QG_REPLAY_START,inputs,used,NULL));
+        else {
+            m->position=base;
+            TRY(qx_model_forward(m,inputs,used,NULL,NULL,NULL));
+        }
+    }
+    if (resident) {
+        memcpy(m->mtp_ids+base,inputs,used*sizeof(*inputs));
+        m->position=base+used;
+    }
+    memcpy(out,picks,used*sizeof(*out));
+    fprintf(stderr,"mtp_round base=%u draft=%u verified=%u accepted_draft=%u emitted=%u replay_rows=%u"
+            " resident_verify=%d catchup_rpc=%llu draft_rpc=%llu verify_rpc=%llu replay_rpc=%llu"
+            " verify_target_matrix_rpc=%llu replay_target_matrix_rpc=%llu\n",
+            base,n-1,n,(used<n && inputs[used]==picks[used-1])?used:used-1,used,used<n?used:0,resident,
+            (unsigned long long)(draft_start-round_start),(unsigned long long)(verify_start-draft_start),
+            (unsigned long long)(replay_start-verify_start),(unsigned long long)(m->rpc_count-replay_start),
+            (unsigned long long)(replay_matrix_start-verify_matrix_start),
+            (unsigned long long)(m->matrix_rpc_count-replay_matrix_start));
     *emitted=used;return 0;
 }
 int qx_model_mtp_step(qx_model *m,uint32_t anchor,unsigned width,unsigned remaining,int stop_at_eos,
