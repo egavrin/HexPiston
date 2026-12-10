@@ -87,6 +87,8 @@ static int mtp_round(qx_model *m,uint32_t anchor,unsigned drafts,int stop,uint32
     if (resident) {
         memcpy(m->mtp_ids+base,inputs,used*sizeof(*inputs));
         m->position=base+used;
+        if (n==QX_OPPO_MTP_WIDTH+1 && used==1 && (!stop || !model_stop(picks[0])))
+            m->mtp_target_only_at=m->position;
     }
     memcpy(out,picks,used*sizeof(*out));
     fprintf(stderr,"mtp_round base=%u draft=%u verified=%u accepted_draft=%u emitted=%u replay_rows=%u"
@@ -109,8 +111,11 @@ int qx_model_mtp_step(qx_model *m,uint32_t anchor,unsigned width,unsigned remain
     unsigned n=m->context-m->position;
     if (n>remaining) n=remaining;
     if (n>width+1) n=width+1;
-    if (n==1) {
+    unsigned base=m->position;
+    int target_only=n>1 && m->mtp_target_only_at==base;
+    if (n==1 || target_only) {
         TRY(qx_model_predict(m,&anchor,1,NULL,out));
+        if (target_only) fprintf(stderr,"mtp_adaptive target_only base=%u\n",base);
         *emitted=1;return 0;
     }
     int rc=mtp_round(m,anchor,n-1,stop_at_eos,out,emitted);
