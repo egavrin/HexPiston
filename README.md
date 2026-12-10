@@ -117,8 +117,8 @@ QX_EXPERT_PACK=VERIFIED_PACK qx-run benchmark VERIFIED_TRUNK VERIFIED_PLE TIKTOK
 
 ### Integer decode path
 
-A matrix command with one to three activation rows does not use HMX for these weights: the Q5_K vocabulary head, versioned Q8_0 and IQ4_XS matrices, and raw Q4_K, Q5_K, Q6_K, F32 and BF16 matrices. The quantized kernels multiply the weight codes by two 8-bit passes of each activation row. The F32 and BF16 kernel uses float32 dot products. Each kernel reads the weights one time for all rows, on the worker threads. The output is not bit-equal to the HMX path. For the quantized weights, a non-finite activation row uses the HMX path.
+A matrix command with one to three activation rows does not use HMX for these weights: the Q5_K vocabulary head, versioned Q8_0 and IQ4_XS matrices, and raw Q4_K, Q5_K, Q6_K, IQ2_XXS, IQ2_S, F32 and BF16 matrices. This includes the expert projections with these types. The quantized kernels multiply the weight codes by two 8-bit passes of each activation row. The F32 and BF16 kernel uses float32 dot products. Each kernel reads the weights one time for all rows, on the worker threads. The output is not bit-equal to the HMX path. For the quantized weights, a non-finite activation row uses the HMX path.
 
-`tests/model/q5-head-int.sh`, `tests/model/dense-int.sh`, `tests/model/k-int.sh`, and `tests/model/float-dot.sh` check the kernels in the v81 simulator. They need `QX_TOOLS_ROOT` and Docker.
+`tests/model/q5-head-int.sh`, `tests/model/dense-int.sh`, `tests/model/k-int.sh`, `tests/model/iq2-int.sh`, and `tests/model/float-dot.sh` check the kernels in the v81 simulator. They need `QX_TOOLS_ROOT` and Docker.
 
 On the OPPO CPH2765, one decode step with one row took 6.70 s with this path and 14.27 s with the HMX path, with equal output text for a five-prediction benchmark. Prefill does not change.

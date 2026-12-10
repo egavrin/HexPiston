@@ -701,6 +701,8 @@ static int expert_impl(qx_dsp_context *ctx, uint32_t m, uint32_t h, uint32_t f,
     void *scratch=NULL,*heap=NULL;
     int rc=0;
     int compact_shape=types && h==2048 && f==512 && m<=WIDTH;
+    /* Gate and up of this shape no longer use the FP16 pair path: qx_dsp_compact_panel_matmul takes
+       one to three IQ2_XXS or IQ2_S rows on the integer path. The VTCM banks still serve the down projection. */
     int pair_shape=compact_shape && (m==1 || m==3) && types[0]==16 && types[1]==16 && types[2]==21;
     int use_pipeline=ctx->expert_pipeline_mode==QX_EXPERT_FORCE ||
                      (ctx->expert_pipeline_mode==QX_EXPERT_AUTO && (m==1 || pair_shape));
@@ -715,7 +717,6 @@ static int expert_impl(qx_dsp_context *ctx, uint32_t m, uint32_t h, uint32_t f,
                 ctx->expert_banks=(uint16_t *)(ctx->vtcm+offset);
         }
     }
-    qx_compact_workers *pair_workers=pair_shape && ctx->expert_banks ? qx_workers_for_matrix(ctx,types[0],m,f,h) : NULL;
     if (!scratch) {
         scratch=heap=malloc(scratch_bytes);
         if (!scratch && qx_dsp_release_optional_heap(ctx)) scratch=heap=malloc(scratch_bytes);
@@ -728,20 +729,14 @@ static int expert_impl(qx_dsp_context *ctx, uint32_t m, uint32_t h, uint32_t f,
         qx_activation_panel activations;
         if (!qx_dsp_row_bytes(types[0],h)) rc=AEE_EBADPARM;
         else rc=qx_dsp_prepare_panel(ctx,m,h,x,&activations);
-        if (!rc && pair_workers) {
-            middle=scratch;
-            qx_compact_expert_pair(ctx,&activations,pair_workers,gate,up,middle);
-        } else {
-            if (!rc) rc=qx_dsp_compact_panel_matmul(ctx,&activations,types[0],f,gate,g);
-            if (!rc) rc=qx_dsp_compact_panel_matmul(ctx,&activations,types[1],f,up,u);
-        }
+        if (!rc) rc=qx_dsp_compact_panel_matmul(ctx,&activations,types[0],f,gate,g);
+        if (!rc) rc=qx_dsp_compact_panel_matmul(ctx,&activations,types[1],f,up,u);
     } else if (!rc) {
         rc=qx_dsp_matmul(ctx,m,f,h,x,gate,g);
         if (!rc) rc=qx_dsp_matmul(ctx,m,f,h,x,up,u);
     }
     if (!rc) {
-        if (!pair_workers)
-            for (size_t i=0; i<count; ++i) middle[i]=expert_swiglu(g[i],u[i]);
+        for (size_t i=0; i<count; ++i) middle[i]=expert_swiglu(g[i],u[i]);
         rc=types ? qx_dsp_compact_matmul(ctx,types[2],m,h,f,middle,down,y) : qx_dsp_matmul(ctx,m,h,f,middle,down,y);
     }
     if (heap) ctx->expert_heap_peak+=scratch_bytes;
