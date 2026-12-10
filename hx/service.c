@@ -22,7 +22,7 @@ typedef struct {
     atomic_uint busy;
     qx_dma expert_dma;
     qx_dma stream_dma[QX_WORKER_MAX];
-    uint64_t stream_panels[2];
+    uint64_t stream_rows[4];
 } session;
 #include "compact_workers.inc"
 
@@ -78,9 +78,10 @@ static int dma_active(const session *s) {
 }
 static int reset_session(session *s) {
     if (dma_active(s)) return AEE_EBADSTATE;
-    FARF(ALWAYS,"QX_V81 cDSP stream_panels vtcm=%llu ddr=%llu",
-         (unsigned long long)s->stream_panels[0],(unsigned long long)s->stream_panels[1]);
-    s->stream_panels[0]=s->stream_panels[1]=0;
+    FARF(ALWAYS,"QX_V81 cDSP stream_rows dense_vtcm=%llu dense_ddr=%llu expert_vtcm=%llu expert_ddr=%llu",
+         (unsigned long long)s->stream_rows[0],(unsigned long long)s->stream_rows[1],
+         (unsigned long long)s->stream_rows[2],(unsigned long long)s->stream_rows[3]);
+    memset(s->stream_rows,0,sizeof(s->stream_rows));
     int rc=compact_workers_close(&s->workers);
     if (rc) return rc;
     s->workers_disabled=0;
@@ -136,7 +137,7 @@ static int run(remote_handle64 handle, unsigned int op, const unsigned char *in,
 #endif
     ctx.expert_dma=&s->expert_dma;
     ctx.stream_dma=s->stream_dma;
-    ctx.stream_panels=s->stream_panels;
+    ctx.stream_rows=s->stream_rows;
     ctx.worker_owner=s;
     int rc=AEE_EUNSUPPORTED;
     if (op==QX_OP_MATMUL || op==QX_OP_EXPERT)

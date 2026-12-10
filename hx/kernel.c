@@ -401,7 +401,8 @@ static unsigned dense_panel_matmul(qx_dsp_context *ctx,const qx_activation_panel
    A VTCM resource that failed its HMX lock fails the command, as in the HMX paths. */
 static int run_int_panels(qx_dsp_context *ctx,int_panels *job) {
     if (!ctx->resource) {
-        int rc=acquire(ctx,0,0);
+        /* The same request as prepare_panel, so that a later HMX path in this command gets its workspace. */
+        int rc=acquire(ctx,(job->k+WIDTH-1)/WIDTH,0);
         if (rc && ctx->resource) return rc;
     }
     if (ctx->locked && ctx->stream_dma && ctx->vtcm_bytes>HMX_WORKSPACE) {
@@ -410,11 +411,18 @@ static int run_int_panels(qx_dsp_context *ctx,int_panels *job) {
         job->ring_bytes=ctx->vtcm_bytes-HMX_WORKSPACE;
     }
     qx_workers_run(ctx,int_panels_job,job);
-    if (ctx->stream_panels) {
-        ctx->stream_panels[0]+=job->streamed;
-        ctx->stream_panels[1]+=job->direct;
+    if (ctx->stream_rows) {
+        uint64_t *rows=ctx->stream_rows+(ctx->stream_expert?2:0);
+        rows[0]+=(uint64_t)job->streamed*job->unit_rows;
+        rows[1]+=(uint64_t)job->direct*job->unit_rows;
     }
     return 0;
+}
+
+int qx_dsp_int_rows(qx_dsp_context *ctx,unsigned type,unsigned n,unsigned k,const uint8_t *raw,size_t row_bytes,
+                    const void *rows,unsigned m,float *y) {
+    int_panels job={type,n,k,raw,row_bytes,rows,m,y,n,.dma=NULL,.unit_rows=1,.kernel=qx_int_rows_matmul};
+    return run_int_panels(ctx,&job);
 }
 
 /* One to three rows take the integer HVX path. Its output is not bit-equal to the HMX path.
@@ -427,7 +435,8 @@ static int dense_int_route(qx_dsp_context *ctx,unsigned type,unsigned m,unsigned
     unsigned done=0;
     while (rows && done<m && !qx_int_quantize(input+done*k,k,rows+done)) ++done;
     if (done==m) {
-        int_panels job={type,n,k,encoded,qx_dense_bytes(QX_DENSE_V1,type,WIDTH,k),rows,m,out,n,.dma=NULL};
+        int_panels job={type,n,k,encoded,qx_dense_bytes(QX_DENSE_V1,type,WIDTH,k),rows,m,out,n,.dma=NULL,
+                        .unit_rows=WIDTH,.kernel=int_panels_matmul};
         *rc=run_int_panels(ctx,&job);
     }
     free(rows);
@@ -644,7 +653,7 @@ int qx_dsp_q5_head_matmul(qx_dsp_context *ctx, const qx_q5_head_window *window,
     int rc=0;
     if (done==m) {
         int_panels job={13,window->rows,QX_Q5_HEAD_K,encoded,WIDTH*QX_Q5_HEAD_ROW_BYTES,work->rows,m,
-                        pick?work->logits:logits,window->rows,.dma=NULL};
+                        pick?work->logits:logits,window->rows,.dma=NULL,.unit_rows=WIDTH,.kernel=int_panels_matmul};
         rc=run_int_panels(ctx,&job);
     }
     if (done==m && pick && !rc) {
@@ -740,21 +749,32 @@ static int expert_impl(qx_dsp_context *ctx, uint32_t m, uint32_t h, uint32_t f,
     ctx->expert_heap_peak=0;
     float *g=scratch,*u=g+count;
     uint16_t *middle=(uint16_t *)(u+count);
-    if (!rc && types) {
+    /* On the integer path, gate and up of one type take one call over their contiguous rows, which quantizes
+       the input once. Row j of its output holds the gate values, then the up values, in g and u. */
+    unsigned stride=types?qx_dsp_row_bytes(types[0],h):0;
+    int fused=0;
+    ctx->stream_expert=1;
+    if (!rc && types && types[0]==types[1] && stride && (const uint8_t *)up==(const uint8_t *)gate+(size_t)f*stride)
+        fused=qx_dsp_int_matmul(ctx,types[0],m,2*f,h,x,(const uint8_t *)gate,stride,g,&rc);
+    if (!rc && !fused && types) {
         qx_activation_panel activations;
         if (!qx_dsp_row_bytes(types[0],h)) rc=AEE_EBADPARM;
         else rc=qx_dsp_prepare_panel(ctx,m,h,x,&activations);
         if (!rc) rc=qx_dsp_compact_panel_matmul(ctx,&activations,types[0],f,gate,g);
         if (!rc) rc=qx_dsp_compact_panel_matmul(ctx,&activations,types[1],f,up,u);
-    } else if (!rc) {
+    } else if (!rc && !types) {
         rc=qx_dsp_matmul(ctx,m,f,h,x,gate,g);
         if (!rc) rc=qx_dsp_matmul(ctx,m,f,h,x,up,u);
     }
     if (!rc) {
-        for (size_t i=0; i<count; ++i) middle[i]=expert_swiglu(g[i],u[i]);
+        for (size_t i=0; i<count; ++i) {
+            size_t at=fused ? i/f*2*f+i%f : i;
+            middle[i]=expert_swiglu(g[at],fused ? g[at+f] : u[i]);
+        }
         rc=types ? qx_dsp_compact_matmul(ctx,types[2],m,h,f,middle,down,y) : qx_dsp_matmul(ctx,m,h,f,middle,down,y);
     }
     if (heap) ctx->expert_heap_peak+=scratch_bytes;
+    ctx->stream_expert=0;
     ctx->expert_banks=NULL;
     free(heap);
     return rc;

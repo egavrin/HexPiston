@@ -8,6 +8,8 @@
 #include <string.h>
 #ifdef __hexagon__
 #include "kernel.h"
+#include <qurt_memory.h>
+#pragma weak qurt_mem_cache_clean
 #else
 #define QX_PROFILE_START(ctx, name) ((void)(ctx))
 #define QX_PROFILE_END(ctx, name, field) ((void)(ctx))
@@ -140,6 +142,8 @@ typedef struct {
     unsigned plan_count, trunk_count, epoch, pc, expert_cursor, ticket, token;
     unsigned running, ple_row, resident_experts;
     int poisoned;
+    /* An uploaded bank may differ from DDR, so the integer kernels read weights only from DDR. */
+    int unflushed;
     qg_reply wait;
     uint32_t ple_ids[QG_MTP_RESIDENT_ROWS*16], ple_missing[16];
     struct { uint32_t key; uint8_t raw[2*QG_H]; } tokens[QG_TOKEN_CACHE];
@@ -327,6 +331,11 @@ static int upload(graph *g,unsigned slot,const uint8_t *data,size_t bytes,uint32
     record_peak(g,(uint64_t)size+QX_HMX_SLOT_BYTES);
     free(reserve);
     copy_record(s,buffer,data,bytes);
+#ifdef __hexagon__
+    /* The integer kernels can move these bytes to VTCM by DMA, which does not read the data cache. */
+    if (!qurt_mem_cache_clean || qurt_mem_cache_clean((qurt_addr_t)buffer,size,QURT_MEM_CACHE_FLUSH,QURT_MEM_DCACHE))
+        g->unflushed=1;
+#endif
     g->bank[slot]=(compact_bank){.spec=s,.data=buffer,.bytes=size,.used=++g->bank_clock};
     g->bank_bytes[routed]+=size; g->copy_bytes[group]+=size;
     *accepted=1;

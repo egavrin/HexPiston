@@ -39,7 +39,9 @@ struct qx_dsp_context {
     uint64_t tiles;
     uint16_t *expert_banks;
     qx_dma *expert_dma,*stream_dma;
-    uint64_t *stream_panels;
+    /* Weight rows of the integer kernels: dense from VTCM, dense from DDR, expert from VTCM, expert from DDR. */
+    uint64_t *stream_rows;
+    int stream_expert;
     size_t expert_heap_peak;
     void *worker_owner;
     int worker_probe, expert_pipeline_mode;

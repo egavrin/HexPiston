@@ -320,6 +320,9 @@ int qx_dsp_graph_command(qx_dsp_context *ctx,void **state,uint32_t op,const void
     const uint8_t *data=(const uint8_t *)input+sizeof(p);
     size_t bytes=ni-sizeof(p);
     if (g && g->poisoned) return -1;
+#ifdef __hexagon__
+    if (g && g->unflushed) ctx->stream_dma=NULL;
+#endif
     if (g && g->mtp && op!=QG_MEMORY &&
         ((g->mtp->replay_limit && op!=QG_REPLAY_START) ||
          (g->mtp->resident_verified && op!=QG_VERIFY_COMMIT && op!=QG_VERIFY_REWIND &&

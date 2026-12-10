@@ -152,47 +152,43 @@ extern "C" int qx_compact_expert_dma(qx_dsp_context *ctx,const qx_activation_pan
     return rc;
 }
 
-extern "C" int qx_dsp_compact_panel_matmul(qx_dsp_context *ctx,const qx_activation_panel *activations,
-                                            unsigned type,unsigned n,const void *weights,float *y) {
-    if (!ctx || !activations || !activations->input || !activations->rows || activations->rows>32 || activations->k%256)
-        return AEE_EBADPARM;
-    unsigned k=activations->k;
-    unsigned stride=qx_dsp_row_bytes(type,k);
-    if (!stride || !n || n>248320 || !weights || !y) return AEE_EBADPARM;
-    auto *raw=(const uint8_t *)weights;
-    /* One to three rows of Q2_K, Q4_K, Q5_K, Q6_K, IQ2_XXS or IQ2_S take the integer HVX path, and F32 or BF16 rows take
-       float32 HVX dot products. The output is not bit-equal to the HMX path.
-       A non-finite row (integer path only) or a failed allocation leaves all rows to the HMX path. */
+#if defined(__HVX__)
+extern "C" void qx_int_rows_matmul(unsigned type,unsigned n,unsigned k,const uint8_t *raw,const void *rows,unsigned m,
+                                   float *out,size_t stride) {
+    if (type==0 || type==30) float_dot_matmul(type,n,k,raw,(const float *)rows,m,out,stride);
+    else if (type==16 || type==22) iq2_int_matmul(type,n,k,raw,(const qx_iq2_int_row *)rows,m,out,stride);
+    else k_int_matmul(type,n,k,raw,(const qx_k_int_row *)rows,m,out,stride);
+}
+#endif
+
+/* One to three rows of Q2_K, Q4_K, Q5_K, Q6_K, IQ2_XXS or IQ2_S take the integer HVX path, and F32 or BF16 rows take
+   float32 HVX dot products. The output is not bit-equal to the HMX path.
+   A non-finite row (integer path only) or a failed allocation leaves all rows to the HMX path.
+   Returns nonzero when it wrote y or set *rc. */
+extern "C" int qx_dsp_int_matmul(qx_dsp_context *ctx,unsigned type,unsigned m,unsigned n,unsigned k,const uint16_t *input,
+                                 const uint8_t *raw,unsigned stride,float *y,int *rc) {
     bool real=type==0 || type==30, iq2=type==16 || type==22;
-    if (activations->rows<=3 && (real || iq2 || type==10 || type==12 || type==13 || type==14)) {
-        unsigned m=activations->rows,done=0;
-        void *rows=memalign(128,m*(real?k*sizeof(float):iq2?sizeof(qx_iq2_int_row):sizeof(qx_k_int_row)));
-        auto *row=real?nullptr:(qx_int_row *)memalign(128,sizeof(qx_int_row));
-        if (real && rows) {
-            qx_float_rows(activations->input,m*k,(float *)rows);
-            done=m;
-        }
-        for (;row && rows && done<m && !qx_int_quantize(activations->input+done*k,k,row);++done) {
-            if (iq2) qx_iq2_int_prepare(row,k,(qx_iq2_int_row *)rows+done);
-            else qx_k_int_prepare(type,row,k,(qx_k_int_row *)rows+done);
-        }
-        if (done==m) {
-            struct Job { unsigned type,n,k,m,stride; const uint8_t *raw; const void *rows; float *y; };
-            Job job={type,n,k,m,stride,raw,rows,y};
-            qx_workers_run(ctx,[](void *arg,unsigned index,unsigned count) {
-                auto *j=(const Job *)arg;
-                unsigned begin=j->n*index/count,end=j->n*(index+1)/count;
-                const uint8_t *at=j->raw+(size_t)begin*j->stride;
-                if (begin==end) return;
-                if (j->type==0 || j->type==30) float_dot_matmul(j->type,end-begin,j->k,at,(const float *)j->rows,j->m,j->y+begin,j->n);
-                else if (j->type==16 || j->type==22) iq2_int_matmul(j->type,end-begin,j->k,at,(const qx_iq2_int_row *)j->rows,j->m,j->y+begin,j->n);
-                else k_int_matmul(j->type,end-begin,j->k,at,(const qx_k_int_row *)j->rows,j->m,j->y+begin,j->n);
-            },&job);
-        }
-        free(row);
-        free(rows);
-        if (done==m) return 0;
+    if (!m || m>3 || !(real || iq2 || type==10 || type==12 || type==13 || type==14)) return 0;
+    unsigned done=0;
+    void *rows=memalign(128,m*(real?k*sizeof(float):iq2?sizeof(qx_iq2_int_row):sizeof(qx_k_int_row)));
+    auto *row=real?nullptr:(qx_int_row *)memalign(128,sizeof(qx_int_row));
+    if (real && rows) {
+        qx_float_rows(input,m*k,(float *)rows);
+        done=m;
     }
+    for (;row && rows && done<m && !qx_int_quantize(input+done*k,k,row);++done) {
+        if (iq2) qx_iq2_int_prepare(row,k,(qx_iq2_int_row *)rows+done);
+        else qx_k_int_prepare(type,row,k,(qx_k_int_row *)rows+done);
+    }
+    if (done==m) *rc=qx_dsp_int_rows(ctx,type,n,k,raw,stride,rows,m,y);
+    free(row);
+    free(rows);
+    return done==m;
+}
+
+static int hmx_matmul(qx_dsp_context *ctx,const qx_activation_panel *activations,unsigned type,unsigned n,
+                      const uint8_t *raw,unsigned stride,float *y) {
+    unsigned k=activations->k;
     auto *workers=qx_workers_for_matrix(ctx,type,activations->rows,n,k);
     if (workers) {
         bool packed=activations->prepacked && n%QX_WORKER_PANEL==0 && qx_expert_bank(ctx,k,0);
@@ -229,12 +225,30 @@ extern "C" int qx_dsp_compact_panel_matmul(qx_dsp_context *ctx,const qx_activati
     return 0;
 }
 
+extern "C" int qx_dsp_compact_panel_matmul(qx_dsp_context *ctx,const qx_activation_panel *activations,
+                                            unsigned type,unsigned n,const void *weights,float *y) {
+    if (!ctx || !activations || !activations->input || !activations->rows || activations->rows>32 || activations->k%256)
+        return AEE_EBADPARM;
+    unsigned k=activations->k;
+    unsigned stride=qx_dsp_row_bytes(type,k);
+    if (!stride || !n || n>248320 || !weights || !y) return AEE_EBADPARM;
+    auto *raw=(const uint8_t *)weights;
+    int rc=0;
+    if (qx_dsp_int_matmul(ctx,type,activations->rows,n,k,activations->input,raw,stride,y,&rc)) return rc;
+    return hmx_matmul(ctx,activations,type,n,raw,stride,y);
+}
+
 extern "C" int qx_dsp_compact_matmul(qx_dsp_context *ctx,unsigned type,unsigned m,unsigned n,unsigned k,
                                       const uint16_t *a,const void *weights,float *y) {
-    if (!weights || !y || !n || n>248320 || k%256 || !qx_dsp_row_bytes(type,k)) return AEE_EBADPARM;
+    unsigned stride=qx_dsp_row_bytes(type,k);
+    if (!weights || !y || !n || n>248320 || k%256 || !stride) return AEE_EBADPARM;
+    auto *raw=(const uint8_t *)weights;
+    /* The integer path reads the FP16 rows directly, so it runs before the HMX activation packing. */
+    int rc=0;
+    if (ctx && a && qx_dsp_int_matmul(ctx,type,m,n,k,a,raw,stride,y,&rc)) return rc;
     qx_activation_panel activations;
-    int rc=qx_dsp_prepare_panel(ctx,m,k,a,&activations);
-    return rc ? rc : qx_dsp_compact_panel_matmul(ctx,&activations,type,n,weights,y);
+    rc=qx_dsp_prepare_panel(ctx,m,k,a,&activations);
+    return rc ? rc : hmx_matmul(ctx,&activations,type,n,raw,stride,y);
 }
 
 extern "C" unsigned qx_dsp_row_bytes(unsigned type,unsigned cols) {
