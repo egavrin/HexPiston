@@ -11,6 +11,10 @@ typedef struct {
     float delta[GDN_TOKENS][GDN_WIDTH],out[GDN_TOKENS][GDN_WIDTH];
 } gdn_chunk_scratch;
 
+static void gdn_prepare(delta_cache *cache,const float *w,unsigned pos,unsigned count,token_row *rows) {
+    for (unsigned g=0; g<16; ++g) gdn_prepare_group(cache,w,pos,count,rows,g);
+}
+
 /* The chunk form follows MobiInfer e5ecac58707e3ba709070632a5fe7495dff0f381.
    Use a forward solve for the causal delta system and keep the state in FP32. */
 static void gdn_update_chunk(delta_cache *cache,const float *w,unsigned pos,token_row *first,

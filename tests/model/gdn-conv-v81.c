@@ -57,6 +57,10 @@ static void reset(void) {
     memcpy(rows,input,sizeof(rows));
 }
 
+static void block(float *qkv,ring state,unsigned p,const float *w) {
+    gdn_conv_block(qkv,state,p,w,0,CHANNELS);
+}
+
 static void advance(convolve kernel,unsigned pos,unsigned count,float chunk[][QKV]) {
     for (unsigned j=0;j<count;++j) kernel(chunk[j],history,(pos+j)%TAPS,weights);
 }
@@ -75,12 +79,12 @@ int main(int argc,char **argv) {
         memcpy(expected,rows,sizeof(rows));
         memcpy(expected_history,history,sizeof(history));
         reset();
-        advance(gdn_conv_block,pos,TOKENS,rows);
+        advance(block,pos,TOKENS,rows);
         int batch=memcmp(rows,expected,sizeof(rows));
         int state=memcmp(history,expected_history,sizeof(history));
         reset();
-        advance(gdn_conv_block,pos,2,rows);
-        advance(gdn_conv_block,pos+2,TOKENS-2,rows+2);
+        advance(block,pos,2,rows);
+        advance(block,pos+2,TOKENS-2,rows+2);
         int split=memcmp(rows,expected,sizeof(rows));
         int split_state=memcmp(history,expected_history,sizeof(history));
         for (unsigned j=TOKENS-TAPS;j<TOKENS;++j) {
@@ -92,7 +96,7 @@ int main(int argc,char **argv) {
     }
     convolve kernel;
     if (strcmp(argv[1],"baseline")==0) kernel=baseline;
-    else if (strcmp(argv[1],"block")==0) kernel=gdn_conv_block;
+    else if (strcmp(argv[1],"block")==0) kernel=block;
     else return 2;
     for (unsigned run=0;run<3;++run) {
         reset();

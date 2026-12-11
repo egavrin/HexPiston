@@ -8,6 +8,7 @@
 #include <string.h>
 #ifdef __hexagon__
 #include "kernel.h"
+#include "compact_workers.h"
 #include <qurt_memory.h>
 #pragma weak qurt_mem_cache_clean
 #else
@@ -642,25 +643,28 @@ static void hyper(graph *g,unsigned op,const float *w) {
 #include "gdn_conv.h"
 #endif
 
-static void gdn_prepare(delta_cache *cache,const float *w,unsigned pos,unsigned count,token_row *rows) {
+/* Value heads g and g+16 share Q/K head g. Convolve and normalize the 512 channels of that group, in causal row order. */
+static void gdn_prepare_group(delta_cache *cache,const float *w,unsigned pos,unsigned count,token_row *rows,unsigned g) {
+    static const unsigned spans[4]={0,2048,4096,6144};
     for (unsigned j=0; j<count; ++j) {
         token_row *r=rows+j;
         unsigned p=(pos+j)%4;
+        for (unsigned s=0; s<4; ++s) {
+            unsigned first=spans[s]+g*128;
 #if defined(__HEXAGON_ARCH__) && __HEXAGON_ARCH__ >= 81
-        gdn_conv_block(r->qkv,cache->conv,p,w);
+            gdn_conv_block(r->qkv,cache->conv,p,w,first,first+128);
 #else
-        for (unsigned c=0; c<8192; ++c) {
-            float current=r->qkv[c];
-            r->qkv[c]=qx_silu(w[c*4]*cache->conv[(p+1)%4][c]+w[c*4+1]*cache->conv[(p+2)%4][c]+
-                           w[c*4+2]*cache->conv[(p+3)%4][c]+w[c*4+3]*current);
-            cache->conv[p][c]=current;
-        }
+            for (unsigned c=first; c<first+128; ++c) {
+                float current=r->qkv[c];
+                r->qkv[c]=qx_silu(w[c*4]*cache->conv[(p+1)%4][c]+w[c*4+1]*cache->conv[(p+2)%4][c]+
+                               w[c*4+2]*cache->conv[(p+3)%4][c]+w[c*4+3]*current);
+                cache->conv[p][c]=current;
+            }
 #endif
-        for (unsigned h=0; h<16; ++h) {
-            float *q=r->qkv+h*128, *k=q+2048;
-            float qs=1.0f/sqrtf((dot(q,q,128)+1e-6f)*128), ks=1.0f/sqrtf(dot(k,k,128)+1e-6f);
-            for (unsigned d=0; d<128; ++d) { q[d]*=qs; k[d]*=ks; }
         }
+        float *q=r->qkv+g*128, *k=q+2048;
+        float qs=1.0f/sqrtf((dot(q,q,128)+1e-6f)*128), ks=1.0f/sqrtf(dot(k,k,128)+1e-6f);
+        for (unsigned d=0; d<128; ++d) { q[d]*=qs; k[d]*=ks; }
     }
 }
 
@@ -673,32 +677,46 @@ static void gdn_gate(float *out,const float *norm,const float *z) {
     for (unsigned d=0;d<128;++d) out[d]*=qx_sigmoid(z[d]);
 }
 
-static void gdn_update(delta_cache *cache,const float *w,unsigned pos,unsigned count,token_row *rows) {
-    const float *a=w+8192*4, *dt=a+32, *norm=dt+32;
-    gdn_prepare(cache,w,pos,count,rows);
-    /* Each head owns an independent 64 KiB state. Advance its tokens in causal order. */
-    for (unsigned h=0; h<32; ++h) {
-        for (unsigned j=0; j<count; ++j) {
-            token_row *r=rows+j;
-            float *q=r->qkv+(h%16)*128, *k=q+2048, *v=r->qkv+4096+h*128;
+typedef struct { delta_cache *cache; const float *w; unsigned pos,count; token_row *rows; } gdn_job;
+
+/* Each Q/K group owns its channels and two independent 64 KiB head states, so the groups run on any worker. */
+static void gdn_update_job(void *arg,unsigned index,unsigned workers) {
+    const gdn_job *job=arg;
+    const float *a=job->w+8192*4, *dt=a+32, *norm=dt+32;
+    for (unsigned g=index; g<16; g+=workers) {
+        gdn_prepare_group(job->cache,job->w,job->pos,job->count,job->rows,g);
+        for (unsigned h=g; h<32; h+=16) for (unsigned j=0; j<job->count; ++j) {
+            token_row *r=job->rows+j;
+            float *q=r->qkv+g*128, *k=q+2048, *v=r->qkv+4096+h*128;
             float *z=v+4096, *out=r->core+h*128;
             float alpha=r->ba[32+h]+dt[h], beta=qx_sigmoid(r->ba[h]);
             float decay=gdn_decay(a[h],alpha);
 #ifdef QG_GDN_HVX
-            gdn_recurrence_hvx(cache->memory[h],q,k,v,beta,decay,out);
+            gdn_recurrence_hvx(job->cache->memory[h],q,k,v,beta,decay,out);
 #else
             float delta[128]={0};
             for (unsigned i=0; i<128; ++i) for (unsigned d=0; d<128; ++d) {
-                float *s=&cache->memory[h][i][d]; *s*=decay; delta[d]+=k[i]*(*s);
+                float *s=&job->cache->memory[h][i][d]; *s*=decay; delta[d]+=k[i]*(*s);
             }
             for (unsigned d=0; d<128; ++d) { delta[d]=(v[d]-delta[d])*beta; out[d]=0; }
             for (unsigned i=0; i<128; ++i) for (unsigned d=0; d<128; ++d) {
-                float *s=&cache->memory[h][i][d]; *s+=k[i]*delta[d]; out[d]+=q[i]*(*s);
+                float *s=&job->cache->memory[h][i][d]; *s+=k[i]*delta[d]; out[d]+=q[i]*(*s);
             }
 #endif
             gdn_gate(out,norm,z);
         }
     }
+}
+
+/* Without a context (host fixtures), the step runs on the calling thread. */
+static void gdn_update(qx_dsp_context *ctx,delta_cache *cache,const float *w,unsigned pos,unsigned count,token_row *rows) {
+    gdn_job job={cache,w,pos,count,rows};
+#ifdef __hexagon__
+    if (ctx) { qx_workers_run(ctx,gdn_update_job,&job); return; }
+#else
+    (void)ctx;
+#endif
+    gdn_update_job(&job,0,1);
 }
 
 #ifdef QG_GDN_CHUNK
@@ -716,18 +734,18 @@ static int gdn_pair(qx_dsp_context *ctx,graph *g,unsigned layer,const float *w) 
         unsigned workspace=qx_dsp_workspace_bytes(ctx);
         if (workspace>g->peak_vtcm) g->peak_vtcm=workspace;
     } else {
-        gdn_update(g->delta[layer],w,g->pos,QG_CHUNK,g->rows);
-        gdn_update(g->delta[layer],w,g->pos+QG_CHUNK,QG_CHUNK,s->pair_rows);
+        gdn_update(ctx,g->delta[layer],w,g->pos,QG_CHUNK,g->rows);
+        gdn_update(ctx,g->delta[layer],w,g->pos+QG_CHUNK,QG_CHUNK,s->pair_rows);
     }
     record_peak(g,0);
     return 0;
 }
 #endif
 
-static int gdn(graph *g,unsigned layer,const float *w) {
+static int gdn(qx_dsp_context *ctx,graph *g,unsigned layer,const float *w) {
     if (prepare_cache(g,layer)) return -2;
     record_peak(g,0);
-    gdn_update(g->delta[layer],w,g->pos,g->count,g->rows);
+    gdn_update(ctx,g->delta[layer],w,g->pos,g->count,g->rows);
     return 0;
 }
 
@@ -1182,7 +1200,7 @@ static int command_impl(qx_dsp_context *ctx,void **state,uint32_t op,const void 
         uint64_t memory[]={retained(g),g->peak}; memcpy(output,memory,sizeof(memory)); return 0;
     }
     if ((op>=QG_MTP_ENABLE && op<=QG_VERIFY_REWIND) || op==QG_VERIFY_PREFIX_COMMIT)
-        return mtp_command(g,op,&p,data,bytes,no);
+        return mtp_command(ctx,g,op,&p,data,bytes,no);
     if (op==QG_FIXED_WINDOW) return no==sizeof(uint32_t)?fixed_window(ctx,g,p,data,bytes,output):-1;
     if (op==QG_BEGIN) return no ? -1 : begin(g,&p,data,bytes);
     if (!g->active && op!=QG_COMPACT_DROP && op!=QG_COMPACT_UPLOAD) return -1;
@@ -1266,7 +1284,7 @@ static int command_impl(qx_dsp_context *ctx,void **state,uint32_t op,const void 
             return rc;
         }
 #endif
-        { int rc=op==QG_QSA ? qsa(g,p.layer,w) : gdn(g,p.layer,w); if (!rc) g->indexed[p.layer]+=g->count; return rc; }
+        { int rc=op==QG_QSA ? qsa(g,p.layer,w) : gdn(ctx,g,p.layer,w); if (!rc) g->indexed[p.layer]+=g->count; return rc; }
     case QG_PLE_ROWS:
         if (bytes || no!=g->count*16*4) return -1;
         ple_rows(g,output); return 0;

@@ -52,7 +52,7 @@ static int mtp_prefix_available(const graph *g) {
     return 1;
 }
 
-static void mtp_prefix_commit(graph *g,unsigned used) {
+static void mtp_prefix_commit(qx_dsp_context *ctx,graph *g,unsigned used) {
     mtp_state *s=g->mtp;
     unsigned base=s->mark_pos;
     for (unsigned l=0;l<40;++l) {
@@ -66,7 +66,7 @@ static void mtp_prefix_commit(graph *g,unsigned used) {
                 memcpy(g->rows[j].qkv,saved->row[j].qkv,sizeof(saved->row[j].qkv));
                 memcpy(g->rows[j].ba,saved->row[j].ba,sizeof(saved->row[j].ba));
             }
-            gdn_update(g->delta[l],(const float *)g->bank[saved->slot].data,base,used,g->rows);
+            gdn_update(ctx,g->delta[l],(const float *)g->bank[saved->slot].data,base,used,g->rows);
         }
         g->indexed[l]=base+used;
     }
@@ -82,7 +82,7 @@ static void mtp_prefix_commit(graph *g,unsigned used) {
     g->logit_rows=0;
 }
 
-static int mtp_command(graph *g,unsigned op,const qg_request *p,const uint8_t *raw,size_t bytes,size_t no) {
+static int mtp_command(qx_dsp_context *ctx,graph *g,unsigned op,const qg_request *p,const uint8_t *raw,size_t bytes,size_t no) {
     if (g->running || g->slab || no || (op!=QG_MTP_CELL && bytes)) return -1;
     mtp_state *s=g->mtp;
     if (op==QG_MTP_ENABLE) {
@@ -150,7 +150,7 @@ static int mtp_command(graph *g,unsigned op,const qg_request *p,const uint8_t *r
         for (unsigned j=1;j<p->rows;++j)
             if (g->rows[j].token!=s->picks[j-1]) return -1;
         /* Resident verification blocks bank changes until this transaction ends. */
-        mtp_prefix_commit(g,p->rows);
+        mtp_prefix_commit(ctx,g,p->rows);
     } else if (op==QG_VERIFY_REWIND) {
         if (s->resident_verified) s->replay_limit=s->verifying-1;
         g->pos=s->mark_pos;memcpy(g->previous,s->previous,sizeof(g->previous));

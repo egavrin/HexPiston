@@ -2,13 +2,14 @@
 #define QX_GDN_CONV_H
 #include "activation.h"
 
-/* Schedule four independent tap chains before calling expf in the SiLU pass. */
+/* Schedule four independent tap chains before calling expf in the SiLU pass.
+   Convolve channels first to end. Both are multiples of 32. */
 __attribute__((noinline))
 static void gdn_conv_block(float *restrict qkv,float history[4][8192],unsigned p,
-                           const float *restrict w) {
+                           const float *restrict w,unsigned first,unsigned end) {
     float *restrict next=history[p];
     const float *restrict h0=history[(p+1)%4], *restrict h1=history[(p+2)%4], *restrict h2=history[(p+3)%4];
-    for (unsigned block=0;block<8192;block+=32) {
+    for (unsigned block=first;block<end;block+=32) {
         #pragma clang loop unroll_count(4)
         for (unsigned c=block;c<block+32;++c) {
             float current=qkv[c];

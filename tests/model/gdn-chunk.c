@@ -1,4 +1,5 @@
-/* Exercise chunk boundaries, packed HMX operands, and a loaded FP32 state. */
+/* Exercise chunk boundaries, packed HMX operands, a loaded FP32 state, and the worker split of a decode step.
+   Run on the host: clang -std=gnu11 -O2 -Iinclude -Ihx tests/model/gdn-chunk.c -lm. */
 #include <assert.h>
 #include <stdio.h>
 #include <string.h>
@@ -93,13 +94,13 @@ static void check(unsigned rows,unsigned pos,int zero) {
     for (unsigned start=0;start<rows;) {
         unsigned n=rows-start>=64?64:rows-start;
         for (unsigned j=0;j<n;j+=32)
-            gdn_update(&reference,w,pos+start+j,n-j>32?32:n-j,a+start+j);
+            gdn_update(NULL,&reference,w,pos+start+j,n-j>32?32:n-j,a+start+j);
         if (n==64) {
             ++chunks;
             gdn_update_chunk(&actual,w,pos+start,b+start,b+start+32,&scratch,&ctx);
         } else {
             for (unsigned j=0;j<n;j+=32)
-                gdn_update(&actual,w,pos+start+j,n-j>32?32:n-j,b+start+j);
+                gdn_update(NULL,&actual,w,pos+start+j,n-j>32?32:n-j,b+start+j);
         }
         assert(memcmp(reference.conv,actual.conv,sizeof(actual.conv))==0);
         for (unsigned j=0;j<n;++j) {
@@ -413,7 +414,80 @@ static void check_qsa_schedule(unsigned base,unsigned rows) {
     printf("qsa base=%u rows=%u paired and single CORE, KV, index, tail, and route counts match\n",base,rows);
 }
 
+/* The single-thread decode step before the worker split: conv and norm for all rows, then each head in causal order. */
+static void serial_update(delta_cache *cache,const float *w,unsigned pos,unsigned count,token_row *rows) {
+    const float *a=w+8192*4,*dt=a+32,*norm=dt+32;
+    for (unsigned j=0;j<count;++j) {
+        token_row *r=rows+j;
+        unsigned p=(pos+j)%4;
+        for (unsigned c=0;c<8192;++c) {
+            float current=r->qkv[c];
+            r->qkv[c]=qx_silu(w[c*4]*cache->conv[(p+1)%4][c]+w[c*4+1]*cache->conv[(p+2)%4][c]+
+                              w[c*4+2]*cache->conv[(p+3)%4][c]+w[c*4+3]*current);
+            cache->conv[p][c]=current;
+        }
+        for (unsigned h=0;h<16;++h) {
+            float *q=r->qkv+h*128,*k=q+2048;
+            float qs=1.0f/sqrtf((dot(q,q,128)+1e-6f)*128),ks=1.0f/sqrtf(dot(k,k,128)+1e-6f);
+            for (unsigned d=0;d<128;++d) { q[d]*=qs; k[d]*=ks; }
+        }
+    }
+    for (unsigned h=0;h<32;++h) for (unsigned j=0;j<count;++j) {
+        token_row *r=rows+j;
+        float *q=r->qkv+(h%16)*128,*k=q+2048,*v=r->qkv+4096+h*128,*z=v+4096,*out=r->core+h*128;
+        float beta=qx_sigmoid(r->ba[h]),decay=gdn_decay(a[h],r->ba[32+h]+dt[h]);
+        float delta[128]={0};
+        for (unsigned i=0;i<128;++i) for (unsigned d=0;d<128;++d) {
+            float *s=&cache->memory[h][i][d]; *s*=decay; delta[d]+=k[i]*(*s);
+        }
+        for (unsigned d=0;d<128;++d) { delta[d]=(v[d]-delta[d])*beta; out[d]=0; }
+        for (unsigned i=0;i<128;++i) for (unsigned d=0;d<128;++d) {
+            float *s=&cache->memory[h][i][d]; *s+=k[i]*delta[d]; out[d]+=q[i]*(*s);
+        }
+        gdn_gate(out,norm,z);
+    }
+}
+
+/* Each worker count, with the workers run in reverse order, must give the serial bits for the state, ring, and rows. */
+static void check_workers(unsigned rows,unsigned pos) {
+    static token_row input[5],want[5],got[5];
+    static delta_cache initial,reference,actual;
+    static float w[8192*4+32+32+128];
+    assert(rows<=5);
+    for (unsigned j=0;j<rows;++j) {
+        for (unsigned c=0;c<12288;++c) input[j].qkv[c]=sample(2);
+        for (unsigned h=0;h<64;++h) input[j].ba[h]=sample(8);
+    }
+    for (unsigned i=0;i<8192*4;++i) w[i]=sample(0.7f);
+    for (unsigned h=0;h<32;++h) {
+        w[8192*4+h]=-ldexpf(1.0f,(int)(h%10)-8);
+        w[8192*4+32+h]=sample(0.7f);
+        for (unsigned i=0;i<128;++i) for (unsigned d=0;d<128;++d) initial.memory[h][i][d]=sample(0.08f);
+    }
+    for (unsigned i=0;i<128;++i) w[8192*4+64+i]=0.5f+sample(0.25f);
+    for (unsigned j=0;j<4;++j) for (unsigned c=0;c<8192;++c) initial.conv[j][c]=sample(2);
+    reference=initial;
+    memcpy(want,input,rows*sizeof(*input));
+    serial_update(&reference,w,pos,rows,want);
+    static const unsigned counts[]={1,3,8,16};
+    for (unsigned c=0;c<sizeof(counts)/sizeof(*counts);++c) {
+        actual=initial;
+        memcpy(got,input,rows*sizeof(*input));
+        gdn_job job={&actual,w,pos,rows,got};
+        for (unsigned i=counts[c];i>0;--i) gdn_update_job(&job,i-1,counts[c]);
+        assert(!memcmp(&actual,&reference,sizeof(actual)));
+        assert(!memcmp(got,want,rows*sizeof(*got)));
+    }
+    actual=initial;
+    memcpy(got,input,rows*sizeof(*input));
+    gdn_update(NULL,&actual,w,pos,rows,got);
+    assert(!memcmp(&actual,&reference,sizeof(actual)) && !memcmp(got,want,rows*sizeof(*got)));
+    printf("workers rows=%u pos=%u counts=1,3,8,16 state, ring, and rows match the serial step\n",rows,pos);
+}
+
 int main(void) {
+    check_workers(1,0);
+    check_workers(5,13);
     check(63,0,0);
     check(64,0,0);
     check(65,13,0);
