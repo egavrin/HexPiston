@@ -93,7 +93,7 @@ The full build uses ARM64 Android API 31 and cDSP v81. It fixes context at 4,096
 
 After prefill installs the resident cDSP plan, the plan verifies two or three rows with the full Q8_0 head. If verification accepts only a prefix, the plan replays that prefix. If the output or context limit leaves one row, the runtime uses ordinary decode.
 
-Place the four files and the expert pack in `/data/local/tmp/qwen4-hexagon-weights/`. Use `qx-run` and its DSP module from the same build. Before timing, run `qx-run verify` to check the pinned hashes. Opening the pack also verifies them.
+Place the three Q2_K shards and the MTP file in `/data/local/tmp/qwen4-hexagon-weights/`. `qx-pack build` verifies their pinned hashes and writes one device pack (format v4). `qx-run` reads only the pack and the tokenizer. Use `qx-run`, `qx-pack` and the DSP module from the same build.
 
 ```sh
 adir=/data/local/tmp/qwen4-hexagon-runtime
@@ -102,20 +102,18 @@ adb -t "$ANDROID_TRANSPORT_ID" push build/android-full/qx-run build/android-full
     tokenizer/assets/tiktoken.model "$adir/"
 adb -t "$ANDROID_TRANSPORT_ID" shell 'cd /data/local/tmp/qwen4-hexagon-runtime && chmod 700 qx-run qx-pack &&
     w=/data/local/tmp/qwen4-hexagon-weights && s="$w/Qwen4-35B-A3B-Q2_K" &&
-    files="$s-00001-of-00003.gguf $s-00002-of-00003.gguf $s-00003-of-00003.gguf $w/mtp-Qwen4-35B-A3B-Q4_0.gguf" &&
-    pack="$w/Qwen4-35B-A3B-tiled-experts-v3.qxpack" &&
-    ./qx-run verify $files > verified-shards.log &&
-    ADSP_LIBRARY_PATH=$PWD QX_EXPERT_PACK="$pack" \
-        ./qx-run generate $files tiktoken.model 4096 32 8 "The capital of France is"'
+    pack="$w/Qwen4-35B-A3B-device-v4.qxpack" &&
+    ./qx-pack build $s-00001-of-00003.gguf $s-00002-of-00003.gguf $s-00003-of-00003.gguf $w/mtp-Qwen4-35B-A3B-Q4_0.gguf $pack &&
+    ADSP_LIBRARY_PATH=$PWD ./qx-run generate $pack tiktoken.model 4096 32 8 "The capital of France is"'
 ```
 
-The final arguments specify the required context and panel values, maximum new tokens, and raw prompt text. Normal generation stops at either end-of-sequence (EOS) token. The benchmark reports `mode=fixed-count-benchmark` and `mtp_width=2`. It includes EOS IDs and continues through them. The first prediction follows prefill.
+The final arguments specify the required context and panel values, maximum new tokens, and raw prompt text. Normal generation stops at either end-of-sequence (EOS) token. The benchmark includes EOS IDs and continues through them. The first prediction follows prefill.
 
 ```text
-QX_EXPERT_PACK=VERIFIED_PACK qx-run benchmark SHARD1 SHARD2 SHARD3 MTP TIKTOKEN_MODEL 4096 32 33 RAW_TEXT
+qx-run benchmark PACK TIKTOKEN_MODEL 4096 32 33 RAW_TEXT
 ```
 
-`qx-pack build Q2K_SHARD1 Q2K_SHARD2 Q2K_SHARD3 EXPERT_PACK` verifies the three shard pins and writes lossless expert records from them. Pack format v3 stores the routed Q2_K and Q4_K projections as 32-row tiles (`include/qx_k_panel.h`). A tile holds the same bytes as the 32 GGUF blocks in the order that the integer kernel reads. Open rejects a v2 pack, so build a new pack after an update. The pack is 13,219,926,016 bytes. Its header keeps the pin of the trunk that wrote the shared records of the released pack. The runtime does not read the shared records: it reads the shared expert from the shards. `qx-pack check` takes the same arguments and compares the 10,240 routed records with the shards.
+The pack holds all 912 tensors in set order with one SHA-256 integrity record. Routed Q2_K and Q4_K projections and the Q8_0 shared expert keep their source values as 32-row tiles (`include/qx_k_panel.h`). The other Q8_0 projections become Q4_K tiles and the head becomes Q5_K, so the text can differ from the source GGUF set. Open rejects a pack older than v4. `qx-pack check` compares a pack with a fresh conversion of the sources.
 
 ### Fixed weight windows
 

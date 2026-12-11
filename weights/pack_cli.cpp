@@ -9,11 +9,10 @@
 // qx-pack is the one offline converter: the pinned Q2_K split set and its MTP file in, one device pack out.
 int main(int argc,char **argv) {
     const char *verb=argc==7?argv[1]:"";
-    bool build=!strcmp(verb,"build"), lossy=!strcmp(verb,"build-q4k"), check=!strcmp(verb,"check");
-    if (!build && !lossy && !check) {
-        fputs("Usage: qx-pack build|build-q4k|check SHARD1 SHARD2 SHARD3 MTP PACK\n"
-              "  build      lossless pack: source values in kernel layouts\n"
-              "  build-q4k  4.5-bit pack: Q8_0 matrices as Q4_K tiles and a Q5_K head\n"
+    bool build=!strcmp(verb,"build"), check=!strcmp(verb,"check");
+    if (!build && !check) {
+        fputs("Usage: qx-pack build|check SHARD1 SHARD2 SHARD3 MTP PACK\n"
+              "  build      device pack: Q8_0 matrices as Q4_K tiles and a Q5_K head\n"
               "  check      compare a pack with a fresh conversion of the sources\n",stderr);
         return 2;
     }
@@ -37,7 +36,7 @@ int main(int argc,char **argv) {
             auto variant=!strcmp(qx_pack_variant(opened),"dense-q4k")?qxp_variant::dense_q4k:qxp_variant::lossless;
             qxp_check(raw,opened,qxp_layout(raw,variant));
             puts("PASS every pack byte matches a fresh conversion of the verified sources");
-        } else qxp_write(raw,lossy?qxp_variant::dense_q4k:qxp_variant::lossless,path);
+        } else qxp_write(raw,qxp_variant::dense_q4k,path);
     } catch (const std::exception &e) {
         fprintf(stderr,"%s\n",e.what());
         return 1;
