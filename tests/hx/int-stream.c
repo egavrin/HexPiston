@@ -45,6 +45,23 @@ int qx_dma_wait(qx_dma *d,unsigned timeout_us) {
     return 0;
 }
 
+/* An extended record is EXTENDED_VA..+EXPERT_BYTES. The stub moves it from tiled[], which the CPU path never reads. */
+#define EXTENDED_VA (UINT64_C(1)<<36)
+static uint8_t *extended_bytes;
+static unsigned start64_failure;
+int qx_dma_start64(qx_dma *d,uint64_t source,void *vtcm,size_t grant_bytes,size_t vtcm_offset,size_t length) {
+    assert(!d->active && length && length%128==0 && source%128==0 && vtcm_offset+length<=grant_bytes);
+    assert(source>=EXTENDED_VA && source+length<=EXTENDED_VA+1277952);
+    uint8_t *dst=(uint8_t *)vtcm+vtcm_offset;
+    assert(!((uintptr_t)dst%128));
+    if (++starts==start64_failure) return AEE_EBADPARM;
+    d->source=(uint32_t)(uintptr_t)(extended_bytes+(source-EXTENDED_VA));
+    d->destination=(uint32_t)(uintptr_t)dst;
+    d->control=(uint32_t)length;
+    d->active=1;
+    return 0;
+}
+
 /* Weights end where a guard region starts, so a DMA past the last row fails the stub check. */
 enum { PANELS=11, WORKERS=2, MAX_K=512, GUARD=256, ROWS=37, EXPERT_BYTES=1277952 };
 static uint8_t source[EXPERT_BYTES+128+GUARD] __attribute__((aligned(128)));
@@ -331,6 +348,69 @@ static void check_expert(unsigned m,unsigned skew) {
     dma[0].active=dma[1].active=0;
 }
 
+/* The same record as tiles at an extended address takes DMA only and equals the pointer path, bit for bit.
+   A failed start or wait fails the call: no unit falls back to a CPU read. */
+static uint8_t tiled[EXPERT_BYTES] __attribute__((aligned(4096)));
+static int extended_expert(unsigned m,float *y,qx_dma *expert_dma,const uint32_t types[3]) {
+    qx_dsp_context ctx={0};
+    ctx.stream_dma=dma;
+    ctx.expert_dma=expert_dma;
+    ctx.stream_rows=counters;
+    memset(counters,0,sizeof(counters));
+    starts=waits=0;
+    memset(vtcm,0xff,sizeof(vtcm));
+    int rc=qx_dsp_extended_expert(&ctx,m,input,EXTENDED_VA,EXPERT_BYTES,types,y);
+    int released=qx_dsp_release(&ctx);
+    assert(!ctx.extended);
+    return rc?rc:released;
+}
+static void check_extended(unsigned m) {
+    static const uint32_t types[3]={QX_TYPE_Q2_K_TILED,QX_TYPE_Q2_K_TILED,QX_TYPE_Q4_K_TILED};
+    static uint8_t gguf[EXPERT_BYTES] __attribute__((aligned(128)));
+    static qx_dma copy_dma;
+    const size_t gate=512*672;
+    uint32_t state=9+m;
+    fill_rows(10,2048,gguf,1024,&state);
+    fill_rows(12,512,gguf+2*gate,2048,&state);
+    qx_k_tile_rows(10,1024,2048,tiled,gguf,1);
+    qx_k_tile_rows(12,2048,512,tiled+2*gate,gguf+2*gate,1);
+    int_inputs(&state,2048,input);
+    extended_bytes=tiled;
+    source_begin=tiled; source_end=tiled+EXPERT_BYTES;
+    ring_begin=vtcm+(2u<<20); ring_end=vtcm+VTCM_BYTES;
+
+    qx_dsp_context ctx={0};
+    ctx.stream_dma=dma;
+    ctx.stream_rows=counters;
+    memset(counters,0,sizeof(counters));
+    assert(!qx_dsp_compact_expert(&ctx,m,input,tiled,types,reference));
+    assert(!qx_dsp_release(&ctx));
+
+    assert(!extended_expert(m,streamed,NULL,types));
+    assert(!memcmp(reference,streamed,m*2048*sizeof(float)));
+    assert(counters[2]==3072 && !counters[3] && starts==16 && waits==16);
+
+    start64_failure=6;
+    assert(extended_expert(m,streamed,NULL,types)==AEE_EFAILED && !counters[3]);
+    start64_failure=0;
+    wait_failure=3;
+    assert(extended_expert(m,streamed,NULL,types)==AEE_EFAILED && !counters[3] && !dma[0].active && !dma[1].active);
+    wait_failure=0;
+    /* An unaligned record never reaches the kernels. */
+    qx_dsp_context bad={0};
+    assert(qx_dsp_extended_expert(&bad,m,input,EXTENDED_VA+64,EXPERT_BYTES,types,streamed)==AEE_EBADPARM);
+
+    /* A record that the integer path declines (here an untiled type) goes to the heap through VTCM, then takes the pointer path. */
+    static const uint32_t untiled[3]={10,10,12};
+    source_begin=gguf; source_end=gguf+EXPERT_BYTES;
+    assert(!expert(m,gguf,reference,1));
+    /* The heap copy is the source of the pointer path. */
+    source_begin=NULL; source_end=(const uint8_t *)UINTPTR_MAX;
+    extended_bytes=gguf;
+    assert(!extended_expert(m,streamed,&copy_dma,untiled));
+    assert(!memcmp(reference,streamed,m*2048*sizeof(float)) && !copy_dma.active);
+}
+
 /* The head pick equals a scalar scan of the window logits: the first row with the largest value. */
 static void check_pick(void) {
     static float logits[512] __attribute__((aligned(128)));
@@ -409,5 +489,9 @@ int main(void) {
     check_expert(3,77);
     check_expert(6,5);
     puts("PASS routed Q2_K and Q4_K expert streamed through VTCM equals DDR reads, with start and wait failures");
+    check_extended(1);
+    check_extended(3);
+    check_extended(6);
+    puts("PASS extended expert by 40-bit DMA equals the pointer path, fails on a DMA failure, copies a declined record");
     return 0;
 }

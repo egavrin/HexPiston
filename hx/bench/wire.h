@@ -7,7 +7,7 @@
 enum { QB_EMPTY=160, QB_COPY, QB_DDR, QB_VTCM, QB_DECODE, QB_FP16, QB_PACKED, QB_HVX, QB_DDR_FLUSH,
        QB_DIAG_MEMCPY, QB_DIAG_WORD, QB_DIAG_WORD_FLUSH, QB_MAP_READ, QB_MAP_OWNED, QB_DMA, QB_PROD_SERIAL, QB_PROD_WORKERS, QB_DENSE_DIRECT, QB_DENSE_HVX, QB_EXPERT_REFERENCE, QB_EXPERT_PIPELINE,
        QB_DENSE64_REFERENCE, QB_DENSE64, QB_POISON_REFERENCE, QB_POISON_CANDIDATE, QB_EXPERT_AUTO,
-       QB_EXPERT_WIDE_REFERENCE, QB_EXPERT_WIDE, QB_EXPERT_WIDE_FALLBACK, QB_DENSE64_PAIR, QB_KERNEL_RATE, QB_END };
+       QB_EXPERT_WIDE_REFERENCE, QB_EXPERT_WIDE, QB_EXPERT_WIDE_FALLBACK, QB_DENSE64_PAIR, QB_KERNEL_RATE, QB_DMA64, QB_END };
 static inline int qb_valid_opcode(unsigned op) { return op>=QB_EMPTY && op<QB_END; }
 enum { QB_DMA_BYTES=2u<<20 };
 typedef struct { uint32_t tile,buffers,seed; } qb_dma_request;
@@ -15,6 +15,14 @@ typedef struct {
     uint64_t pipeline_us,wait_us,transfer_us,checksum;
     uint32_t stage,status,grant,checked_words,engine_status,retained,release_status;
 } qb_dma_result;
+/* QB_DMA64 maps an FD in the extended DSP address space and moves windows of it to VTCM with 40-bit descriptors. */
+enum { QB_D64_MAP=1, QB_D64_VERIFY, QB_D64_HASH, QB_D64_RATE, QB_D64_RATE32, QB_D64_UNMAP };
+typedef struct { int32_t fd; uint32_t mode,workers,chunk,seed,reps; uint64_t bytes,offset,length; } qb_dma64_request;
+typedef struct {
+    uint64_t va,us,map_us,hash;
+    uint32_t status,stage,bad_word,observed,words,engine_status,retained,mappings,ran;
+} qb_dma64_result;
+static inline uint64_t qb_d64_mix(uint32_t word,uint64_t index) { return (uint64_t)(word^(uint32_t)(index*2654435761u))*((index|1)&0xffff); }
 typedef struct { uint32_t type, m, n, k; } qb_shape;
 /* QB_KERNEL_RATE runs one integer kernel on synthetic weights: a DDR-sized buffer once, or an L2-sized slice many times. */
 enum { QB_RATE_HEAD, QB_RATE_DENSE, QB_RATE_Q2K, QB_RATE_Q4K, QB_RATE_Q2K_TILED, QB_RATE_Q4K_TILED, QB_RATE_KERNELS };

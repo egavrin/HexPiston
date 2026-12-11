@@ -87,6 +87,23 @@ int qx_hmx_bank_open(qx_hmx *s,uint32_t capacity,qx_hmx_bank **out) {
     return 0;
 }
 
+int qx_hmx_extended_alloc(qx_hmx *s,uint32_t bytes,void **base,int32_t *fd) {
+    if (!s || !bytes || bytes>INT32_MAX || !base || !fd) return EINVAL;
+    void *p=rpcmem_alloc(RPCMEM_HEAP_ID_SYSTEM,RPCMEM_DEFAULT_FLAGS,(int)bytes);
+    if (!p) return ENOMEM;
+    int f=rpcmem_to_fd(p);
+    int rc=f<0?ENODEV:fastrpc_mmap(CDSP_DOMAIN_ID,f,p,0,bytes,FASTRPC_MAP_FD_DELAYED_EXTENDED);
+    if (rc) { rpcmem_free(p); return rc; }
+    *base=p; *fd=f;
+    return 0;
+}
+int qx_hmx_extended_free(void *base,int32_t fd,uint32_t bytes) {
+    if (!base) return 0;
+    int rc=fastrpc_munmap(CDSP_DOMAIN_ID,fd,base,bytes);
+    if (!rc) rpcmem_free(base); // A failed unmap keeps the buffer until process teardown.
+    return rc;
+}
+
 int qx_hmx_bank_begin(qx_hmx_bank *bank,void **payload) {
     if (!bank || !payload || bank->closing || bank->writing) return EINVAL;
     if (bank->generation==UINT64_MAX) return EOVERFLOW;

@@ -17,6 +17,7 @@ using Clock=std::chrono::steady_clock;
 int qb_storage(const char *,const char *);
 int qb_map(qx_hmx *,bool);
 int qb_pool(qx_hmx *,unsigned bank_mib,unsigned target_mib);
+int qb_dma64(qx_hmx *,const char *pack);
 
 extern "C" int qb_mapped_slots(qx_hmx *,uint8_t **,uint8_t **);
 extern "C" int qb_mapped_run(qx_hmx *,unsigned,size_t,size_t);
@@ -545,6 +546,7 @@ int main(int argc,char **argv) {
         }
     }
     bool dma=argc==2 && !strcmp(argv[1],"dma");
+    bool dma64=argc==3 && !strcmp(argv[1],"dma64");
     bool calibrate=argc==2 && !strcmp(argv[1],"calibrate");
     bool owned=argc==2 && !strcmp(argv[1],"map-owned");
     bool map=owned || (argc==2 && !strcmp(argv[1],"map"));
@@ -553,12 +555,12 @@ int main(int argc,char **argv) {
     bool memory=calibrate || (argc==2 && !strcmp(argv[1],"memory"));
     bool panel=(argc==3 || argc==4) && !strcmp(argv[1],"quant");
     bool head=(argc==3 || argc==4) && !strcmp(argv[1],"head");
-    if (!expert_pipeline && !expert_wide && !dense && !production_workers && !parallel_ddr && !rate && !parallel_expert && !pool && !dma && !map && !diagnosis && !rpc && !memory && !panel && !head) {
-        std::fprintf(stderr,"Usage: qx-bench expert-pipeline TRUNK [CAPTURE] | expert-wide TRUNK CAPTURE [EXPERT M [OFFSET]] | dense-hvx TRUNK TENSOR 1 N | dense TRUNK TENSOR M N | dense64 TRUNK TENSOR {M|sweep} N | production-workers TRUNK | hvx-ddr | kernel-rate | hvx-expert TRUNK | dma | calibrate | rpc | rpc-diagnose | memory | map | map-owned | map-pool BANK_MIB [TARGET_MIB] | storage TRUNK PLE | quant TRUNK [REPEATS] | head TRUNK [REPEATS]\n");
+    if (!expert_pipeline && !expert_wide && !dense && !production_workers && !parallel_ddr && !rate && !parallel_expert && !pool && !dma && !dma64 && !map && !diagnosis && !rpc && !memory && !panel && !head) {
+        std::fprintf(stderr,"Usage: qx-bench expert-pipeline TRUNK [CAPTURE] | expert-wide TRUNK CAPTURE [EXPERT M [OFFSET]] | dense-hvx TRUNK TENSOR 1 N | dense TRUNK TENSOR M N | dense64 TRUNK TENSOR {M|sweep} N | production-workers TRUNK | hvx-ddr | kernel-rate | hvx-expert TRUNK | dma | dma64 PACK | calibrate | rpc | rpc-diagnose | memory | map | map-owned | map-pool BANK_MIB [TARGET_MIB] | storage TRUNK PLE | quant TRUNK [REPEATS] | head TRUNK [REPEATS]\n");
         return 2;
     }
     unsigned repeats=panel?5:1;
-    if (!pool && !expert_pipeline && !expert_wide && argc==4) {
+    if (!pool && !dma64 && !expert_pipeline && !expert_wide && argc==4) {
         char *end=nullptr;
         long count=std::strtol(argv[3],&end,10);
         if (*end || count<1 || count>64) { std::fprintf(stderr,"REPEATS must be 1 through 64\n"); return 2; }
@@ -573,6 +575,7 @@ int main(int argc,char **argv) {
     if (!rc && parallel_expert) rc=parallel_expert_sweep(session,argv[2]);
     if (!rc && pool) rc=qb_pool(session,bank_mib,target_mib);
     if (!rc && dma) rc=dma_sweep(session);
+    if (!rc && dma64) rc=qb_dma64(session,argv[2]);
     if (!rc && map) rc=qb_map(session,owned);
     if (!rc && diagnosis) rc=diagnose_echo(session);
     if (!rc && (rpc || memory)) {

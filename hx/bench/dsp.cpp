@@ -332,6 +332,7 @@ int memory(unsigned op,qb_memory q,qb_result *r) {
 }
 
 extern "C" int qb_dma_probe(const void *,size_t,void *,size_t);
+extern "C" int qb_dma64_probe(qx_dsp_context *,const void *,size_t,void *,size_t);
 extern "C" int qb_dsp(qx_dsp_context *ctx,uint32_t op,const void *in,size_t ni,void *out,size_t no) {
     if (op==QB_MAP_OWNED && ni==sizeof(qb_pool_request)) return pool_read(in,ni,out,no);
     if ((op==QB_DDR || op==QB_PACKED) && ni>=sizeof(qb_parallel_request)) {
@@ -376,6 +377,7 @@ extern "C" int qb_dsp(qx_dsp_context *ctx,uint32_t op,const void *in,size_t ni,v
     }
     if (op==QB_KERNEL_RATE) return rate_probe(ctx,in,ni,out,no);
     if (op==QB_DMA) return qb_dma_probe(in,ni,out,no);
+    if (op==QB_DMA64) return qb_dma64_probe(ctx,in,ni,out,no);
     if (op==QB_MAP_READ || op==QB_MAP_OWNED) return map_read(op==QB_MAP_OWNED,in,ni,out,no);
     if (op==QB_POISON_REFERENCE || op==QB_POISON_CANDIDATE) {
         if (ni || !no) return AEE_EBADPARM;

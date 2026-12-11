@@ -50,6 +50,8 @@ struct qx_dsp_context {
     /* Null or QX_Q5_HEAD_WINDOW session floats, 128-byte aligned, for the logits of one head window. */
     float *head_logits;
     int stream_expert;
+    /* Nonzero during qx_dsp_extended_expert: the 40-bit DSP address of QX_EXTENDED_BASE. */
+    uint64_t extended;
     size_t expert_heap_peak;
     void *worker_owner;
     int worker_probe, expert_pipeline_mode;

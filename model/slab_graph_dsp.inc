@@ -168,7 +168,8 @@ static int slab_step(qx_dsp_context *ctx,graph *g,qg_slab_reply *reply) {
                 }
                 uint64_t before=QG_CLOCK_US();
                 QX_PROFILE_COMPUTE_BEGIN(ctx,1,details);
-                if (staged) {
+                if (staged && staged->source) rc=-1; /* Only a resident resume publishes extended records. */
+                else if (staged) {
                     rc=slab_apply_expert(ctx,g,e,staged->data,staged->spec.type,QG_CHUNK,1);
                     if (!rc && s->expert!=e) rc=stage_consumed(ctx,g,staged);
                 } else rc=slab_expert(ctx,g,&p,QG_CHUNK);

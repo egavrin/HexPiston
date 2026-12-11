@@ -117,9 +117,12 @@ typedef struct {
     unsigned drafting,marked,verifying,resident_verified,replay_limit;
     uint32_t picks[5]; float best[5];
 } mtp_state;
+/* A record of the mapped stage at data, or of an extended mapping at source. */
 typedef struct {
     qg_bank_spec spec;
     const uint8_t *data;
+    uint64_t source;
+    uint32_t length;
 } routed_stage_record;
 typedef struct {
     float ready[QG_TOP+1][QG_H];
@@ -137,6 +140,8 @@ typedef struct {
     compact_bank bank[QG_BANKS];
     qx_bank_lease window[QG_WINDOWS],stage_lease;
     uint64_t stage_id,stage_generation;
+    /* Extended mappings of host cache FDs. They stay until the graph closes. */
+    struct { int32_t fd; uint32_t extent; uint64_t va; } extended[QG_EXTENDED_BUFFERS];
     unsigned nwindow,window_records,window_expanded;
     uint64_t bank_bytes[2], mapped_bytes, bank_clock, copy_bytes[QG_COPY_GROUPS];
     unsigned row_capacity;
@@ -238,10 +243,60 @@ static void free_slab(prefill_slab *slab) {
     for (unsigned i=0;i<QG_SLAB_MAX/QG_CHUNK;++i) free(slab->pages[i]);
     free(slab->pair_rows); free(slab->gdn_scratch); free(slab);
 }
+#ifdef __hexagon__
+#include <HAP_mem.h>
+static int extended_request(int32_t fd,uint32_t extent,uint64_t *va,int map) {
+    HAP_mem_req_payload_t p;
+    memset(&p,0,sizeof(p));
+    if (map) {
+        p.request_id=HAP_MEM_MAP;
+        p.mmap.len=extent; p.mmap.fd=fd; p.mmap.flags=HAP_MEM_FLAGS_EXTENDED_MAP;
+        p.mmap.prot=HAP_MEM_CACHE_NON_SHARED|HAP_PROT_READ|HAP_PROT_WRITE;
+    } else {
+        p.request_id=HAP_MEM_UNMAP;
+        p.munmap.dsp_va=*va; p.munmap.len=extent;
+    }
+    int rc=HAP_mem_request(&p);
+    if (!rc && map) *va=p.mmap.dsp_va;
+    return rc;
+}
+#else
+/* Host tests: a fake address above 4 GiB. */
+static int extended_request(int32_t fd,uint32_t extent,uint64_t *va,int map) {
+    (void)extent;
+    if (map) *va=(1ull<<36)+((uint64_t)fd<<32);
+    return 0;
+}
+#endif
+/* The DSP address of a reference, after its first use maps the FD. The address is above 4 GiB and 128-byte aligned. */
+static int extended_source(graph *g,const qg_expert_ref *r,uint64_t *source) {
+    unsigned free_slot=QG_EXTENDED_BUFFERS;
+    if (r->fd<0 || !r->extent || r->offset>r->extent || r->length>r->extent-r->offset || ((r->offset|r->length)&127))
+        return -1;
+    for (unsigned i=0;i<QG_EXTENDED_BUFFERS;++i) {
+        if (!g->extended[i].va) { if (free_slot==QG_EXTENDED_BUFFERS) free_slot=i; continue; }
+        if (g->extended[i].fd!=r->fd) continue;
+        if (g->extended[i].extent!=r->extent) return -1;
+        *source=g->extended[i].va+r->offset;
+        return 0;
+    }
+    uint64_t va=0;
+    if (free_slot==QG_EXTENDED_BUFFERS || extended_request(r->fd,r->extent,&va,1)) return -1;
+    if ((va>>32)==0 || (va&127)) { extended_request(r->fd,r->extent,&va,0); return -1; }
+    g->extended[free_slot].fd=r->fd; g->extended[free_slot].extent=r->extent; g->extended[free_slot].va=va;
+    *source=va+r->offset;
+    return 0;
+}
+
 int qx_dsp_graph_close(void *state) {
     graph *g=state;
     if (!g) return 0;
     g->poisoned=1;
+    for (unsigned i=0;i<QG_EXTENDED_BUFFERS;++i) if (g->extended[i].va) {
+        int rc=extended_request(g->extended[i].fd,g->extended[i].extent,&g->extended[i].va,0);
+        if (rc) return rc;
+        g->extended[i].va=0;
+    }
     for (unsigned i=0;i<QG_BANKS;++i) release_bank(&g->bank[i]);
     if (g->stage_lease.held) { int rc=qx_bank_release(&g->stage_lease);if (rc) return rc; }
     for (unsigned i=0;i<QG_WINDOWS;++i) if (g->window[i].held) {
@@ -1058,7 +1113,9 @@ static void route(graph *g,const void *w,int bf16,uint32_t *ids) {
         memset(r->result,0,sizeof(r->result));
     }
 }
-static int expert(qx_dsp_context *ctx,graph *g,unsigned id,const uint8_t *w,const uint32_t *types) {
+/* With a nonzero source, the record is extended: length bytes at that DSP address, and w is unused. */
+static int expert(qx_dsp_context *ctx,graph *g,unsigned id,const uint8_t *w,const uint32_t *types,
+                  uint64_t source,uint32_t length) {
     unsigned picked[QG_CHUNK], m=0;
     float scales[QG_CHUNK];
     for (unsigned j=0; j<g->count; ++j) {
@@ -1071,7 +1128,7 @@ static int expert(qx_dsp_context *ctx,graph *g,unsigned id,const uint8_t *w,cons
     int rc=-2;
     if (a && y) {
         for (unsigned j=0; j<m; ++j) qx_half_rows(g->rows[picked[j]].mixed,QG_H,a+j*QG_H);
-        rc=qx_dsp_compact_expert(ctx,m,a,w,types,y);
+        rc=source ? qx_dsp_extended_expert(ctx,m,a,source,length,types,y) : qx_dsp_compact_expert(ctx,m,a,w,types,y);
         unsigned workspace=qx_dsp_workspace_bytes(ctx);
         if (workspace>g->peak_vtcm) g->peak_vtcm=workspace;
         if (!rc) record_peak(g,m*6u*QG_H+qx_dsp_expert_heap_bytes(ctx));
@@ -1192,7 +1249,7 @@ static int command_impl(qx_dsp_context *ctx,void **state,uint32_t op,const void 
         if (op==QG_COMPACT_EXPERT) {
             if (b->spec.kind!=QG_BANK_EXPERT || no || p.layer<g->first || (p.layer>g->last && !(p.layer==40 && g->mtp && g->mtp->drafting==4)) ||
                 p.src>QG_EXPERTS || b->spec.key!=qg_expert_key(p.layer,p.src)) return -1;
-            return expert(ctx,g,p.src,b->data,b->spec.type);
+            return expert(ctx,g,p.src,b->data,b->spec.type,0,0);
         }
         if (b->spec.kind!=QG_BANK_PARAM || b->spec.key!=p.start || b->spec.type[0]!=p.src) return -1;
         param_bank=b;

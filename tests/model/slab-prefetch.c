@@ -64,8 +64,9 @@ int main(void) {
     m->packet=packet;
     m->layer=2;
     m->cache.budget=40*2*32768;
-    m->cache.arena=aligned_alloc(ROUTED_SLOT_ALIGN,m->cache.budget);
-    assert(m->cache.arena && open_routed_pool(m));
+    uint8_t *block=aligned_alloc(ROUTED_SLOT_ALIGN,m->cache.budget);
+    for (unsigned l=0;l<40;++l) m->cache.arena[l]=block+l*2*32768;
+    assert(block && open_routed_pool(m));
     m->route_stage_pending=1;
     memset(lease,0xa5,sizeof(lease));
 
@@ -129,7 +130,7 @@ int main(void) {
     }
 
     close_routed_pool(m);
-    free(m->cache.arena);
+    free(block);
     free(m);
     puts("PASS slab prefetch overlaps RPC, splits a record into ranges, preserves lease bytes, and drains on failure");
     return 0;

@@ -68,7 +68,6 @@ static void *open_gate(void *arg) {
 static unsigned layer,ticket;
 static uint8_t predict[QG_PREDICT_MAX];
 static unsigned predicted;
-static qx_bank_span last_span;
 /* The DSP computes long enough for every read ahead to finish.
    Before the gated layer it computes only until every reader waits at the gate. */
 static void wait_reads_ahead(qx_model *m) {
@@ -86,7 +85,6 @@ static void wait_reads_ahead(qx_model *m) {
             pthread_cond_wait(&pool->changed,&pool->lock);
     pthread_mutex_unlock(&pool->lock);
 }
-static qx_hmx_bank *stage_of(qx_model *m) { return m->route_stage; }
 static qx_model *current;
 static void expert_wait(qg_reply *r) {
     *r=(qg_reply){.kind=QG_NEED_EXPERTS,.ticket=++ticket,.count=MISSES,.pc=layer};
@@ -95,18 +93,15 @@ static void expert_wait(qg_reply *r) {
     r->value[QG_REPLY_PREDICT]=predicted;
     memcpy(r->value+QG_REPLY_PREDICT+1,predict,predicted);
 }
-static void check_stage(const qx_bank_span *span) {
-    const uint8_t *data=stage_of(current)->data;
-    size_t at=0;
+/* Each resume reference points at the cache slot of its expert, which holds the whole record. */
+static void check_refs(const qg_expert_ref *refs) {
     for (unsigned i=0;i<MISSES;++i) {
-        uint32_t size; qg_bank_spec spec;
-        memcpy(&size,data+at,4); at+=4;
-        memcpy(&spec,data+at,sizeof(spec)); at+=sizeof(spec);
-        assert(size==RECORD && spec.key==qg_expert_key(layer,10+i));
-        for (unsigned b=0;b<RECORD;++b) assert(data[at+b]==10+i);
-        at+=size;
+        qg_expert_ref r; memcpy(&r,refs+i,sizeof(r));
+        assert(r.length==RECORD && r.spec.key==qg_expert_key(layer,10+i));
+        assert(r.extent==routed_cache_share(&current->cache) && r.offset+r.length<=r.extent);
+        const uint8_t *data=current->cache.arena[layer]+r.offset;
+        for (unsigned b=0;b<RECORD;++b) assert(data[b]==10+i);
     }
-    assert(at==span->length);
 }
 int qx_hmx_command(qx_hmx *hmx,uint32_t op,const void *in,size_t ni,void *out,size_t no) {
     (void)hmx; (void)no;
@@ -115,10 +110,9 @@ int qx_hmx_command(qx_hmx *hmx,uint32_t op,const void *in,size_t ni,void *out,si
     if (op==QG_DECODE_START) { expert_wait(out); return 0; }
     assert(p.id==ticket);
     if (op==QG_ROUTED_READY) { *(uint32_t *)out=READY; return 0; }
-    assert(op==QG_DECODE_RESUME && ni==sizeof(p)+sizeof(qx_bank_span));
-    memcpy(&last_span,data,sizeof(last_span));
+    assert(op==QG_DECODE_RESUME && ni==sizeof(p)+MISSES*sizeof(qg_expert_ref));
     wait_reads_ahead(current);
-    check_stage(&last_span);
+    check_refs((const qg_expert_ref *)data);
     if (++layer==LAYERS) {
         qg_reply *r=out;
         *r=(qg_reply){.kind=QG_DONE,.count=1};
@@ -140,8 +134,9 @@ static qx_model *open_model(void) {
     m->epoch=1;
     m->stats.fixed_windows=1;
     m->cache.budget=(size_t)LAYERS*SLOTS*(ROUTED_SLOT_ALIGN+4*ROUTED_SLOT_ALIGN);
-    m->cache.arena=aligned_alloc(ROUTED_SLOT_ALIGN,m->cache.budget);
-    assert(m->cache.arena);
+    uint8_t *block=aligned_alloc(ROUTED_SLOT_ALIGN,m->cache.budget);
+    assert(block);
+    for (unsigned l=0;l<40;++l) m->cache.arena[l]=block+l*routed_cache_share(&m->cache);
     memset(reads,0,sizeof(reads)); ranges=0;
     current=m;
     return m;
@@ -149,7 +144,7 @@ static qx_model *open_model(void) {
 static void close_model(qx_model *m) {
     close_routed_pool(m);
     if (m->route_stage) qx_hmx_bank_close(&m->route_stage);
-    free(m->cache.arena); free(m->plan); free(m->packet); free(m);
+    free(m->cache.arena[0]); free(m->plan); free(m->packet); free(m);
 }
 static void token(qx_model *m) {
     layer=ticket=0;
@@ -178,7 +173,7 @@ int main(void) {
     assert(m->cache.misses==misses && m->stats.prefetch_reads==prefetched);
     close_model(m);
 
-    /* A wrong prediction is harmless: every layer reads on demand and the stage data stays right. */
+    /* A wrong prediction is harmless: every layer reads on demand and the slot references stay right. */
     m=open_model();
     set_prediction((const uint8_t[]){20,21,22},3);
     token(m);

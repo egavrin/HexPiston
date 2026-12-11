@@ -194,10 +194,24 @@ static int publish_stage(qx_dsp_context *ctx,graph *g,unsigned layer,const uint8
     rc=publish_layer(g,p,layer,g->stage_lease.data,span.length,ack);
     return rc?finish_stage(ctx,g,rc):0;
 }
-/* A resume publishes its span here. The ack of 4 KiB stays off the stack frame of the decode run. */
-static __attribute__((noinline)) int resume_stage(qx_dsp_context *ctx,graph *g,const uint8_t *data,size_t bytes) {
-    qg_layer_ack ack;
-    return publish_stage(ctx,g,g->plan[g->pc].p.layer,data,bytes,&ack);
+/* A resume publishes the whole wait from host cache references. Nothing changes unless all of them are valid. */
+static int resume_refs(graph *g,const uint8_t *data,size_t bytes) {
+    routed_batch *b=g->batch;
+    unsigned count=g->wait.count;
+    if (b->filled || b->stage_remaining || bytes!=count*sizeof(qg_expert_ref) || count>QG_TOP) return -1;
+    routed_stage_record staged[QG_TOP];
+    for (unsigned j=0;j<count;++j) {
+        qg_expert_ref r; unsigned allocation;
+        memcpy(&r,data+j*sizeof(r),sizeof(r));
+        if (r.spec.kind!=QG_BANK_EXPERT || r.spec.key!=g->wait.value[j] ||
+            validate_record(g,r.spec,QG_FIXED_SLOTS,r.length,&allocation) || allocation!=r.length ||
+            resident_slot(g,r.spec.key,QG_BANKS)!=QG_BANKS) return -1;
+        staged[j]=(routed_stage_record){.spec=r.spec,.length=r.length};
+        if (extended_source(g,&r,&staged[j].source)) return -1;
+    }
+    memcpy(b->stage,staged,count*sizeof(*staged));
+    b->stage_remaining=count; b->filled=count;
+    return 0;
 }
 static int routed_command(qx_dsp_context *ctx,graph *g,unsigned op,qg_request p,
                           const uint8_t *data,size_t bytes,void *out,size_t no) {
@@ -224,17 +238,17 @@ static routed_stage_record *stage_expert(graph *g,unsigned key) {
     if (g->batch && g->batch->stage_remaining)
         for (unsigned i=0;i<QG_TOP;++i) {
             routed_stage_record *r=g->batch->stage+i;
-            if (r->data && r->spec.key==key) return r;
+            if ((r->data || r->source) && r->spec.key==key) return r;
         }
     return NULL;
 }
 static int stage_consumed(qx_dsp_context *ctx,graph *g,routed_stage_record *record) {
-    record->data=NULL;
-    return --g->batch->stage_remaining?0:finish_stage(ctx,g,0);
+    record->data=NULL; record->source=0;
+    return --g->batch->stage_remaining || !g->stage_lease.held ? 0 : finish_stage(ctx,g,0);
 }
 static int consume_stage_expert(qx_dsp_context *ctx,graph *g,routed_stage_record *record,unsigned expert_id) {
     uint64_t start=QG_CLOCK_US();
-    int rc=expert(ctx,g,expert_id,record->data,record->spec.type);
+    int rc=expert(ctx,g,expert_id,record->data,record->spec.type,record->source,record->length);
     if (rc) return rc;
     rc=stage_consumed(ctx,g,record);
     if (rc) return rc;

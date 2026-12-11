@@ -14,6 +14,8 @@ typedef struct {
     double start,end;
     unsigned bytes,ranges;
     int rc;
+    uint8_t **bounce;     /* The bounce buffer of the thread that runs this reader. */
+    size_t *bounce_bytes;
 } routed_reader;
 typedef struct {
     uint64_t logical_bytes,pack_bytes,pack_ranges;
@@ -26,21 +28,39 @@ typedef struct {
 enum { ROUTED_REPLAY_VALID=2 };
 #endif
 
-/* A miss lands in its aligned cache slot, which the pack reads directly, and then goes to the stage. */
-static uint8_t *read_destination(const routed_read *job) {
-    return job->cache_slot ? routed_cache_data(job->cache_slot) : job->data;
+/* A cache slot is DMA-BUF memory, where an O_DIRECT read fails with EFAULT. A read for a slot lands in
+   the aligned bounce buffer of its thread, then a CPU copy puts it in the slot. The DSP sees these CPU
+   writes without a DMA-BUF sync (measured on CPH2765). */
+static uint8_t *bounce_buffer(uint8_t **bounce,size_t *capacity,unsigned bytes) {
+    if (*capacity<bytes) {
+        free(*bounce); *bounce=NULL; *capacity=0;
+        if (posix_memalign((void **)bounce,ROUTED_SLOT_ALIGN,bytes)) { *bounce=NULL; return NULL; }
+        *capacity=bytes;
+    }
+    return *bounce;
 }
-/* Read bytes from offset of a job: a miss reads the pack and copies to the stage, a hit copies from the cache. */
+static int read_slot(const qx_pack *pack,unsigned layer,unsigned expert,unsigned offset,uint8_t *slot,unsigned bytes,
+                     uint8_t **bounce,size_t *capacity) {
+    uint8_t *dst=bounce_buffer(bounce,capacity,bytes);
+    if (!dst) return -2;
+    TRY(qx_pack_read_range(pack,layer,expert,offset,dst,bytes));
+    memcpy(slot+offset,dst,bytes);
+    return 0;
+}
+/* Read bytes from offset of a job. A hit copies from its cache slot to the job data, if any.
+   A miss goes to its slot through the bounce buffer, then to the job data, if any. */
 static int read_unit(routed_reader *r,routed_read *job,unsigned offset,unsigned bytes) {
     if (job->cache_hit) {
-        memcpy(job->data+offset,routed_cache_data(job->cache_slot)+offset,bytes);
+        if (job->data) memcpy(job->data+offset,routed_cache_data(job->cache_slot)+offset,bytes);
         return 0;
     }
-    uint8_t *dst=read_destination(job)+offset;
-    TRY(qx_pack_read_range(r->model->pack,r->layer,job->expert,offset,dst,bytes));
+    if (job->cache_slot) {
+        uint8_t *slot=routed_cache_data(job->cache_slot);
+        TRY(read_slot(r->model->pack,r->layer,job->expert,offset,slot,bytes,r->bounce,r->bounce_bytes));
+        if (job->data) memcpy(job->data+offset,slot+offset,bytes);
+    } else TRY(qx_pack_read_range(r->model->pack,r->layer,job->expert,offset,job->data+offset,bytes));
     ++r->ranges;
     r->bytes+=bytes;
-    if (job->cache_slot && job->data) memcpy(job->data+offset,dst,bytes);
     return 0;
 }
 static void finish_job(routed_read *job,int rc) {
@@ -74,6 +94,8 @@ struct routed_pool {
     routed_unit units[QG_TOP*ROUTED_CHUNKS];
     qx_model *model;
     routed_ahead ahead[AHEAD_LIMIT];
+    uint8_t *bounce[ROUTED_READERS];
+    size_t bounce_bytes[ROUTED_READERS];
 };
 /* The next range of a read ahead, oldest entry first. */
 static routed_ahead *next_ahead(routed_pool *pool) {
@@ -93,6 +115,7 @@ static void *read_worker(void *arg) {
             unsigned self=0;
             while (!pthread_equal(pthread_self(),pool->threads[self])) ++self;
             routed_reader *r=pool->demand+self;
+            r->bounce=pool->bounce+self; r->bounce_bytes=pool->bounce_bytes+self;
             pthread_mutex_unlock(&pool->lock);
             if (!r->start) r->start=now();
             int rc=read_unit(r,u->job,u->offset,u->bytes);
@@ -107,10 +130,13 @@ static void *read_worker(void *arg) {
         /* Real reads go first. A range of a read ahead starts only while no real range waits. */
         routed_ahead *a=next_ahead(pool);
         if (a) {
+            unsigned self=0;
+            while (!pthread_equal(pthread_self(),pool->threads[self])) ++self;
             unsigned offset=a->issued,chunk=miss_chunk(a->bytes),bytes=a->bytes-offset<chunk?a->bytes-offset:chunk;
             a->issued+=bytes;++a->left;a->state=AHEAD_RUNNING;
             pthread_mutex_unlock(&pool->lock);
-            int rc=qx_pack_read_range(pool->model->pack,a->layer,a->expert,offset,routed_cache_data(a->slot)+offset,bytes);
+            int rc=read_slot(pool->model->pack,a->layer,a->expert,offset,routed_cache_data(a->slot),bytes,
+                             pool->bounce+self,pool->bounce_bytes+self);
             pthread_mutex_lock(&pool->lock);
             if (rc) a->rc=rc;
             if (!--a->left && a->issued==a->bytes) a->state=AHEAD_DONE;
@@ -153,6 +179,7 @@ static void close_routed_pool(qx_model *m) {
     for (unsigned i=0;i<AHEAD_LIMIT;++i) if (pool->ahead[i].state) *pool->ahead[i].slot=(routed_slot){0};
     pthread_cond_destroy(&pool->changed);
     pthread_mutex_destroy(&pool->lock);
+    for (unsigned i=0;i<ROUTED_READERS;++i) free(pool->bounce[i]);
     free(pool);m->readers=NULL;
 }
 
@@ -168,7 +195,8 @@ static void queue_reads(routed_pool *pool,routed_reader workers[ROUTED_READERS])
     unsigned total=0;
     for (unsigned hit=0;hit<2;++hit) for (unsigned i=0;i<workers[0].count;++i) {
         routed_read *job=workers[0].jobs+i;
-        if (job->cache_hit!=(int)hit) continue;
+        /* A hit without a destination has no work: the DSP reads its cache slot. */
+        if (job->cache_hit!=(int)hit || (hit && !job->data)) continue;
         unsigned bytes=job->record.total,chunk=hit?bytes:miss_chunk(bytes);
         job->left=0; job->failed=0;
         for (unsigned offset=0;offset<bytes;offset+=chunk,++job->left)
@@ -228,11 +256,17 @@ static int finish_reads(qx_model *m,routed_pool *pool,routed_reader workers[ROUT
     *overlap_us=(uint64_t)(overlap(compute_start,compute_end,lo,hi)*1e6);
     return rc;
 }
+/* A job without data needs a cache slot. Without one, read_layer reads nothing and returns ROUTED_NO_SLOT. */
+enum { ROUTED_NO_SLOT=-3 };
 static int read_layer(qx_model *m,const qg_reply *reply,routed_read jobs[QG_TOP],int run_ready,routed_io *usage) {
     ++m->cache.batch;
     for (unsigned i=0;i<reply->count;++i) {
         routed_read *j=jobs+i;
         j->cache_slot=routed_cache_slot(&m->cache,m->layer,j->expert,j->record.total,&j->cache_hit);
+        if (!j->cache_slot && !j->data) return ROUTED_NO_SLOT;
+    }
+    for (unsigned i=0;i<reply->count;++i) {
+        routed_read *j=jobs+i;
 #ifdef QX_PREFILL_PROFILE
         if (j->cache_hit && j->cache_slot->valid==ROUTED_REPLAY_VALID) {
             j->cache_slot->valid=1;
@@ -254,6 +288,8 @@ static int read_layer(qx_model *m,const qg_reply *reply,routed_read jobs[QG_TOP]
     if (pool) queue_reads(pool,workers);
     else {
         routed_reader *r=workers;
+        uint8_t *bounce=NULL; size_t bounce_bytes=0;
+        r->bounce=&bounce; r->bounce_bytes=&bounce_bytes;
         r->start=now();
         for (unsigned j=0;j<reply->count && !r->rc;++j) {
             jobs[j].left=1; jobs[j].failed=0;
@@ -261,6 +297,7 @@ static int read_layer(qx_model *m,const qg_reply *reply,routed_read jobs[QG_TOP]
             finish_job(jobs+j,r->rc);
         }
         r->end=now();
+        free(bounce);
     }
     double ready_start=now();int rc=0;uint32_t ready=0;
     if (run_ready && reply->value[QG_REPLY_READY]) {
@@ -319,10 +356,37 @@ static int publish_reads(qx_model *m,const qg_reply *reply,routed_read jobs[QG_T
     }
     return 0;
 }
-/* With resume, a mapped stage goes back in *resume for the caller's resume, and no publish RPC runs.
-   Otherwise *resume keeps zero length. */
+/* Release the pins of the last resume when its reply arrives. A slot that changed meanwhile fails the call. */
+static int release_pins(qx_model *m) {
+    int rc=0;
+    for (unsigned i=0;i<m->pin_count;++i)
+        if (routed_cache_unpin(m->pins[i].slot,m->pins[i].generation)) rc=-1;
+    m->pin_count=0;
+    return rc;
+}
+/* Pin each valid cache slot of the wait and put its reference in the payload, in the order of the wait. */
+static int pin_references(qx_model *m,const qg_reply *reply,routed_read jobs[QG_TOP],unsigned *bytes) {
+    if (m->pin_count) return -1;
+    uint8_t *out=payload(m);
+    for (unsigned i=0;i<reply->count;++i) {
+        routed_slot *slot=jobs[i].cache_slot;
+        uint32_t generation;
+        if (routed_cache_pin(slot,&generation)) { release_pins(m); return -1; }
+        m->pins[m->pin_count].slot=slot; m->pins[m->pin_count++].generation=generation;
+        qg_expert_ref r={.spec=jobs[i].record.spec,.fd=m->cache.fd[m->layer],
+                         .extent=(uint32_t)routed_cache_share(&m->cache),
+                         .offset=(uint32_t)routed_cache_offset(&m->cache,m->layer,slot),.length=jobs[i].record.total};
+        memcpy(out+i*sizeof(r),&r,sizeof(r));
+    }
+    *bytes=reply->count*sizeof(qg_expert_ref);
+    ++m->stats.routed_groups;
+    return 0;
+}
+/* With resume, the cache slot references go to the payload for the caller's resume, *resume holds their bytes,
+   and no publish RPC or copy runs. Without a slot for each expert, or without resume, the experts are published
+   (from the mapped stage when it fits, else inline) and *resume stays zero. */
 static int refill_layer(qx_model *m,const qg_reply *reply,int run_ready,qg_request publish,
-                        uint64_t *generation,routed_io *usage,qx_bank_span *resume) {
+                        uint64_t *generation,routed_io *usage,unsigned *resume) {
     if (!reply->count || reply->count>QG_TOP || reply->value[QG_REPLY_READY]>QG_TOP+1-reply->count ||
         m->plan[reply->pc].op!=QG_COMPACT_EXPERT) return -1;
     m->layer=m->plan[reply->pc].p.layer;
@@ -339,9 +403,14 @@ static int refill_layer(qx_model *m,const qg_reply *reply,int run_ready,qg_reque
     if (usage) usage->logical_bytes+=total;
     ++m->stats.routed_batches;m->stats.routed_reads+=reply->count;
     if (total>m->stats.routed_peak_batch) m->stats.routed_peak_batch=total;
-    unsigned wire=total+reply->count*(4+sizeof(qg_bank_spec));
-    int can_map=stage_fits(m,wire);
     int ran_ready=0;
+    if (resume) {
+        for (unsigned i=0;i<reply->count;++i) jobs[i].data=NULL;
+        int rc=read_layer(m,reply,jobs,run_ready,usage);
+        if (rc!=ROUTED_NO_SLOT) return rc ? rc : pin_references(m,reply,jobs,resume);
+    }
+    unsigned wire=total+reply->count*(4+sizeof(qg_bank_spec));
+    int can_map=!resume && stage_fits(m,wire);
     if (can_map && !m->stage_disabled) {
         void *base=NULL;
         if (!begin_stage(m,&base)) {
@@ -357,11 +426,6 @@ static int refill_layer(qx_model *m,const qg_reply *reply,int run_ready,qg_reque
             if (!qx_hmx_bank_publish(m->route_stage,wire) && !qx_hmx_bank_slice(m->route_stage,0,wire,&span)) {
                 /* A failed RPC can leave a live lease until reset. */
                 m->route_stage_pending=1;
-                if (resume) {
-                    *resume=span;
-                    ++m->stats.routed_groups;
-                    return 0;
-                }
                 qg_request p=publish;
                 p.rows=reply->count; p.flag=QG_PUBLISH_SHARED;
                 memcpy(payload(m),&span,sizeof(span));qg_layer_ack ack;

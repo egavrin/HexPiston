@@ -1,4 +1,4 @@
-/* Exercise the merged expert publish of a decode resume and the workspace keep decision with the real DSP dispatcher.
+/* Exercise the expert references of a decode resume and the workspace keep decision with the real DSP dispatcher.
    One layer selects eight routed experts. Expert 7 is a miss, the others and the shared expert are resident.
    Run: clang -std=gnu11 -O2 -Iinclude -Ihx tests/model/decode-resume.c -lm -o decode-resume && ./decode-resume */
 #define QG_CLOCK_US() UINT64_C(0)
@@ -34,6 +34,17 @@ int qx_dsp_compact_expert(qx_dsp_context *ctx,unsigned rows,const uint16_t *inpu
     if (fail_expert) return -7;
     for (unsigned i=0;i<rows*QG_H;++i) out[i]=ldexpf(1.0f+weights[0],weights[0]%7)+i*0x1p-20f;
     return 0;
+}
+/* The host build maps FD f at (1<<36)+(f<<32). The arena of FD 3 holds the missed record at RECORD_AT. */
+enum { REF_FD=3, EXTENT=1u<<20, RECORD_AT=8192 };
+static uint8_t arena[EXTENT];
+static unsigned extended_calls;
+int qx_dsp_extended_expert(qx_dsp_context *ctx,unsigned rows,const uint16_t *input,uint64_t source,uint32_t bytes,
+                           const uint32_t types[3],float *out) {
+    uint64_t base=(UINT64_C(1)<<36)+((uint64_t)REF_FD<<32);
+    assert(source>=base && source-base+bytes<=EXTENT);
+    ++extended_calls;
+    return qx_dsp_compact_expert(ctx,rows,input,arena+(source-base),types,out);
 }
 static const uint8_t *acquire_data;
 static unsigned acquires,releases;
@@ -99,6 +110,9 @@ static qg_request resume(const qg_reply *r) {
     return (qg_request){.layer=EPOCH,.src=r->kind,.rows=r->count,.id=r->ticket};
 }
 static const qx_bank_span span={.fd=3,.identity=1,.generation=1,.length=sizeof(stage)};
+static qg_expert_ref ref(void) {
+    return (qg_expert_ref){.spec=miss_spec(),.fd=REF_FD,.extent=EXTENT,.offset=RECORD_AT,.length=RECORD};
+}
 
 /* Run the token to its expert wait and the READY call. */
 static void reach_wait(graph *g,qg_reply *reply) {
@@ -141,65 +155,59 @@ int main(void) {
     assert(acquires==1 && releases==1);
     close_graph(g);
 
-    /* After: the resume carries the span. A stale ticket or a bad span changes nothing. */
+    /* After: the resume carries a cache reference. A stale ticket or a bad reference changes nothing. */
+    memset(arena+RECORD_AT,weights[selected[MISS]],RECORD);
     acquires=releases=0;
     g=open_graph();
     reach_wait(g,&reply);
     qg_reply wait=reply;
+    qg_expert_ref good=ref();
     qg_request stale=resume(&wait);
     --stale.id;
-    assert(command(g,QG_DECODE_RESUME,stale,&span,sizeof(span),&reply,sizeof(reply))==-1);
-    qx_bank_span bad=span;
-    bad.offset=1;
-    assert(command(g,QG_DECODE_RESUME,resume(&wait),&bad,sizeof(bad),&reply,sizeof(reply))==-1);
-    assert(command(g,QG_DECODE_RESUME,resume(&wait),&span,sizeof(span)-1,&reply,sizeof(reply))==-1);
-    assert(!acquires && !g->poisoned && !g->batch->filled && g->wait.kind==QG_NEED_EXPERTS && g->wait.ticket==wait.ticket);
+    assert(command(g,QG_DECODE_RESUME,stale,&good,sizeof(good),&reply,sizeof(reply))==-1);
+    qg_expert_ref bad[5];
+    for (unsigned i=0;i<5;++i) bad[i]=good;
+    bad[0].offset=RECORD_AT+64;               /* Not 128-byte aligned. */
+    bad[1].length=RECORD-128;                 /* Not the record of the key. */
+    bad[2].spec.key=key(selected[0]);         /* Another key. */
+    bad[3].offset=EXTENT-RECORD+128;          /* Past the extent. */
+    bad[4].fd=-1;
+    for (unsigned i=0;i<5;++i) assert(command(g,QG_DECODE_RESUME,resume(&wait),bad+i,sizeof(good),&reply,sizeof(reply))==-1);
+    assert(command(g,QG_DECODE_RESUME,resume(&wait),&good,sizeof(good)-1,&reply,sizeof(reply))==-1);
+    assert(!g->poisoned && !g->batch->filled && !g->batch->stage_remaining && g->wait.kind==QG_NEED_EXPERTS &&
+           g->wait.ticket==wait.ticket && !g->extended[0].va);
     /* The graph still waits. qx_dsp_graph_command clears keep_workspace for each failed command, so the service
        releases the resource after it. */
     assert(graph_keeps_workspace(g));
-    assert(!command(g,QG_DECODE_RESUME,resume(&wait),&span,sizeof(span),&reply,sizeof(reply)));
+    extended_calls=0;
+    assert(!command(g,QG_DECODE_RESUME,resume(&wait),&good,sizeof(good),&reply,sizeof(reply)));
     finish_token(g,&reply,merged);
-    assert(acquires==1 && releases==1);
+    assert(!acquires && !releases && extended_calls==1);
+    assert(g->extended[0].fd==REF_FD && g->extended[0].extent==EXTENT && (g->extended[0].va>>32));
     assert(!memcmp(before,merged,sizeof(before)));
     close_graph(g);
 
-    /* A stage the DSP cannot map repeats the wait with the refused flag. An inline publish completes it. */
-    acquires=releases=0;
+    /* Without references, inline publishes complete the wait. */
     g=open_graph();
     reach_wait(g,&reply);
-    wait=reply;
-    acquire_data=NULL;
-    assert(!command(g,QG_DECODE_RESUME,resume(&wait),&span,sizeof(span),&reply,sizeof(reply)));
-    assert(reply.kind==QG_NEED_EXPERTS && (reply.pc&QG_REPLY_STAGE_REFUSED) && !(reply.pc&QG_REPLY_STAGE_HELD));
-    assert(reply.ticket==wait.ticket+1 && reply.count==1 && reply.value[0]==wait.value[0] && !reply.value[QG_REPLY_READY]);
-    assert(!g->stage_lease.held && !g->batch->filled && g->batch->ready_called && graph_keeps_workspace(g));
-    reply.pc&=~QG_REPLY_STAGE_REFUSED;
-    /* The old ticket is stale now. */
-    assert(command(g,QG_DECODE_RESUME,resume(&wait),NULL,0,&reply,sizeof(reply))==-1);
     qg_request inline_publish={.layer=EPOCH,.id=reply.ticket,.rows=1,.flag=QG_PUBLISH_INLINE};
     assert(!command(g,QG_ROUTED_PUBLISH,inline_publish,stage,sizeof(stage),&ack,sizeof(ack)));
     assert(ack.count==1 && ack.slot[0]>=QG_FIXED_SLOTS && !ack.dropped);
     assert(!command(g,QG_DECODE_RESUME,resume(&reply),NULL,0,&reply,sizeof(reply)));
     finish_token(g,&reply,refused);
-    assert(!acquires && !releases);
     assert(!memcmp(before,refused,sizeof(before)));
     close_graph(g);
 
-    /* A failed expert after the merged publish poisons the graph, and nothing keeps the workspace.
-       The lease stays until the graph closes, as after a separate publish. */
-    acquires=releases=0;
+    /* A failed expert after the references poisons the graph, and nothing keeps the workspace. */
     g=open_graph();
     reach_wait(g,&reply);
-    acquire_data=stage;
     fail_expert=1;
-    assert(command(g,QG_DECODE_RESUME,resume(&reply),&span,sizeof(span),&reply,sizeof(reply))==-7);
+    assert(command(g,QG_DECODE_RESUME,resume(&reply),&good,sizeof(good),&reply,sizeof(reply))==-7);
     fail_expert=0;
-    assert(g->poisoned && !graph_keeps_workspace(g) && acquires==1);
+    assert(g->poisoned && !graph_keeps_workspace(g));
     close_graph(g);
-    assert(releases==1);
 
-    /* A replay resume carries the span too. Only an ordinary decode keeps the workspace. */
-    acquires=releases=0;
+    /* A replay resume carries references too. Only an ordinary decode keeps the workspace. */
     g=open_graph();
     g->running=QG_REPLAY_START; g->trunk_count=1;
     static float replay[QG_H];
@@ -207,9 +215,8 @@ int main(void) {
     assert(!command(g,QG_REPLAY_RESUME,resume(&yielded),NULL,0,&reply,sizeof(reply)));
     assert(reply.kind==QG_NEED_EXPERTS && reply.count==1 && reply.value[0]==key(selected[MISS]));
     assert(!graph_keeps_workspace(g));
-    acquire_data=stage;
-    assert(!command(g,QG_REPLAY_RESUME,resume(&reply),&span,sizeof(span),&reply,sizeof(reply)));
-    assert(reply.kind==QG_DONE && !g->running && !g->stage_lease.held && acquires==1 && releases==1);
+    assert(!command(g,QG_REPLAY_RESUME,resume(&reply),&good,sizeof(good),&reply,sizeof(reply)));
+    assert(reply.kind==QG_DONE && !g->running && !g->stage_lease.held);
     memcpy(replay,g->rows->result,sizeof(replay));
     assert(!memcmp(before,replay,sizeof(before)));
     close_graph(g);
@@ -218,6 +225,6 @@ int main(void) {
     g=open_graph();
     assert(!graph_keeps_workspace(g));
     close_graph(g);
-    puts("PASS merged resume publish equals publish then resume, refused stage, stale and bad spans, replay, keep decision");
+    puts("PASS resume references equal publish then resume, inline publish, stale ticket and bad references, replay, keep decision");
     return 0;
 }

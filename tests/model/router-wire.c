@@ -29,6 +29,7 @@ void qx_dsp_gdn_matmul_pair(qx_dsp_context *c,unsigned m,unsigned n,unsigned k,c
 int qx_dsp_q5_head_matmul(qx_dsp_context *c,const qx_q5_head_window *d,unsigned m,const uint16_t *a,const void *w,size_t z,float *o,size_t n,qx_activation_panel *p,qx_q5_head_pick *pick) { abort(); }
 int qx_dsp_expert(qx_dsp_context *c,uint32_t m,uint32_t h,uint32_t z,const uint16_t *a,const uint16_t *g,const uint16_t *u,const uint16_t *d,float *o) { abort(); }
 int qx_dsp_compact_expert(qx_dsp_context *c,unsigned m,const uint16_t *a,const uint8_t *w,const uint32_t t[3],float *o) { abort(); }
+int qx_dsp_extended_expert(qx_dsp_context *c,unsigned m,const uint16_t *a,uint64_t s,uint32_t b,const uint32_t t[3],float *o) { abort(); }
 int qx_dsp_decode_f32(unsigned t,const void *a,unsigned n,float *o) { abort(); }
 size_t qx_dsp_expert_heap_bytes(const qx_dsp_context *c) { abort(); }
 unsigned qx_dsp_workspace_bytes(const qx_dsp_context *c) { abort(); }

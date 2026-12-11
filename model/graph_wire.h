@@ -91,8 +91,15 @@ enum { QG_PUBLISH_INLINE=0, QG_PUBLISH_SHARED=2 };
    count, and the following words hold that many expert IDs, one byte each, best first.
    The prediction is the next layer's router applied to this layer's MoE input, top QG_PREDICT_TOP of each row. */
 enum { QG_REPLY_PREDICT=QG_REPLY_READY+1, QG_PREDICT_MAX=4*(16-QG_REPLY_PREDICT-1), QG_PREDICT_TOP=12 };
-/* A decode, verify, or replay resume of an expert wait can carry one qx_bank_span.
-   That resume publishes the whole wait as a shared publish does, then continues. */
+/* A decode, verify, or replay resume of an expert wait carries one qg_expert_ref for each key of the wait, in order.
+   The host cache keeps each record at offset in an FD of extent bytes, which the DSP maps once in its extended
+   address space and reads only by DMA. The host keeps each slot pinned until the reply to this resume arrives. */
+enum { QG_EXTENDED_BUFFERS=64 };
+typedef struct {
+    qg_bank_spec spec;
+    int32_t fd;
+    uint32_t extent,offset,length;
+} qg_expert_ref;
 typedef struct {
     uint32_t kind, ticket, count, pc, value[16];
 } qg_reply;

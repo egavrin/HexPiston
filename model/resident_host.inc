@@ -38,7 +38,6 @@ static int resident_plan(qx_model *m,unsigned start,const uint32_t *ids,unsigned
     int ordinary=start==QG_DECODE_START;
     qg_request p={.layer=m->epoch,.start=m->position};
     unsigned op=start,bytes=0,ticket=0,last_pc=0;
-    int staged=0;
     if (ordinary) p.id=ids[0];
     else {
         TRY(compact_embeddings(m,ids,count));
@@ -47,6 +46,10 @@ static int resident_plan(qx_model *m,unsigned start,const uint32_t *ids,unsigned
     for (;;) {
         qg_reply reply;
         int rc=rpc(m,op,p,bytes,&reply,sizeof(reply));
+        /* After any reply but a yield, the DSP no longer reads the slots of the last resume.
+           A yield can stop between the experts of one layer, so its pins stay to the next reply. */
+        int pins=!rc && reply.kind==QG_YIELD ? 0 : release_pins(m);
+        if (!rc) rc=pins;
         if (rc) {
             fprintf(stderr,"resident_failure pos=%u last_reply_pc=%u last_reply_kind=%u ticket=%u plan_ops=%u\n",
                     m->position,last_pc,p.src,ticket,m->plan_count);
@@ -54,12 +57,9 @@ static int resident_plan(qx_model *m,unsigned start,const uint32_t *ids,unsigned
         }
         int held=!!(reply.pc&QG_REPLY_STAGE_HELD),refused=!!(reply.pc&QG_REPLY_STAGE_REFUSED);
         reply.pc&=~(QG_REPLY_STAGE_HELD|QG_REPLY_STAGE_REFUSED);
-        if ((held && (!m->route_stage_pending || reply.kind==QG_DONE)) ||
-            (refused && (held || !staged || reply.kind!=QG_NEED_EXPERTS))) return -1;
-        m->route_stage_pending=held;
-        staged=0;
-        /* The DSP could not map the stage. This wait and all later ones publish inline. */
-        if (refused) TRY(disable_stage(m));
+        /* A resident plan never leaves the stage held, and references are never refused. */
+        if (held || refused) return -1;
+        m->route_stage_pending=0;
         if (reply.kind==QG_DONE) {
             /* Each layer runs at least eight routed experts and one shared expert. */
             enum { MIN_EXPERTS=40*(QG_TOP+1) };
@@ -103,16 +103,11 @@ static int resident_plan(qx_model *m,unsigned start,const uint32_t *ids,unsigned
             TRY(read_embedding(m,token,payload(m)));
         } else if (reply.kind==QG_NEED_EXPERTS) {
             qg_request publish={.layer=m->epoch,.start=m->position,.id=ticket};
-            qx_bank_span span={0};
             double start=now();
             settle_ahead(m,&reply);
-            TRY(refill_layer(m,&reply,ordinary,publish,NULL,NULL,&span));
+            TRY(refill_layer(m,&reply,ordinary,publish,NULL,NULL,&bytes));
             queue_ahead(m,&reply);
             m->stats.routed_refill_us+=(uint64_t)((now()-start)*1e6);
-            if (span.length) {
-                memcpy(payload(m),&span,sizeof(span));
-                bytes=sizeof(span);staged=1;
-            }
         } else if (reply.kind==QG_NEED_BANK) {
             unsigned key=reply.value[0];
             if (reply.count!=1 || key>=qg_expert_key(40,0) || find_bank(m,key)!=QG_BANKS) return -1;

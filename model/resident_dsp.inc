@@ -289,19 +289,8 @@ static int decode_command(qx_dsp_context *ctx,graph *g,unsigned op,qg_request p,
             if (bytes || resident_slot(g,w->value[0],QG_BANKS)==QG_BANKS) return -1;
         } else if (w->kind==QG_NEED_EXPERTS) {
             if (!g->batch || w->pc!=g->pc) return -1;
-            /* A resume with a shared span also publishes the experts. Without a lease the wait repeats
-               with a new ticket and the refused flag, and the host publishes inline. */
-            if (bytes) {
-                int rc=resume_stage(ctx,g,data,bytes);
-                if (rc) return rc;
-                if (!g->stage_lease.held) {
-                    uint32_t keys[16];
-                    memcpy(keys,w->value,w->count*sizeof(*keys));
-                    if (suspend_decode(g,QG_NEED_EXPERTS,keys,w->count,reply)) return -1;
-                    reply->pc|=QG_REPLY_STAGE_REFUSED;
-                    return 0;
-                }
-            }
+            /* A resume with references publishes the whole wait. Without bytes, inline publishes did it. */
+            if (bytes && resume_refs(g,data,bytes)) return -1;
             if (g->batch->filled!=w->count) return -1;
         } else if (w->kind==QG_YIELD) {
             if (bytes || w->pc!=g->pc) return -1;

@@ -427,11 +427,12 @@ static int run_int_panels(qx_dsp_context *ctx,int_panels *job) {
         if (ctx->counters) ctx->counters->kernel[job->kind].acquire_us+=qx_dsp_ticks()-start;
         if (rc && ctx->resource) return rc;
     }
+    job->extended=ctx->extended;
     if (ctx->locked && ctx->stream_dma && ctx->vtcm_bytes>HMX_WORKSPACE) {
         job->dma=ctx->stream_dma;
         job->ring=ctx->vtcm+HMX_WORKSPACE;
         job->ring_bytes=ctx->vtcm_bytes-HMX_WORKSPACE;
-    }
+    } else if (job->extended) return AEE_EUNSUPPORTED;
     uint64_t start=qx_dsp_ticks();
     qx_workers_run(ctx,int_panels_job,job);
     if (ctx->counters) {
@@ -449,7 +450,7 @@ static int run_int_panels(qx_dsp_context *ctx,int_panels *job) {
         rows[0]+=(uint64_t)job->streamed*job->unit_rows;
         rows[1]+=(uint64_t)job->direct*job->unit_rows;
     }
-    return 0;
+    return job->failed ? AEE_EFAILED : 0;
 }
 
 int qx_dsp_int_rows(qx_dsp_context *ctx,unsigned type,unsigned n,unsigned k,const uint8_t *raw,size_t row_bytes,
@@ -909,6 +910,47 @@ int qx_dsp_compact_expert(qx_dsp_context *ctx,unsigned m,const uint16_t *x,
     return expert_impl(ctx,m,2048,512,x,(const uint16_t *)weights,
                        (const uint16_t *)(weights+gate_bytes),
                        (const uint16_t *)(weights+gate_bytes+up_bytes),y,types);
+}
+
+/* Move an extended record to the heap through the VTCM ring, one DMA transfer at a time. */
+static int extended_copy(qx_dsp_context *ctx,uint64_t source,uint8_t *dst,uint32_t bytes) {
+    int rc=acquire(ctx,4,0);
+    if (rc) return rc;
+    if (!ctx->locked || !ctx->expert_dma || ctx->vtcm_bytes<=HMX_WORKSPACE || qx_dma_open(ctx->expert_dma))
+        return AEE_EUNSUPPORTED;
+    uint8_t *ring=ctx->vtcm+HMX_WORKSPACE;
+    size_t ring_bytes=ctx->vtcm_bytes-HMX_WORKSPACE,chunk=ring_bytes<(1u<<20)?ring_bytes&~(size_t)127:1u<<20;
+    for (uint32_t at=0,n;at<bytes;at+=n) {
+        n=bytes-at<chunk?bytes-at:(uint32_t)chunk;
+        rc=qx_dma_start64(ctx->expert_dma,source+at,ring,ring_bytes,0,n);
+        if (!rc) rc=qx_dma_wait(ctx->expert_dma,100000);
+        if (rc) return rc;
+        memcpy(dst+at,ring,n);
+    }
+    return 0;
+}
+
+int qx_dsp_extended_expert(qx_dsp_context *ctx,unsigned m,const uint16_t *x,uint64_t source,uint32_t bytes,
+                           const uint32_t types[3],float *y) {
+    uint32_t base[3];
+    if (!ctx || !m || !x || !source || (source&127) || !bytes || (bytes&127) || !types || !y) return AEE_EBADPARM;
+    if (m<=QX_INT_MAX_ROWS && tiled_expert_types(types,base)) {
+        size_t gate=512*qx_dsp_row_bytes(types[0],2048),up=512*qx_dsp_row_bytes(types[1],2048);
+        const uint8_t *w=QX_EXTENDED_BASE;
+        ctx->extended=source;
+        int rc=expert_impl(ctx,m,2048,512,x,(const uint16_t *)w,(const uint16_t *)(w+gate),
+                           (const uint16_t *)(w+gate+up),y,types);
+        ctx->extended=0;
+        if (rc!=QX_TILE_FALLBACK) return rc;
+    }
+    /* The pointer path makes the same decisions as for a record in DDR, so the output is the same. */
+    uint8_t *heap=memalign(128,bytes);
+    if (!heap && qx_dsp_release_optional_heap(ctx)) heap=memalign(128,bytes);
+    if (!heap) return AEE_ENOMEMORY;
+    int rc=extended_copy(ctx,source,heap,bytes);
+    if (!rc) rc=qx_dsp_compact_expert(ctx,m,x,heap,types,y);
+    free(heap);
+    return rc;
 }
 
 int qx_dsp_staged_expert(qx_dsp_context *ctx,unsigned m,const uint16_t *x,

@@ -41,6 +41,7 @@ void qx_workers_run(qx_dsp_context *c,qx_worker_job job,void *arg) { abort(); }
 int qx_dsp_q5_head_matmul(qx_dsp_context *c,const qx_q5_head_window *w,unsigned m,const uint16_t *a,const void *b,size_t bytes,float *out,size_t count,qx_activation_panel *p,qx_q5_head_pick *pick) { abort(); }
 int qx_dsp_expert(qx_dsp_context *c,uint32_t m,uint32_t h,uint32_t n,const uint16_t *a,const uint16_t *g,const uint16_t *u,const uint16_t *d,float *out) { abort(); }
 int qx_dsp_compact_expert(qx_dsp_context *c,unsigned m,const uint16_t *a,const uint8_t *w,const uint32_t t[3],float *out) { abort(); }
+int qx_dsp_extended_expert(qx_dsp_context *c,unsigned m,const uint16_t *a,uint64_t s,uint32_t b,const uint32_t t[3],float *o) { abort(); }
 #pragma clang diagnostic pop
 
 enum { SLOT=7, NORM_KEY=256, EPOCH=11, HINT=13 };

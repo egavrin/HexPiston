@@ -48,6 +48,9 @@ struct qx_model {
     uint32_t *next;
     qx_pack *pack;
     routed_cache cache;
+    /* Cache slots that the DSP may read until the reply to the last resume. */
+    struct { routed_slot *slot; uint32_t generation; } pins[QG_TOP];
+    unsigned pin_count;
     host_bank bank[QG_BANKS];
     uint64_t bank_bytes[2], copy_bytes[QG_COPY_GROUPS];
     uint64_t rpc_count,matrix_rpc_count;
@@ -69,6 +72,14 @@ static double now(void) {
     return (double)t.tv_sec+1e-9*t.tv_nsec;
 }
 static void *payload(qx_model *m) { return m->packet+sizeof(qg_request); }
+static int free_cache(qx_model *m) {
+    for (unsigned l=0;l<40;++l) if (m->cache.arena[l]) {
+        int rc=qx_hmx_extended_free(m->cache.arena[l],m->cache.fd[l],(uint32_t)routed_cache_share(&m->cache));
+        if (rc) return rc;
+        m->cache.arena[l]=NULL;
+    }
+    return 0;
+}
 static int send_rpc(qx_model *m,unsigned op,const void *in,size_t bytes,void *out,size_t size) {
     double start=now();
     ++m->rpc_count;
@@ -405,14 +416,10 @@ static int ensure_expert(qx_model *m,unsigned expert,unsigned *result) {
                 ++m->cache.batch;
                 cached=routed_cache_slot(&m->cache,m->layer,expert,r.total,&hit);
             }
-            if (!cached) TRY(compact_read(m,NULL,NULL,0,expert,bank_data(m),r.total));
-            else {
-                if (!hit) {
-                    TRY(compact_read(m,NULL,NULL,0,expert,routed_cache_data(cached),r.total));
-                    cached->valid=1;
-                }
-                memcpy(bank_data(m),routed_cache_data(cached),r.total);
-            }
+            /* O_DIRECT cannot write a DMA-BUF slot, so a miss reaches the slot through the payload. */
+            if (!hit) TRY(compact_read(m,NULL,NULL,0,expert,bank_data(m),r.total));
+            if (cached && !hit) { memcpy(routed_cache_data(cached),bank_data(m),r.total); cached->valid=1; }
+            else if (cached) memcpy(bank_data(m),routed_cache_data(cached),r.total);
         } else {
             unsigned offset=0;
             for (unsigned i=0;i<3;++i) {
@@ -554,15 +561,22 @@ int qx_model_open(qx_model **out,qx_pack *pack,qx_hmx *hmx,unsigned context,unsi
     m->trunk=trunk; m->hmx=hmx; m->context=context; m->first=first; m->last=last;
     m->embedding=embedding; m->ple_table=ple_table; m->pack=pack;
     fprintf(stderr,"compact_expert_source=pack pack_variant=%s\n",qx_pack_variant(pack));
-    m->cache.budget=(size_t)2048<<20;
-    m->cache.arena=aligned_alloc(ROUTED_SLOT_ALIGN,m->cache.budget);
-    if (!m->cache.arena) {
-        fprintf(stderr,"cannot allocate the 2048 MiB expert cache (rc=-2)\n");
-        free(m->packet);free(m);return -2;
+    /* 51 MiB per layer (2040 MiB): each extended buffer is a whole number of MiB. */
+    m->cache.budget=(size_t)40*51<<20;
+    int rc=0;
+    unsigned l=0;
+    for (;l<40 && !rc;++l) {
+        void *arena=NULL;
+        rc=qx_hmx_extended_alloc(hmx,(uint32_t)routed_cache_share(&m->cache),&arena,&m->cache.fd[l]);
+        m->cache.arena[l]=arena;
     }
-    int rc=qx_hmx_reset(hmx);
+    if (rc) {
+        fprintf(stderr,"cannot allocate the extended expert cache: layer=%u rc=0x%x\n",l-1,rc);
+        free_cache(m); free(m->packet); free(m); return -2;
+    }
+    rc=qx_hmx_reset(hmx);
     if (!rc) rc=rpc(m,QG_INIT,(qg_request){.rows=context,.layer=first,.id=last,.flag=1},0,NULL,0);
-    if (rc) { free(m->cache.arena); free(m->packet); free(m); return rc; }
+    if (rc) { free_cache(m); free(m->packet); free(m); return rc; }
     qx_weights_advise_ple_random(trunk);
     *out=m; return 0;
 }
@@ -573,7 +587,9 @@ int qx_model_close(qx_model *m) {
     TRY(qx_hmx_reset(m->hmx));
     TRY(qx_hmx_bank_close(&m->route_stage));
     for (unsigned i=0;i<QG_WINDOWS;++i) TRY(qx_hmx_bank_close(&m->windows[i]));
-    free(m->cache.arena); free(m->plan); free(m->packet); free(m); return 0;
+    /* The reset above closed the DSP graph, which unmapped the extended arenas. */
+    TRY(free_cache(m));
+    free(m->plan); free(m->packet); free(m); return 0;
 }
 int qx_model_dsp_memory(qx_model *m,uint64_t *retained_bytes,uint64_t *peak_bytes) {
     if (!m || !retained_bytes || !peak_bytes) return -1;

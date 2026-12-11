@@ -32,6 +32,10 @@ typedef struct {
     /* A QX_KERNEL_* class. Worker i writes busy[i]. All workers add their DMA wait. Both in qtimer ticks. */
     unsigned kind;
     uint64_t busy[8],dma_wait;
+    /* Nonzero: encoded is an offset from QX_EXTENDED_BASE at this DSP address. Only DMA reads it, and any unit
+       that DMA cannot move sets failed instead of a DDR read. */
+    uint64_t extended;
+    int failed;
 } int_panels;
 
 /* The plane-major kernel. Type 13 is the vocabulary head. */
@@ -55,6 +59,11 @@ static inline const uint8_t *int_panels_start(const int_panels *j,qx_dma *dma,un
     size_t prefix=(-(uintptr_t)src)&127;
     /* A chunk without one aligned 128-byte block stays in DDR. */
     if (bytes<prefix+128) return NULL;
+    if (j->extended) {
+        if (prefix || (bytes&127)) return NULL;
+        uint64_t at=j->extended+(uint64_t)(src-QX_EXTENDED_BASE);
+        return qx_dma_start64(dma,at,j->ring,j->ring_bytes,half+128,bytes) ? NULL : j->ring+half+128;
+    }
     size_t length=(bytes-prefix)&~(size_t)127;
     uint8_t *dst=j->ring+half+128-prefix;
     memcpy(dst,src,prefix);
@@ -108,6 +117,7 @@ static void int_panels_work(int_panels *j,unsigned index,unsigned count) {
         }
     }
     if (at==end) return;
+    if (j->extended) { j->failed=1; return; }
     int_panels_run(j,j->encoded+at*ub,at,end-at);
     __atomic_fetch_add(&j->direct,end-at,__ATOMIC_RELAXED);
 }

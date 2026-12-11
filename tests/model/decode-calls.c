@@ -1,6 +1,7 @@
 /* Count the RPC calls of one decode token without a FastRPC device. A scripted DSP gives each layer two routed misses.
-   A mapped stage goes to the DSP in the resume: each layer takes READY and RESUME, and no PUBLISH.
-   A refused stage repeats the wait, and that layer and all later ones publish inline.
+   Cache slot references go to the DSP in the resume: each layer takes READY and RESUME, and no PUBLISH or copy.
+   The slots stay pinned until the resume reply. A slot that changed meanwhile fails the token.
+   Without cache slots, each layer publishes inline.
    Run: clang -std=gnu11 -O2 -Iinclude -Ihx tests/model/decode-calls.c -lm -Wl,-undefined,dynamic_lookup -o decode-calls
    (on Linux, use -Wl,--unresolved-symbols=ignore-all) && ./decode-calls */
 #include "../../model/graph_host.c"
@@ -38,9 +39,9 @@ int qx_pack_read_range(const qx_pack *pack,unsigned layer,unsigned expert,uint64
 }
 
 /* The scripted DSP. */
-static unsigned layer,ticket,refuse_layer=UINT32_MAX,calls[4],next_slot=QG_FIXED_SLOTS;
-static uint64_t generation;
+static unsigned layer,ticket,stale_layer=UINT32_MAX,calls[4],next_slot=QG_FIXED_SLOTS;
 static int refused;
+static qx_model *current;
 static unsigned start_flags;
 enum { START, READY_CALL, RESUME, PUBLISH };
 static void expert_wait(qg_reply *r,unsigned flags) {
@@ -82,15 +83,19 @@ int qx_hmx_command(qx_hmx *hmx,uint32_t op,const void *in,size_t ni,void *out,si
     assert(p.src==QG_NEED_EXPERTS && p.rows==MISSES);
     if (refused) assert(!bytes);
     else {
-        qx_bank_span span;
-        assert(bytes==sizeof(span));
-        memcpy(&span,data,sizeof(span));
-        assert(span.generation>generation && span.length==MISSES*(4+sizeof(qg_bank_spec)+RECORD));
-        generation=span.generation;
-        if (layer==refuse_layer) {
-            refused=1;
-            expert_wait(out,QG_REPLY_STAGE_REFUSED);
-            return 0;
+        /* One reference for each key, in order, to a pinned slot that holds the record bytes. */
+        assert(bytes==MISSES*sizeof(qg_expert_ref));
+        const routed_cache *c=&current->cache;
+        for (unsigned i=0;i<MISSES;++i) {
+            qg_expert_ref r;
+            memcpy(&r,data+i*sizeof(r),sizeof(r));
+            assert(r.spec.key==qg_expert_key(layer,10+i) && r.spec.kind==QG_BANK_EXPERT && r.length==RECORD);
+            assert(r.fd==100+(int)layer && r.extent==routed_cache_share(c) && r.offset%4096==0 && r.offset<r.extent);
+            const uint8_t *record=c->arena[layer]+r.offset;
+            for (unsigned b=0;b<RECORD;++b) assert(record[b]==10+i);
+            routed_slot *slot=(routed_slot *)(c->arena[layer]+r.offset-ROUTED_SLOT_ALIGN);
+            assert(slot->valid && slot->pins==1 && current->pin_count==MISSES);
+            if (layer==stale_layer) ++slot->generation;
         }
     }
     if (++layer==LAYERS) {
@@ -113,23 +118,30 @@ static qx_model *open_model(void) {
     m->plan_count=LAYERS;
     m->epoch=1;
     m->stats.fixed_windows=1;
-    m->cache.budget=LAYERS*MISSES*RECORD*2;
-    m->cache.arena=malloc(m->cache.budget);
-    assert(m->cache.arena);
+    /* Four slots of 8 KiB in each layer. */
+    m->cache.budget=LAYERS*4*8192;
+    uint8_t *block=aligned_alloc(4096,m->cache.budget);
+    assert(block);
+    for (unsigned l=0;l<LAYERS;++l) { m->cache.arena[l]=block+l*4*8192; m->cache.fd[l]=100+l; }
+    current=m;
     return m;
+}
+static void drop_cache(qx_model *m) {
+    free(m->cache.arena[0]);
+    memset(m->cache.arena,0,sizeof(m->cache.arena));
 }
 static void close_model(qx_model *m) {
     close_routed_pool(m);
     if (m->route_stage) qx_hmx_bank_close(&m->route_stage);
-    free(m->cache.arena); free(m->plan); free(m->packet); free(m);
+    drop_cache(m); free(m->plan); free(m->packet); free(m);
 }
 static unsigned token(qx_model *m) {
-    layer=ticket=0; refused=0; generation=0;
+    layer=ticket=0;
     memset(calls,0,sizeof(calls));
     const uint32_t id=7;
     uint32_t next=0;
     assert(!resident_plan(m,QG_DECODE_START,&id,1,&next,NULL));
-    assert(next==NEXT_TOKEN && layer==LAYERS && !m->route_stage_pending);
+    assert(next==NEXT_TOKEN && layer==LAYERS && !m->route_stage_pending && !m->pin_count);
     return calls[START]+calls[READY_CALL]+calls[RESUME]+calls[PUBLISH];
 }
 
@@ -140,29 +152,34 @@ int main(void) {
            calls[START],calls[READY_CALL],calls[RESUME],calls[PUBLISH],total);
     /* Before the merge the same token took a PUBLISH for each layer: 1+3*40=121 calls. */
     assert(calls[START]==1 && calls[READY_CALL]==LAYERS && calls[RESUME]==LAYERS && !calls[PUBLISH] && total==1+2*LAYERS);
-    assert(!m->stage_disabled && m->stats.routed_groups==LAYERS);
-    close_model(m);
-
-    m=open_model();
-    refuse_layer=5;
+    assert(!m->route_stage && m->stats.routed_groups==LAYERS && m->cache.misses==LAYERS*MISSES);
+    /* The second token hits every slot: no read, the same references, and all pins released. */
+    uint64_t read=m->cache.read_bytes;
     total=token(m);
-    printf("refused at layer 5: start=%u ready=%u resume=%u publish=%u total=%u\n",
-           calls[START],calls[READY_CALL],calls[RESUME],calls[PUBLISH],total);
-    /* Layer 5 adds one resume and one inline publish. Later layers take READY, PUBLISH, and RESUME. */
-    assert(calls[READY_CALL]==LAYERS && calls[RESUME]==LAYERS+1 && calls[PUBLISH]==LAYERS-5);
-    assert(m->stage_disabled && !m->route_stage && m->stats.routed_map_fallbacks==1);
+    assert(total==1+2*LAYERS && m->cache.read_bytes==read && m->cache.hits==LAYERS*MISSES);
+    for (unsigned l=0;l<LAYERS;++l)
+        for (unsigned i=0;i<4;++i) assert(!((routed_slot *)(m->cache.arena[l]+i*8192))->pins);
     close_model(m);
 
-    /* The inline path alone, as without a stage, keeps three calls per layer. */
+    /* A referenced slot that changes before the reply fails the token, and its pin is released. */
     m=open_model();
-    m->stage_disabled=1;
-    refuse_layer=UINT32_MAX;
-    layer=ticket=0; refused=1; generation=0;
-    memset(calls,0,sizeof(calls));
+    stale_layer=5;
+    layer=ticket=0;
     const uint32_t id=7;
     uint32_t next=0;
+    assert(resident_plan(m,QG_DECODE_START,&id,1,&next,NULL)==-1);
+    assert(layer==6 && !m->pin_count);
+    stale_layer=UINT32_MAX;
+    close_model(m);
+
+    /* Without cache slots, each layer publishes inline: three calls per layer. */
+    m=open_model();
+    drop_cache(m);
+    layer=ticket=0; refused=1;
+    memset(calls,0,sizeof(calls));
     assert(!resident_plan(m,QG_DECODE_START,&id,1,&next,NULL) && next==NEXT_TOKEN);
     assert(calls[START]==1 && calls[READY_CALL]==LAYERS && calls[PUBLISH]==LAYERS && calls[RESUME]==LAYERS);
+    refused=0;
     close_model(m);
 
     /* A refused flag without a staged resume is a protocol error. */
@@ -171,6 +188,6 @@ int main(void) {
     start_flags=QG_REPLY_STAGE_REFUSED;
     assert(resident_plan(m,QG_DECODE_START,&id,1,&next,NULL)==-1);
     close_model(m);
-    puts("PASS decode token takes READY and RESUME per layer, refused stage falls back to inline publish");
+    puts("PASS decode token sends pinned slot references in READY and RESUME per layer, stale slot fails, no slot publishes inline");
     return 0;
 }

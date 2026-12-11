@@ -27,6 +27,10 @@ int qx_hmx_bank_publish(qx_hmx_bank *bank,uint32_t used);
 int qx_hmx_bank_cancel(qx_hmx_bank *bank);
 int qx_hmx_bank_slice(const qx_hmx_bank *bank,uint32_t offset,uint32_t length,qx_bank_span *span);
 int qx_hmx_bank_close(qx_hmx_bank **bank);
+/* Host memory that a graph maps in the extended DSP address space and reads only by DMA. It takes no 32-bit
+   DSP address space. Free it after the DSP state that maps it is reset. */
+int qx_hmx_extended_alloc(qx_hmx *session,uint32_t bytes,void **base,int32_t *fd);
+int qx_hmx_extended_free(void *base,int32_t fd,uint32_t bytes);
 #define QX_HMX_SLOT_BYTES (8u * 1024u * 1024u)
 #define QX_HMX_GRAPH_BASE 256u
 

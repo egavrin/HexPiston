@@ -74,6 +74,10 @@ int qx_dsp_dense_hvx(unsigned version,unsigned type,unsigned n,unsigned k,const 
 void qx_dsp_dense_tile(unsigned type,const uint8_t *block,unsigned lanes,unsigned group,uint16_t *out);
 int qx_dsp_compact_expert(qx_dsp_context *ctx, unsigned m, const uint16_t *x,
                           const uint8_t *weights,const uint32_t types[3],float *y);
+/* An expert record at a 40-bit DSP address of an extended FD mapping, which only DMA reads.
+   A failed transfer fails the call. A record that the integer path declines goes to the heap through VTCM first. */
+int qx_dsp_extended_expert(qx_dsp_context *ctx,unsigned m,const uint16_t *x,uint64_t source,uint32_t bytes,
+                           const uint32_t types[3],float *y);
 typedef struct { unsigned panels,handoffs; } qx_expert_dma_counts;
 /* The caller holds a mapped bank lease until this call and its DMA transfers finish. */
 int qx_dsp_staged_expert(qx_dsp_context *ctx,unsigned m,const uint16_t *x,

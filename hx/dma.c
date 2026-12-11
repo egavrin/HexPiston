@@ -4,7 +4,8 @@
 #include <hexagon_protos.h>
 
 enum { DMA_IDLE=0, DMA_RUNNING=1, DMA_STATUS_MASK=3 };
-_Static_assert(offsetof(qx_dma,source)==8 && offsetof(qx_dma,destination)==12,"v81 1-D descriptor layout");
+_Static_assert(offsetof(qx_dma,source)==8 && offsetof(qx_dma,destination)==12 && offsetof(qx_dma,offset)==28,
+               "v81 1-D and 2-D descriptor layout");
 
 int qx_dma_open(qx_dma *dma) {
     if (!dma || ((uintptr_t)dma&127) || dma->active) return AEE_EBADPARM;
@@ -34,6 +35,26 @@ int qx_dma_start(qx_dma *dma,const void *source,size_t source_bytes,size_t sourc
     dma->control=(uint32_t)length | (3u<<28);
     dma->source=src;
     dma->destination=dst;
+    dma->active=1;
+    __asm__ volatile("release(%0):at" : : "r"(dma) : "memory");
+    Q6_dmstart_A(dma);
+    return 0;
+}
+/* One row of a type-10 2-D descriptor carries bits 32 to 39 of the source address. */
+int qx_dma_start64(qx_dma *dma,uint64_t source,void *vtcm,size_t grant_bytes,size_t vtcm_offset,size_t length) {
+    if (!dma || !dma->ready || dma->active || !length || (length&127) || length>0xffffffu || !source ||
+        (source&127) || (source>>40) || source+length-1<source || !range(vtcm,grant_bytes,vtcm_offset,length))
+        return AEE_EBADPARM;
+    dma->engine_status=Q6_R_dmpoll();
+    if ((dma->engine_status&DMA_STATUS_MASK)!=DMA_IDLE) return AEE_EBADSTATE;
+    dma->next=0;
+    dma->control=(uint32_t)length | (1u<<24) | (3u<<28);
+    dma->source=(uint32_t)source;
+    dma->destination=(uint32_t)((uintptr_t)vtcm+vtcm_offset);
+    dma->type=10u | (uint32_t)(source>>32)<<8;
+    dma->rows=(uint32_t)length | (1u<<24);
+    dma->stride=(uint32_t)length<<8;
+    dma->offset=0;
     dma->active=1;
     __asm__ volatile("release(%0):at" : : "r"(dma) : "memory");
     Q6_dmstart_A(dma);
