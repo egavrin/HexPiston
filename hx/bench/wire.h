@@ -7,7 +7,7 @@
 enum { QB_EMPTY=160, QB_COPY, QB_DDR, QB_VTCM, QB_DECODE, QB_FP16, QB_PACKED, QB_HVX, QB_DDR_FLUSH,
        QB_DIAG_MEMCPY, QB_DIAG_WORD, QB_DIAG_WORD_FLUSH, QB_MAP_READ, QB_MAP_OWNED, QB_DMA, QB_PROD_SERIAL, QB_PROD_WORKERS, QB_DENSE_DIRECT, QB_DENSE_HVX, QB_EXPERT_REFERENCE, QB_EXPERT_PIPELINE,
        QB_DENSE64_REFERENCE, QB_DENSE64, QB_POISON_REFERENCE, QB_POISON_CANDIDATE, QB_EXPERT_AUTO,
-       QB_EXPERT_WIDE_REFERENCE, QB_EXPERT_WIDE, QB_EXPERT_WIDE_FALLBACK, QB_DENSE64_PAIR, QB_END };
+       QB_EXPERT_WIDE_REFERENCE, QB_EXPERT_WIDE, QB_EXPERT_WIDE_FALLBACK, QB_DENSE64_PAIR, QB_KERNEL_RATE, QB_END };
 static inline int qb_valid_opcode(unsigned op) { return op>=QB_EMPTY && op<QB_END; }
 enum { QB_DMA_BYTES=2u<<20 };
 typedef struct { uint32_t tile,buffers,seed; } qb_dma_request;
@@ -16,6 +16,11 @@ typedef struct {
     uint32_t stage,status,grant,checked_words,engine_status,retained,release_status;
 } qb_dma_result;
 typedef struct { uint32_t type, m, n, k; } qb_shape;
+/* QB_KERNEL_RATE runs one integer kernel on synthetic weights: a DDR-sized buffer once, or an L2-sized slice many times. */
+enum { QB_RATE_HEAD, QB_RATE_DENSE, QB_RATE_Q2K, QB_RATE_Q4K, QB_RATE_Q2K_TILED, QB_RATE_Q4K_TILED, QB_RATE_KERNELS };
+enum { QB_RATE_DDR_BYTES=64u<<20 };
+typedef struct { uint32_t kernel, workers, cached, m; } qb_rate_request;
+typedef struct { uint64_t wall_us, slowest_us, bytes; uint32_t status, ran, slice; float checksum; } qb_rate_result;
 typedef struct { uint32_t types[3],m; } qb_expert_shape;
 typedef struct { qb_expert_shape expert; uint32_t shared; } qb_wide_expert_shape;
 typedef struct { uint32_t bytes, seed; } qb_memory;

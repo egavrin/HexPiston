@@ -1,0 +1,100 @@
+#include <math.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include "k_int.h"
+#include "k_tile_int.h"
+#include "int_fixture.h"
+
+#if defined(__HVX__)
+#include <hexagon_sim_timer.h>
+#include <hexagon_standalone.h>
+#endif
+
+/* The host writes raw and tiled Q2_K and Q4_K rows, FP16 rows and a double-precision reference from the
+   vendor decoder. The v81 simulator runs the tiled kernel on all rows, and times it against the row-major kernel. */
+enum { N=64, K=512, INPUTS=INT_INPUTS, TYPES=2, Q2_BYTES=N*(K/256)*84, Q4_BYTES=N*(K/256)*144 };
+
+typedef struct {
+    uint8_t q2[Q2_BYTES], q4[Q4_BYTES], tiled2[Q2_BYTES], tiled4[Q4_BYTES];
+    uint16_t input[INPUTS*K];
+    float expected[TYPES][INPUTS*N];
+} fixture;
+
+static fixture f;
+static const unsigned types[TYPES]={10,12};
+
+#if !defined(__HVX__)
+#include "../../weights/vendor/decode.inc"
+static float weights[N*K];
+
+static void generate(void) {
+    uint32_t state=31;
+    int_inputs(&state,K,f.input);
+    for (unsigned t=0;t<TYPES;++t) {
+        unsigned bytes=t?144:84;
+        uint8_t *raw=t?f.q4:f.q2;
+        for (unsigned r=0;r<N;++r) for (unsigned b=0;b<K/256;++b) {
+            uint8_t *block=raw+(r*(K/256)+b)*bytes;
+            uint16_t d=half(0.0004f*(1+r+3*b)*((r+b)%3 ? 1.0f : -1.0f)),dmin=half(0.0003f*(2+r)*(b ? -1.0f : 1.0f));
+            /* Block 1 of rows 1 and 33 holds the largest value in every field. */
+            unsigned d_at=t?0:80,first=t?4:0,last=t?bytes:80;
+            for (unsigned i=first;i<last;++i) block[i]=r%32==1 && b==1 ? 255 : lcg(&state)>>24;
+            memcpy(block+d_at,&d,2);
+            memcpy(block+d_at+2,&dmin,2);
+            if (t) qz_decode_q4_k(block,weights+r*K+256*b,256);
+            else qz_decode_q2_k(block,weights+r*K+256*b,256);
+        }
+        qx_k_tile_rows(types[t],N,K,t?f.tiled4:f.tiled2,raw,1);
+        int_reference(weights,N,K,f.input,f.expected[t]);
+    }
+}
+#endif
+
+int main(int argc,char **argv) {
+    if (argc!=2) return 2;
+#if !defined(__HVX__)
+    generate();
+    FILE *file=fopen(argv[1],"wb");
+    return !file || fwrite(&f,sizeof(f),1,file)!=1 || fclose(file);
+#else
+    SIM_ACQUIRE_HVX;
+    FILE *file=fopen(argv[1],"rb");
+    if (!file || fread(&f,sizeof(f),1,file)!=1) return 1;
+    fclose(file);
+    unsigned failures=0;
+    qx_int_row *rows=memalign(128,INPUTS*sizeof(*rows));
+    qx_k_int_row *prepared=memalign(128,TYPES*INPUTS*sizeof(*prepared));
+    static float actual[INPUTS*N];
+    if (!rows || !prepared) return 1;
+    for (unsigned n=0;n<INPUTS;++n) {
+        if (qx_int_quantize(f.input+n*K,K,rows+n)) return 1;
+        qx_int_half_sums(rows+n,K);
+        for (unsigned t=0;t<TYPES;++t) qx_k_int_prepare(types[t],rows+n,K,prepared+t*INPUTS+n);
+    }
+    for (unsigned t=0;t<TYPES;++t) {
+        memset(actual,0,sizeof(actual));
+        k_tile_matmul(types[t],N,K,t?f.tiled4:f.tiled2,rows,INPUTS,actual,N);
+        for (unsigned n=0;n<INPUTS;++n) failures+=int_failed("k_tile",types[t],n,actual+n*N,f.expected[t]+n*N,N);
+        /* One row alone gives the same values as row 0 of the six-row call. */
+        static float single_row[N];
+        k_tile_matmul(types[t],N,K,t?f.tiled4:f.tiled2,rows,1,single_row,N);
+        unsigned same=!memcmp(single_row,actual,sizeof(single_row));
+        printf("k_tile type=%u one_row_equals_row0_of_six=%u\n",types[t],same);
+        failures+=!same;
+    }
+    hexagon_sim_init_timer();
+    for (unsigned t=0;t<TYPES;++t) for (unsigned tiled=0;tiled<2;++tiled) for (unsigned m=1;m<=INPUTS;++m) {
+        hexagon_sim_clear_timer();
+        hexagon_sim_start_timer();
+        if (tiled) k_tile_matmul(types[t],N,K,t?f.tiled4:f.tiled2,rows,m,actual,N);
+        else k_int_matmul(types[t],N,K,t?f.q4:f.q2,prepared+t*INPUTS,m,actual,N);
+        hexagon_sim_end_timer();
+        printf("integer_path type=%u layout=%s rows=%u weights=%u ",types[t],tiled?"tiled":"row_major",m,N*K);
+        hexagon_sim_show_timer(stdout);
+    }
+    printf("k_tile failures=%u\n",failures);
+    return failures!=0;
+#endif
+}

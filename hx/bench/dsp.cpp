@@ -27,10 +27,19 @@
 #pragma weak qurt_mem_cache_clean
 #include <stdlib.h>
 #include <string.h>
+#include "../compact_workers.h"
+#include "../k_int.h"
+#include "../k_tile_int.h"
+// The kernel headers are C. C++ spells restrict as __restrict.
+#define restrict __restrict
+#include "../q5_head_int.h"
+#include "../dense_int.h"
+#undef restrict
 
 namespace {
 #include "../compact_decode.hpp"
 #include "parallel_dsp.inc"
+#include "rate_dsp.inc"
 
 float hvx_dot(const uint16_t *a,const uint16_t *b,unsigned k) {
     HVX_Vector zero=Q6_V_vzero();
@@ -365,6 +374,7 @@ extern "C" int qb_dsp(qx_dsp_context *ctx,uint32_t op,const void *in,size_t ni,v
         memcpy(out,&result,sizeof(result));
         return rc;
     }
+    if (op==QB_KERNEL_RATE) return rate_probe(ctx,in,ni,out,no);
     if (op==QB_DMA) return qb_dma_probe(in,ni,out,no);
     if (op==QB_MAP_READ || op==QB_MAP_OWNED) return map_read(op==QB_MAP_OWNED,in,ni,out,no);
     if (op==QB_POISON_REFERENCE || op==QB_POISON_CANDIDATE) {

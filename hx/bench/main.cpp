@@ -471,6 +471,26 @@ static int dense_check(qx_hmx *session,qx_weights *file,const char *name,unsigne
     return !passed;
 }
 
+// Kernel rate with weights in L2 against weights in DDR, for each kernel, worker count and row count.
+static int kernel_rate(qx_hmx *session) {
+    const char *names[]={"head_q5k","dense_q8_0","expert_q2k","expert_q4k","expert_q2k_tiled","expert_q4k_tiled"};
+    for (unsigned rep=0;rep<2;++rep) for (unsigned kernel=0;kernel<QB_RATE_KERNELS;++kernel)
+    for (unsigned workers:{1u,8u}) for (unsigned m:{1u,6u}) for (unsigned cached=0;cached<2;++cached) {
+        qb_rate_request q={kernel,workers,cached,m};
+        qb_rate_result r={};
+        Time t;
+        if (parallel_invoke(session,QB_KERNEL_RATE,&q,sizeof(q),&r,sizeof(r),t)) return 1;
+        bool ok=!r.status && r.wall_us;
+        std::printf("kernel_rate kernel=%s workers=%u m=%u buffer=%s slice_bytes=%u bytes=%llu rep=%u warmup=%u "
+                    "status=0x%x ran=%u wall_us=%llu slowest_us=%llu wall_GB_s=%.3f passed=%u\n",
+                    names[kernel],workers,m,cached?"l2_repeat":"ddr",r.slice,(unsigned long long)r.bytes,rep,rep==0,
+                    r.status,r.ran,(unsigned long long)r.wall_us,(unsigned long long)r.slowest_us,
+                    ok?(double)r.bytes/r.wall_us/1000:0,ok);
+        if (!ok) return 1;
+    }
+    return 0;
+}
+
 int main(int argc,char **argv) {
     setvbuf(stdout,nullptr,_IOLBF,0);
     if (argc==4 && !strcmp(argv[1],"storage")) return qb_storage(argv[2],argv[3]);
@@ -506,6 +526,7 @@ int main(int argc,char **argv) {
     }
     bool production_workers=argc==3 && !strcmp(argv[1],"production-workers");
     bool parallel_ddr=argc==2 && !strcmp(argv[1],"hvx-ddr");
+    bool rate=argc==2 && !strcmp(argv[1],"kernel-rate");
     bool parallel_expert=argc==3 && !strcmp(argv[1],"hvx-expert");
     bool pool=(argc==3 || argc==4) && !strcmp(argv[1],"map-pool");
     unsigned bank_mib=0,target_mib=1792;
@@ -532,8 +553,8 @@ int main(int argc,char **argv) {
     bool memory=calibrate || (argc==2 && !strcmp(argv[1],"memory"));
     bool panel=(argc==3 || argc==4) && !strcmp(argv[1],"quant");
     bool head=(argc==3 || argc==4) && !strcmp(argv[1],"head");
-    if (!expert_pipeline && !expert_wide && !dense && !production_workers && !parallel_ddr && !parallel_expert && !pool && !dma && !map && !diagnosis && !rpc && !memory && !panel && !head) {
-        std::fprintf(stderr,"Usage: qx-bench expert-pipeline TRUNK [CAPTURE] | expert-wide TRUNK CAPTURE [EXPERT M [OFFSET]] | dense-hvx TRUNK TENSOR 1 N | dense TRUNK TENSOR M N | dense64 TRUNK TENSOR {M|sweep} N | production-workers TRUNK | hvx-ddr | hvx-expert TRUNK | dma | calibrate | rpc | rpc-diagnose | memory | map | map-owned | map-pool BANK_MIB [TARGET_MIB] | storage TRUNK PLE | quant TRUNK [REPEATS] | head TRUNK [REPEATS]\n");
+    if (!expert_pipeline && !expert_wide && !dense && !production_workers && !parallel_ddr && !rate && !parallel_expert && !pool && !dma && !map && !diagnosis && !rpc && !memory && !panel && !head) {
+        std::fprintf(stderr,"Usage: qx-bench expert-pipeline TRUNK [CAPTURE] | expert-wide TRUNK CAPTURE [EXPERT M [OFFSET]] | dense-hvx TRUNK TENSOR 1 N | dense TRUNK TENSOR M N | dense64 TRUNK TENSOR {M|sweep} N | production-workers TRUNK | hvx-ddr | kernel-rate | hvx-expert TRUNK | dma | calibrate | rpc | rpc-diagnose | memory | map | map-owned | map-pool BANK_MIB [TARGET_MIB] | storage TRUNK PLE | quant TRUNK [REPEATS] | head TRUNK [REPEATS]\n");
         return 2;
     }
     unsigned repeats=panel?5:1;
@@ -548,6 +569,7 @@ int main(int argc,char **argv) {
     qx_weights *file=nullptr;
     if (!rc && production_workers) rc=production_workers_check(session,argv[2]);
     if (!rc && parallel_ddr) rc=parallel_ddr_sweep(session);
+    if (!rc && rate) rc=kernel_rate(session);
     if (!rc && parallel_expert) rc=parallel_expert_sweep(session,argv[2]);
     if (!rc && pool) rc=qb_pool(session,bank_mib,target_mib);
     if (!rc && dma) rc=dma_sweep(session);

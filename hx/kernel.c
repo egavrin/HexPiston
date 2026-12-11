@@ -16,6 +16,9 @@
 #include "q5_head_argmax.h"
 #include "int_panels.h"
 
+/* An internal result: the integer path declined a tiled expert. */
+enum { QX_TILE_FALLBACK=0x7174696c };
+
 enum { WIDTH = 32, TILE = 2048 };
 enum { MIN_WORKSPACE=4*TILE, MAX_WORKSPACE=1u<<20 };
 /* HMX users stay below HMX_WORKSPACE. The integer kernels stream weights through the VTCM above it. */
@@ -441,6 +444,13 @@ int qx_dsp_int_rows(qx_dsp_context *ctx,unsigned type,unsigned n,unsigned k,cons
     return run_int_panels(ctx,&job);
 }
 
+int qx_dsp_int_tiles(qx_dsp_context *ctx,unsigned type,unsigned n,unsigned k,const uint8_t *tiles,size_t row_bytes,
+                     const void *rows,unsigned m,float *y) {
+    int_panels job={type,n,k,tiles,QX_K_TILE_ROWS*row_bytes,rows,m,y,n,.dma=NULL,.unit_rows=QX_K_TILE_ROWS,
+                    .kernel=int_panels_matmul,.kind=ctx->stream_expert?QX_KERNEL_EXPERT:QX_KERNEL_DENSE};
+    return run_int_panels(ctx,&job);
+}
+
 /* One to QX_INT_MAX_ROWS rows take the integer HVX path. Its output is not bit-equal to the HMX path.
    Returns nonzero when it wrote the output or set *rc. A non-finite row leaves all rows to the HMX path.
    shortcut: each matrix converts its rows again, hold them for each source register if a profile shows it. */
@@ -803,6 +813,9 @@ static int expert_impl(qx_dsp_context *ctx, uint32_t m, uint32_t h, uint32_t f,
     ctx->stream_expert=1;
     if (!rc && types && types[0]==types[1] && stride && (const uint8_t *)up==(const uint8_t *)gate+(size_t)f*stride)
         fused=qx_dsp_int_matmul(ctx,types[0],m,2*f,h,x,(const uint8_t *)gate,stride,g,&rc);
+    /* Only the integer path reads tiled weights. The caller converts them back to GGUF rows for the other paths. */
+    int tiled=types && qx_k_tile_base(types[0]);
+    if (!rc && !fused && tiled) rc=QX_TILE_FALLBACK;
     if (!rc && !fused && types) {
         qx_activation_panel activations;
         if (!qx_dsp_row_bytes(types[0],h)) rc=AEE_EBADPARM;
@@ -818,7 +831,10 @@ static int expert_impl(qx_dsp_context *ctx, uint32_t m, uint32_t h, uint32_t f,
             size_t at=fused ? i/f*2*f+i%f : i;
             middle[i]=expert_swiglu(g[at],fused ? g[at+f] : u[i]);
         }
-        rc=types ? qx_dsp_compact_matmul(ctx,types[2],m,h,f,middle,down,y) : qx_dsp_matmul(ctx,m,h,f,middle,down,y);
+        if (tiled) {
+            if (!qx_dsp_int_matmul(ctx,types[2],m,h,f,middle,(const uint8_t *)down,qx_dsp_row_bytes(types[2],f),y,&rc))
+                rc=QX_TILE_FALLBACK;
+        } else rc=types ? qx_dsp_compact_matmul(ctx,types[2],m,h,f,middle,down,y) : qx_dsp_matmul(ctx,m,h,f,middle,down,y);
     }
     if (heap) ctx->expert_heap_peak+=scratch_bytes;
     ctx->stream_expert=0;
@@ -833,8 +849,41 @@ int qx_dsp_expert(qx_dsp_context *ctx, uint32_t m, uint32_t h, uint32_t f,
     return expert_impl(ctx,m,h,f,x,gate,up,down,y,0);
 }
 
+/* Pack v3 stores routed Q2_K and Q4_K as tiles. Returns 1 for a tiled expert and writes the GGUF types to base. */
+static int tiled_expert_types(const uint32_t types[3],uint32_t base[3]) {
+    for (unsigned i=0;i<3;++i) base[i]=qx_k_tile_base(types[i]) ? qx_k_tile_base(types[i]) : types[i];
+    return qx_k_tile_base(types[0]) || qx_k_tile_base(types[1]) || qx_k_tile_base(types[2]);
+}
+
+/* The GGUF rows of a tiled expert in a new heap buffer, or NULL.
+   shortcut: a call that the integer path declines converts the whole expert again, cache it if prefill shows it. */
+static uint8_t *untiled_expert(const uint8_t *weights,const uint32_t types[3]) {
+    static const unsigned rows[3]={512,512,2048},cols[3]={2048,2048,512};
+    size_t bytes[3],total=0;
+    for (unsigned i=0;i<3;++i) total+=bytes[i]=(size_t)rows[i]*qx_dsp_row_bytes(types[i],cols[i]);
+    uint8_t *gguf=malloc(total);
+    for (size_t i=0,at=0;gguf && i<3;at+=bytes[i++]) {
+        if (qx_k_tile_base(types[i]))
+            qx_k_tile_rows(qx_k_tile_base(types[i]),rows[i],cols[i],(uint8_t *)weights+at,gguf+at,0);
+        else memcpy(gguf+at,weights+at,bytes[i]);
+    }
+    return gguf;
+}
+
 int qx_dsp_compact_expert(qx_dsp_context *ctx,unsigned m,const uint16_t *x,
                           const uint8_t *weights,const uint32_t types[3],float *y) {
+    uint32_t base[3];
+    if (types && tiled_expert_types(types,base)) {
+        int rc=m<=QX_INT_MAX_ROWS ? expert_impl(ctx,m,2048,512,x,(const uint16_t *)weights,
+                   (const uint16_t *)(weights+512*qx_dsp_row_bytes(types[0],2048)),
+                   (const uint16_t *)(weights+512*(qx_dsp_row_bytes(types[0],2048)+qx_dsp_row_bytes(types[1],2048))),
+                   y,types) : QX_TILE_FALLBACK;
+        if (rc!=QX_TILE_FALLBACK) return rc;
+        uint8_t *gguf=untiled_expert(weights,types);
+        rc=gguf ? qx_dsp_compact_expert(ctx,m,x,gguf,base,y) : AEE_ENOMEMORY;
+        free(gguf);
+        return rc;
+    }
     size_t gate_bytes=512*qx_dsp_row_bytes(types[0],2048);
     size_t up_bytes=512*qx_dsp_row_bytes(types[1],2048);
     return expert_impl(ctx,m,2048,512,x,(const uint16_t *)weights,
@@ -1001,6 +1050,18 @@ static int wide_expert(qx_dsp_context *ctx,unsigned m,int shared,const uint16_t 
 int qx_dsp_slab_expert(qx_dsp_context *ctx,unsigned m,int shared,const uint16_t *x,
                        const uint8_t *weights,const uint32_t types[3],float *y,qx_expert_dma_counts *counts,
                        uint32_t *wide_tiles) {
+    uint32_t base[3];
+    if (types && tiled_expert_types(types,base)) {
+        if (m<=QX_INT_MAX_ROWS && wide_tiles) {
+            *wide_tiles=0;
+            if (counts) *counts=(qx_expert_dma_counts){0};
+            return qx_dsp_compact_expert(ctx,m,x,weights,types,y);
+        }
+        uint8_t *gguf=untiled_expert(weights,types);
+        int rc=gguf ? qx_dsp_slab_expert(ctx,m,shared,x,gguf,base,y,counts,wide_tiles) : AEE_ENOMEMORY;
+        free(gguf);
+        return rc;
+    }
     if (m>WIDTH) return wide_expert(ctx,m,shared,x,weights,types,y,1,wide_tiles,counts);
     if (!wide_tiles) return AEE_EBADPARM;
     *wide_tiles=0;

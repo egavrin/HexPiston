@@ -9,6 +9,7 @@
 #include <string.h>
 #include "k_int.h"
 #include "float_dot.h"
+#include "qx_k_panel.h"
 
 namespace {
 #include "compact_decode.hpp"
@@ -161,31 +162,34 @@ extern "C" void qx_int_rows_matmul(unsigned type,unsigned n,unsigned k,const uin
 }
 #endif
 
-/* One to QX_INT_MAX_ROWS rows of Q2_K, Q4_K, Q5_K, Q6_K, IQ2_XXS or IQ2_S take the integer HVX path, and F32 or BF16 rows take
-   float32 HVX dot products. The output is not bit-equal to the HMX path.
+/* One to QX_INT_MAX_ROWS rows of Q2_K, Q4_K, Q5_K, Q6_K, IQ2_XXS or IQ2_S, or of tiled Q2_K or Q4_K, take the integer
+   HVX path, and F32 or BF16 rows take float32 HVX dot products. The output is not bit-equal to the HMX path.
    A non-finite row (integer path only) or a failed allocation leaves all rows to the HMX path.
-   Returns nonzero when it wrote y or set *rc. */
+   Only the integer path reads tiled types. Returns nonzero when it wrote y or set *rc. */
 extern "C" int qx_dsp_int_matmul(qx_dsp_context *ctx,unsigned type,unsigned m,unsigned n,unsigned k,const uint16_t *input,
                                  const uint8_t *raw,unsigned stride,float *y,int *rc) {
-    bool real=type==0 || type==30, iq2=type==16 || type==22;
-    if (!m || m>QX_INT_MAX_ROWS || !(real || iq2 || type==10 || type==12 || type==13 || type==14)) return 0;
+    bool real=type==0 || type==30, iq2=type==16 || type==22, tiled=qx_k_tile_base(type)!=0;
+    if (!m || m>QX_INT_MAX_ROWS || !(real || iq2 || tiled || type==10 || type==12 || type==13 || type==14)) return 0;
+    if (tiled && (n%QX_K_TILE_ROWS || k>QX_INT_ROW_K)) return 0;
     uint64_t start=qx_dsp_ticks();
-    unsigned format=real?QX_ROWS_FLOAT:iq2?QX_ROWS_IQ2:type==14?QX_ROWS_K6:type==10?QX_ROWS_K2:QX_ROWS_K45;
+    unsigned format=real?QX_ROWS_FLOAT:iq2?QX_ROWS_IQ2:tiled?QX_ROWS_TILED:type==14?QX_ROWS_K6:type==10?QX_ROWS_K2:QX_ROWS_K45;
     int ready;
-    void *rows=qx_rows_acquire(ctx->row_cache,format,m,k,input,
-                               m*(real?k*sizeof(float):iq2?sizeof(qx_iq2_int_row):sizeof(qx_k_int_row)),&ready);
+    size_t row_bytes=real?k*sizeof(float):iq2?sizeof(qx_iq2_int_row):tiled?sizeof(qx_int_row):sizeof(qx_k_int_row);
+    void *rows=qx_rows_acquire(ctx->row_cache,format,m,k,input,m*row_bytes,&ready);
     unsigned done=ready?m:0;
     qx_int_row *row=nullptr;
     if (real && rows && !ready) {
         qx_float_rows(input,m*k,(float *)rows);
         done=m;
     }
-    if (done<m) row=(qx_int_row *)memalign(128,sizeof(qx_int_row));
+    for (;tiled && rows && done<m && !qx_int_quantize(input+done*k,k,(qx_int_row *)rows+done);++done)
+        qx_int_half_sums((qx_int_row *)rows+done,k);
+    if (done<m && !tiled) row=(qx_int_row *)memalign(128,sizeof(qx_int_row));
     for (;row && rows && done<m && !qx_int_quantize(input+done*k,k,row);++done) {
         if (iq2) qx_iq2_int_prepare(row,k,(qx_iq2_int_row *)rows+done);
         else qx_k_int_prepare(type,row,k,(qx_k_int_row *)rows+done);
     }
-    if (done==m) *rc=qx_dsp_int_rows(ctx,type,n,k,raw,stride,rows,m,y);
+    if (done==m) *rc=tiled?qx_dsp_int_tiles(ctx,type,n,k,raw,stride,rows,m,y):qx_dsp_int_rows(ctx,type,n,k,raw,stride,rows,m,y);
     free(row);
     if (rows) qx_rows_release(ctx->row_cache,rows,done==m);
     if (done==m) qx_dsp_count_total(ctx,ctx->stream_expert?QX_KERNEL_EXPERT:QX_KERNEL_DENSE,start);
@@ -258,6 +262,8 @@ extern "C" int qx_dsp_compact_matmul(qx_dsp_context *ctx,unsigned type,unsigned 
 }
 
 extern "C" unsigned qx_dsp_row_bytes(unsigned type,unsigned cols) {
+    /* A tiled type has the bytes of its GGUF type, but only in whole 32-row tiles. */
+    if (qx_k_tile_base(type)) type=qx_k_tile_base(type);
     Format f=format(type);
     if (!f.block || cols>8192 || !cols) return 0;
     unsigned width=(type==0 || type==30) ? 1 : type==8 || type==20 ? 32 : 256;
@@ -265,7 +271,7 @@ extern "C" unsigned qx_dsp_row_bytes(unsigned type,unsigned cols) {
 }
 
 extern "C" int qx_dsp_decode_f32(unsigned type,const void *src,unsigned count,float *out) {
-    if (!src || !out || !qx_dsp_row_bytes(type,count)) return AEE_EBADPARM;
+    if (!src || !out || qx_k_tile_base(type) || !qx_dsp_row_bytes(type,count)) return AEE_EBADPARM;
     format(type).decode(src,out,count);
     return 0;
 }

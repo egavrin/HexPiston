@@ -62,7 +62,7 @@ static inline int qx_dsp_release_optional_heap(qx_dsp_context *ctx) {
 }
 int qx_dsp_release(qx_dsp_context *ctx);
 /* Prepared row formats of the row cache. */
-enum { QX_ROWS_INT=1, QX_ROWS_FLOAT, QX_ROWS_IQ2, QX_ROWS_K45, QX_ROWS_K6, QX_ROWS_K2 };
+enum { QX_ROWS_INT=1, QX_ROWS_FLOAT, QX_ROWS_IQ2, QX_ROWS_K45, QX_ROWS_K6, QX_ROWS_K2, QX_ROWS_TILED };
 /* Add the time since start, from qx_dsp_ticks, to the total of one kernel class. */
 static inline uint64_t qx_dsp_ticks(void) { return HAP_perf_get_qtimer_count(); }
 static inline void qx_dsp_count_total(qx_dsp_context *ctx,unsigned kind,uint64_t start) {

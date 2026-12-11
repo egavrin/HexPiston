@@ -36,6 +36,9 @@ void qx_int_rows_matmul(unsigned type,unsigned n,unsigned k,const uint8_t *raw,c
 /* Run qx_int_rows_matmul on the workers and stream the weight rows through VTCM when it is available. */
 int qx_dsp_int_rows(qx_dsp_context *,unsigned type,unsigned n,unsigned k,const uint8_t *raw,size_t row_bytes,
                     const void *rows,unsigned m,float *y);
+/* Run k_tile_matmul over n tiled rows (a multiple of 32) on the workers. row_bytes is the GGUF row size. */
+int qx_dsp_int_tiles(qx_dsp_context *,unsigned type,unsigned n,unsigned k,const uint8_t *tiles,size_t row_bytes,
+                     const void *rows,unsigned m,float *y);
 /* Project m FP16 rows (1 to QX_INT_MAX_ROWS) on the integer or float HVX path. Returns nonzero when it wrote y or set *rc.
    Returns zero for a type without that path, a non-finite row, or a failed allocation. */
 int qx_dsp_int_matmul(qx_dsp_context *,unsigned type,unsigned m,unsigned n,unsigned k,const uint16_t *input,

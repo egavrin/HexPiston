@@ -2,6 +2,7 @@
 // c++ -std=c++17 -O2 -Iinclude tests/weights/pack.cpp weights/qx_pack.cpp weights/qx_weights.cpp -o pack-test
 // ./pack-test PRIVATE_EMPTY_DIRECTORY
 #include "../../weights/pack_internal.h"
+#include "qx_k_panel.h"
 #include <cassert>
 #include <csignal>
 #include <cstring>
@@ -103,7 +104,8 @@ int main(int argc, char **argv) {
     for (unsigned l = 0; l < 40; ++l) for (unsigned e = 0; e <= 256; ++e) {
         qx_pack_record r = layout.record(l, e);
         assert(r.offset == end && r.offset % 4096 == 0 && r.bytes == (e == 256 ? shared_bytes : routed_bytes));
-        const uint32_t types[] = {10, 10, 12};
+        // Version 3 stores routed Q2_K and Q4_K as 32-row tiles.
+        const uint32_t types[] = {QX_TYPE_Q2_K_TILED, QX_TYPE_Q2_K_TILED, QX_TYPE_Q4_K_TILED};
         for (unsigned i = 0; i < 3; ++i) assert(r.projection[i].type == (e == 256 ? 8 : types[i]));
         end = r.offset + r.bytes;
     }
@@ -128,7 +130,14 @@ int main(int argc, char **argv) {
             const auto &p = r.projection[i];
             std::vector<unsigned char> raw(p.bytes);
             assert(t && !qx_weights_raw(owner, t, (e == 256 ? 0 : e) * uint64_t(p.bytes), raw.data(), raw.size()));
-            assert(!memcmp(raw.data(), bytes.data() + p.offset, raw.size()) && raw[7] != raw[8]);
+            // Routed projections hold the tiles of the source rows, and the inverse gives the source bytes back.
+            if (e != 256) {
+                std::vector<unsigned char> tiles(raw.size()), back(raw.size());
+                qx_k_tile_rows(qx_k_tile_base(p.type), p.rows, p.cols, tiles.data(), raw.data(), 1);
+                qx_k_tile_rows(qx_k_tile_base(p.type), p.rows, p.cols, bytes.data() + p.offset, back.data(), 0);
+                assert(!memcmp(tiles.data(), bytes.data() + p.offset, raw.size()) && back == raw);
+            } else assert(!memcmp(raw.data(), bytes.data() + p.offset, raw.size()));
+            assert(raw[7] != raw[8]);
         }
     }
 
@@ -155,6 +164,10 @@ int main(int argc, char **argv) {
     // Open checks the header before the trunk pin. A synthetic trunk fails the pin.
     qx_pack *pack = nullptr;
     assert(qx_pack_open(path.c_str(), trunk, &pack, error, sizeof(error)) && !pack && strstr(error, "pinned"));
+    // A version 2 pack (untiled experts) is rejected like any other header.
+    assert(!memcmp(qxp_header.data(), "QX-EXPERT-PACK-v3\n", 18));
+    assert(pwrite(fd, "2", 1, 16) == 1);
+    assert(qx_pack_open(path.c_str(), trunk, &pack, error, sizeof(error)) && !pack && strstr(error, "header"));
     assert(pwrite(fd, "1", 1, 16) == 1);
     assert(qx_pack_open(path.c_str(), trunk, &pack, error, sizeof(error)) && !pack && strstr(error, "header"));
     close(fd);
@@ -180,5 +193,5 @@ int main(int argc, char **argv) {
     qx_weights_close(trunk);
     for (auto &file : files) unlink(file.c_str());
     printf("PASS 10280 record extents; %zu sampled records match build-A and build-B source bytes; "
-           "121-shard lookup, adjacent read, header, pin, missing tensor, interrupted publication\n", checks.size());
+           "tiled routed projections, 121-shard lookup, adjacent read, v1/v2 header, pin, missing tensor, interrupted publication\n", checks.size());
 }

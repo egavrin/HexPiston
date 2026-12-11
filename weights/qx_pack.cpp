@@ -1,4 +1,5 @@
 #include "pack_internal.h"
+#include "qx_k_panel.h"
 #include "vendor/picosha2.h"
 #include <cerrno>
 #include <cstdio>
@@ -10,11 +11,13 @@
 #include <sys/uio.h>
 #include <unistd.h>
 
-// Version 2 has a canonical header. Each layer stores 256 routed records and its shared record.
+// Version 3 has a canonical header. Each layer stores 256 routed records and its shared record.
 // The header pins the trunk, then build-B shards 1 to 3, which supply the routed records.
+// Routed projections hold the build-B Q2_K and Q4_K rows as 32-row tiles (qx_k_panel.h), a lossless relayout.
+// Version 2 held the GGUF rows. Its header no longer matches, so open rejects it.
 const std::array<unsigned char, qxp_alignment> qxp_header = [] {
     std::array<unsigned char, qxp_alignment> bytes{};
-    constexpr char id[] = "QX-EXPERT-PACK-v2\nd7d93422aa6c6dc9b98aec2e641f4d623c01345e51a7252056694c794e09af11\n"
+    constexpr char id[] = "QX-EXPERT-PACK-v3\nd7d93422aa6c6dc9b98aec2e641f4d623c01345e51a7252056694c794e09af11\n"
                           "6461af7b5ba3b888925e85cfbd15834705e30e69234c528963170b1ee051efd1\n"
                           "71b83f6501e5356adffa7ae5c4dbb485018e2c47b9c1784b44d903cc31af174f\n"
                           "92caba995e51efe9f9ccca4752f14d4cf753d893e7ed57d5d171483f66a86f8f\n";
@@ -82,8 +85,9 @@ struct Temporary {
 }
 
 namespace {
-// The pinned build-B shards hold Q2_K gate and up and Q4_K down projections in every layer.
-constexpr uint32_t routed_type[3]={10,10,12}, routed_row_bytes[3]={672,672,288};
+// The pinned build-B shards hold Q2_K gate and up and Q4_K down projections in every layer. The pack tiles them.
+constexpr uint32_t routed_type[3]={QX_TYPE_Q2_K_TILED,QX_TYPE_Q2_K_TILED,QX_TYPE_Q4_K_TILED},
+                   routed_row_bytes[3]={672,672,288};
 const qx_tensor *expert_tensor(const qx_weights *const files[],size_t count,unsigned layer,unsigned i,
                                bool shared,const qx_weights **owner) {
     const char *names[]={"gate","up","down"};
@@ -131,7 +135,7 @@ void qx_pack::source(const qx_weights *const shards[],size_t count) {
         auto &g=groups[l][0];
         const qx_weights *owner=nullptr;
         auto *t=expert_tensor(shards,count,l,i,false,&owner);
-        require(t->type==g.first.projection[i].type && t->row_bytes==g.first.projection[i].row_bytes,
+        require(t->type==qx_k_tile_base(g.first.projection[i].type) && t->row_bytes==g.first.projection[i].row_bytes,
                 "unexpected routed expert format");
         g.tensor[i]=t; g.file[i]=owner;
     }
@@ -143,8 +147,14 @@ std::vector<unsigned char> qx_pack::encode(unsigned layer,unsigned expert) const
     for (unsigned i=0;i<3;++i) {
         const auto &p=g.first.projection[i];
         uint64_t src=shared?0:uint64_t(expert)*p.bytes;
-        require(g.tensor[i] && !qx_weights_raw(g.file[i],g.tensor[i],src,data.data()+p.offset,p.bytes),
-                "cannot read expert source");
+        if (shared) {
+            require(g.tensor[i] && !qx_weights_raw(g.file[i],g.tensor[i],src,data.data()+p.offset,p.bytes),
+                    "cannot read expert source");
+            continue;
+        }
+        std::vector<unsigned char> rows(p.bytes);
+        require(g.tensor[i] && !qx_weights_raw(g.file[i],g.tensor[i],src,rows.data(),p.bytes),"cannot read expert source");
+        qx_k_tile_rows(qx_k_tile_base(p.type),p.rows,p.cols,data.data()+p.offset,rows.data(),1);
     }
     return data;
 }

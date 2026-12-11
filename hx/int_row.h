@@ -21,6 +21,9 @@ typedef struct {
     /* 128 times the sum of the 32 bytes of each group and pass. A kernel that multiplies
        signed codes plus 128 subtracts it. */
     int32_t bias[2][QX_INT_ROW_K/32];
+    /* The sum of each 16 values after quantization, both passes, for the tiled Q2_K minimums.
+       Only qx_int_half_sums writes it. */
+    float half_sum[QX_INT_ROW_K/16];
 } qx_int_row;
 
 /* k is a multiple of 32, at most QX_INT_ROW_K. Returns nonzero for a non-finite input.
@@ -55,6 +58,18 @@ static inline int qx_int_quantize(const uint16_t *input, unsigned k, qx_int_row 
         }
     }
     return 0;
+}
+
+/* Sum each 16 quantized values over both passes, in the order of qx_k_int_prepare for Q2_K. */
+static inline void qx_int_half_sums(qx_int_row *row, unsigned k) {
+    for (unsigned h = 0; h < k/16; ++h) {
+        float sum = 0;
+        for (unsigned pass = 0; pass < 2; ++pass) {
+            const int8_t *q = (const int8_t *)row->q[pass] + 16*h;
+            for (unsigned i = 0; i < 16; ++i) sum += row->scale[pass][h/2]*(float)q[i];
+        }
+        row->half_sum[h] = sum;
+    }
 }
 
 #if defined(__HVX__)
