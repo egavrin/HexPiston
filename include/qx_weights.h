@@ -28,6 +28,16 @@ typedef struct {
    Descriptors and names remain valid until close. Concurrent reads use independent offsets.
    Keep the file immutable for the lifetime of the handle. Status functions return 0 on success. */
 int qx_weights_open(const char *path, qx_weights **out, char *error, size_t error_capacity);
+/* Open a handle over count tensors stored at absolute offsets of one file. In each entry, name, type, rank,
+   dims, offset and bytes give the stored form. Type may also be a pack layout (qx_pack.h, qx_k_panel.h).
+   Zero bytes mark a tensor without readable data. The handle computes row_bytes and serves Q4_0 and
+   IQ4_NL as Q8_0 rows, as for a GGUF file. The PLE table uses its own descriptor. */
+int qx_weights_open_table(const char *path, const qx_tensor *table, size_t count, qx_weights **out,
+                          char *error, size_t error_capacity);
+/* Read the stored bytes of a tensor, before any Q8_0 expansion. type and total receive the stored type
+   and size. Pass a null out and zero bytes to read only those. */
+int qx_weights_stored(const qx_weights *file, const qx_tensor *tensor, uint64_t offset, void *out, size_t bytes,
+                      uint32_t *type, uint64_t *total);
 int qx_weights_verify(const qx_weights *file, qx_weight_role role, char *error, size_t error_capacity);
 /* Apply best-effort random access advice to the file that holds the PLE table. */
 void qx_weights_advise_ple_random(const qx_weights *file);

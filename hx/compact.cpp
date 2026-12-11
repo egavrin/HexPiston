@@ -234,6 +234,19 @@ static int hmx_matmul(qx_dsp_context *ctx,const qx_activation_panel *activations
     return 0;
 }
 
+/* Only the integer path reads tiled types. The HMX path takes the GGUF rows of the base type.
+   shortcut: each such call converts the matrix again, keep the GGUF rows if a prefill profile shows the cost. */
+static int untiled_matmul(qx_dsp_context *ctx,const qx_activation_panel *activations,unsigned type,unsigned n,
+                          const uint8_t *raw,unsigned stride,float *y) {
+    unsigned base=qx_k_tile_base(type);
+    auto *gguf=(uint8_t *)malloc((size_t)n*stride);
+    if (!gguf) return AEE_ENOMEMORY;
+    qx_k_tile_rows(base,n,activations->k,(uint8_t *)raw,gguf,0);
+    int rc=hmx_matmul(ctx,activations,base,n,gguf,stride,y);
+    free(gguf);
+    return rc;
+}
+
 extern "C" int qx_dsp_compact_panel_matmul(qx_dsp_context *ctx,const qx_activation_panel *activations,
                                             unsigned type,unsigned n,const void *weights,float *y) {
     if (!ctx || !activations || !activations->input || !activations->rows || activations->rows>32 || activations->k%256)
@@ -244,6 +257,7 @@ extern "C" int qx_dsp_compact_panel_matmul(qx_dsp_context *ctx,const qx_activati
     auto *raw=(const uint8_t *)weights;
     int rc=0;
     if (qx_dsp_int_matmul(ctx,type,activations->rows,n,k,activations->input,raw,stride,y,&rc)) return rc;
+    if (qx_k_tile_base(type)) return untiled_matmul(ctx,activations,type,n,raw,stride,y);
     return hmx_matmul(ctx,activations,type,n,raw,stride,y);
 }
 
@@ -257,6 +271,7 @@ extern "C" int qx_dsp_compact_matmul(qx_dsp_context *ctx,unsigned type,unsigned 
     if (ctx && a && qx_dsp_int_matmul(ctx,type,m,n,k,a,raw,stride,y,&rc)) return rc;
     qx_activation_panel activations;
     rc=qx_dsp_prepare_panel(ctx,m,k,a,&activations);
+    if (!rc && qx_k_tile_base(type)) return untiled_matmul(ctx,&activations,type,n,raw,stride,y);
     return rc ? rc : hmx_matmul(ctx,&activations,type,n,raw,stride,y);
 }
 

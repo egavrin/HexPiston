@@ -81,6 +81,11 @@ Format format(uint32_t type) {
     case 23: return {256, sizeof(qz_blk_iq4_xs), qz_decode_iq4_xs};
     case 29: return {256, sizeof(qz_blk_iq1_m), qz_decode_iq1_m};
     case 30: return {1, 2, decode_bf16};
+    // Pack layouts (qx_pack.h, qx_k_panel.h) have the block sizes of their GGUF types and no row decoder.
+    case 108: return {32, sizeof(qz_blk_q8_0), nullptr};
+    case 110: return {256, sizeof(qz_blk_q2_k), nullptr};
+    case 112: return {256, sizeof(qz_blk_q4_k), nullptr};
+    case 113: return {256, sizeof(qz_blk_q5_k), nullptr};
     default: throw std::runtime_error("unsupported tensor type");
     }
 }
@@ -212,7 +217,13 @@ struct qx_weights {
     std::vector<qx_tensor> tensors;
     std::map<std::string, size_t, std::less<>> names;
     std::map<std::string, Metadata, std::less<>> metadata;
-    ~qx_weights() { if (fd >= 0) close(fd); }
+    // A table handle reads its PLE table through a second descriptor, so that random-access advice
+    // leaves read-ahead on for the other tensors of the file.
+    int ple_fd = -1;
+    ~qx_weights() {
+        if (fd >= 0) close(fd);
+        if (ple_fd >= 0) close(ple_fd);
+    }
 };
 
 namespace {
@@ -334,6 +345,7 @@ int decode(const qx_weights *file, const qx_tensor *t, uint64_t expert,
     try {
         uint64_t pos = t->offset + (expert * t->dims[1] + first) * t->row_bytes;
         Format f = format(t->type);
+        if (!f.decode) return -1;
         uint64_t blocks = rows * t->dims[0] / f.width;
         const size_t batch = std::min<uint64_t>(blocks, 65536 / f.width);
         thread_local std::vector<uint8_t> encoded;
@@ -390,6 +402,69 @@ int qx_weights_open(const char *path, qx_weights **out, char *error, size_t capa
     } catch (const std::exception &e) {
         return failure(error, capacity, e.what());
     }
+}
+
+int qx_weights_open_table(const char *path, const qx_tensor *table, size_t count, qx_weights **out,
+                          char *error, size_t capacity) {
+    if (!out) return failure(error, capacity, "missing output handle");
+    *out = nullptr;
+    try {
+        require(path && table && count && count <= 4096, "invalid tensor table");
+        auto file = std::make_unique<qx_weights>();
+        file->fd = open(path, O_RDONLY | O_CLOEXEC);
+        require(file->fd >= 0, "cannot open tensor file");
+        file->size = file_size(file->fd);
+        std::vector<std::pair<uint64_t, uint64_t>> ranges;
+        file->tensors.reserve(count);
+        for (size_t i = 0; i < count; ++i) {
+            qx_tensor t = table[i];
+            require(t.name && *t.name && strlen(t.name) < 64, "invalid tensor name");
+            auto name = file->names.emplace(t.name, i);
+            require(name.second, "duplicate tensor name");
+            t.name = name.first->first.c_str();
+            t.ordinal = i;
+            require(t.rank >= 1 && t.rank <= 4, "unsupported tensor rank");
+            for (size_t d = 0; d < 4; ++d) require(t.dims[d] && (d < t.rank || t.dims[d] == 1), "invalid tensor shape");
+            Format f = format(t.type);
+            require(t.dims[0] % f.width == 0, "unaligned quantized row");
+            t.row_bytes = product(t.dims[0] / f.width, f.bytes);
+            uint64_t bytes = product(product(product(t.row_bytes, t.dims[1]), t.dims[2]), t.dims[3]);
+            // A tensor without bytes has no readable data. Its reads fail.
+            require(!t.bytes || (t.bytes == bytes && within(t.offset, t.bytes, file->size)), "tensor extent outside file");
+            if (t.bytes) ranges.emplace_back(t.offset, t.offset + t.bytes);
+            const uint32_t stored = t.type;
+            if (served_as_q8_0(t.type)) {
+                t.row_bytes = t.row_bytes / 18 * sizeof(qz_blk_q8_0);
+                t.type = 8;
+            }
+            t.bytes = t.bytes ? product(product(product(t.row_bytes, t.dims[1]), t.dims[2]), t.dims[3]) : 0;
+            int fd = t.bytes ? file->fd : -1;
+            if (fd >= 0 && is_ple_table(t)) {
+                if (file->ple_fd < 0) file->ple_fd = open(path, O_RDONLY | O_CLOEXEC);
+                require(file->ple_fd >= 0, "cannot open tensor file");
+                fd = file->ple_fd;
+            }
+            file->sources.push_back({fd, stored});
+            file->tensors.push_back(t);
+        }
+        std::sort(ranges.begin(), ranges.end());
+        for (size_t i = 1; i < ranges.size(); ++i) require(ranges[i - 1].second <= ranges[i].first, "overlapping tensors");
+        *out = file.release();
+        return 0;
+    } catch (const std::exception &e) {
+        return failure(error, capacity, e.what());
+    }
+}
+
+int qx_weights_stored(const qx_weights *file, const qx_tensor *t, uint64_t offset, void *out, size_t bytes,
+                      uint32_t *type, uint64_t *total) {
+    if (!owns(file, t)) return -1;
+    const auto &src = source(file, t);
+    uint64_t size = served_as_q8_0(src.type) ? t->bytes / sizeof(qz_blk_q8_0) * 18 : t->bytes;
+    if (type) *type = src.type;
+    if (total) *total = size;
+    if ((!out && bytes) || !within(offset, bytes, size)) return -1;
+    return read_at(src.fd, t->offset + offset, out, bytes) ? 0 : -1;
 }
 
 int qx_weights_verify(const qx_weights *file, qx_weight_role role, char *error, size_t capacity) {

@@ -1,16 +1,21 @@
-// Synthetic trunk and build-B shards with real tensor shapes. Sparse files keep sampled extents only.
-// c++ -std=c++17 -O2 -Iinclude tests/weights/pack.cpp weights/qx_pack.cpp weights/qx_weights.cpp -o pack-test
+// Pack version 4 on a synthetic model set with the real tensor count and the real routed and head shapes.
+// Sparse files keep the unfilled extents at zero.
+// c++ -std=c++17 -O2 -Iinclude tests/weights/pack.cpp weights/qx_pack.cpp weights/qx_weights.cpp -x c weights/q5_head.c -o pack-test
 // ./pack-test PRIVATE_EMPTY_DIRECTORY
 #include "../../weights/pack_internal.h"
-#include "qx_k_panel.h"
+#include "qx_q5_head.h"
 #include <cassert>
-#include <csignal>
+#include <cmath>
+#include <cstddef>
 #include <cstring>
 #include <fcntl.h>
-#include <sys/resource.h>
-#include <sys/wait.h>
+#include <random>
 #include <unistd.h>
 #include <vector>
+
+namespace {
+#include "../../weights/vendor/decode.inc"
+}
 
 struct Spec { std::string name; uint32_t rank; uint64_t dims[3]; uint32_t type; uint64_t bytes; };
 
@@ -47,150 +52,173 @@ static std::vector<uint64_t> gguf(const std::string &path, const std::vector<Spe
     return offsets;
 }
 
-static void fill(const std::string &path, uint64_t offset, uint64_t bytes, unsigned seed) {
-    std::vector<unsigned char> data(bytes);
-    for (uint64_t i = 0; i < bytes; ++i) data[i] = (unsigned char)((i * 2654435761u + seed * 40503u) >> 11);
+static void write_at(const std::string &path, uint64_t offset, const std::vector<unsigned char> &data) {
     int fd = open(path.c_str(), O_WRONLY);
-    assert(fd >= 0 && pwrite(fd, data.data(), bytes, offset) == (ssize_t)bytes);
+    assert(fd >= 0 && pwrite(fd, data.data(), data.size(), offset) == (ssize_t)data.size());
     close(fd);
 }
 
-static std::string name(unsigned layer, unsigned i, bool shared) {
-    const char *names[] = {"gate", "up", "down"};
-    return "blk." + std::to_string(layer) + ".ffn_" + names[i] + (shared ? "_shexp" : "_exps") + ".weight";
+// Valid Q8_0 blocks, or arbitrary bytes for other types.
+static std::vector<unsigned char> blocks(uint64_t bytes, uint32_t type, unsigned seed) {
+    std::vector<unsigned char> data(bytes);
+    std::mt19937 rng(seed);
+    for (auto &b : data) b = (unsigned char)rng();
+    if (type == 8)
+        for (uint64_t at = 0; at < bytes; at += 34) {
+            __fp16 d = (__fp16)(0.0005f * (1 + rng() % 7));
+            memcpy(&data[at], &d, 2);
+        }
+    return data;
 }
+
+static uint64_t q8_bytes(uint64_t k, uint64_t rows) { return k / 32 * 34 * rows; }
 
 int main(int argc, char **argv) {
     assert(argc == 2);
     const std::string dir = argv[1];
-    std::vector<std::string> files;
-    const unsigned sampled[] = {0, 1, 2, 3, 150, 255};
-
-    // Build-A trunk side: Q8_0 shared experts.
-    std::vector<Spec> shared;
-    for (unsigned l = 0; l < 40; ++l) for (unsigned i = 0; i < 3; ++i) {
-        uint64_t cols = i == 2 ? 512 : 2048, rows = i == 2 ? 2048 : 512;
-        shared.push_back({name(l, i, true), 2, {cols, rows, 1}, 8, cols / 32 * 34 * rows});
-    }
-    files.push_back(dir + "/trunk.gguf");
-    auto trunk_at = gguf(files.back(), shared);
-    for (unsigned i = 0; i < 3; ++i) fill(files.back(), trunk_at[39 * 3 + i], shared[39 * 3 + i].bytes, 900 + i);
-
-    // Build-B side: a metadata-only first shard, then one routed tensor in each shard.
-    const unsigned count = 121;
-    files.push_back(dir + "/b-0.gguf");
-    gguf(files.back(), {}, 0, count, 120);
+    std::vector<Spec> shard1, shard2, extra;
+    const char *names[] = {"gate", "up", "down"};
     for (unsigned l = 0; l < 40; ++l) for (unsigned i = 0; i < 3; ++i) {
         uint64_t cols = i == 2 ? 512 : 2048, rows = i == 2 ? 2048 : 512, row = i == 2 ? 288 : 672;
-        Spec t{name(l, i, false), 3, {cols, rows, 256}, i == 2 ? 12u : 10u, row * rows * 256};
-        files.push_back(dir + "/b-" + std::to_string(files.size() - 1) + ".gguf");
-        uint64_t at = gguf(files.back(), {t}, files.size() - 2, count, 120)[0];
-        if (l == 0 || l == 39)
-            for (unsigned e : sampled) fill(files.back(), at + e * row * rows, row * rows, l * 1000 + e * 3 + i);
+        shard1.push_back({"blk." + std::to_string(l) + ".ffn_" + names[i] + "_exps.weight", 3, {cols, rows, 256},
+                          i == 2 ? 12u : 10u, row * rows * 256});
     }
+    shard2 = {
+        {"blk.0.attn_qkv_gate.weight", 2, {256, 64, 1}, 8, q8_bytes(256, 64)},
+        {"blk.0.hc_attn_down_inject.weight", 2, {256, 260, 1}, 8, q8_bytes(256, 260)},
+        {"blk.0.ffn_gate_shexp.weight", 2, {256, 64, 1}, 8, q8_bytes(256, 64)},
+        {"token_embd.weight", 2, {256, 32, 1}, 8, q8_bytes(256, 32)},
+        {"output.weight", 2, {2048, 248320, 1}, 8, q8_bytes(2048, 248320)},
+        {"per_layer_token_embd.weight", 2, {128, 64, 1}, 20, 72 * 64},
+        {"blk.0.hc_ffn_up.weight", 2, {64, 32, 1}, 30, 64 * 2 * 32},
+    };
+    while (shard1.size() + shard2.size() + extra.size() < qxp_tensors)
+        extra.push_back({"filler." + std::to_string(extra.size()) + ".weight", 1, {32, 1, 1}, 0, 128});
+    const uint32_t total = shard1.size() + shard2.size();
+    std::vector<std::string> files = {dir + "/s0.gguf", dir + "/s1.gguf", dir + "/s2.gguf", dir + "/mtp.gguf"};
+    gguf(files[0], {}, 0, 3, total);
+    auto at1 = gguf(files[1], shard1, 1, 3, total), at2 = gguf(files[2], shard2, 2, 3, total);
+    gguf(files[3], extra);
+    // Fill sampled routed experts and every small tensor. The head keeps its first 2048 rows.
+    for (unsigned l : {0u, 39u}) for (unsigned e : {0u, 1u, 255u}) for (unsigned i = 0; i < 3; ++i) {
+        const auto &s = shard1[3 * l + i];
+        uint64_t bytes = s.bytes / 256;
+        write_at(files[1], at1[3 * l + i] + e * bytes, blocks(bytes, s.type, l * 1000 + e * 3 + i));
+    }
+    for (size_t i = 0; i < shard2.size(); ++i)
+        write_at(files[2], at2[i], blocks(shard2[i].name == "output.weight" ? q8_bytes(2048, 2048) : shard2[i].bytes,
+                                          shard2[i].type, 77 + i));
 
     char error[256]{};
-    qx_weights *trunk = nullptr, *routed[count]{};
-    assert(!qx_weights_open(files[0].c_str(), &trunk, error, sizeof(error)));
+    qx_weights *set = nullptr;
     std::vector<const char *> paths;
-    for (unsigned i = 1; i <= count; ++i) paths.push_back(files[i].c_str());
-    assert(!qx_weights_open_split(paths.data(), count, routed, error, sizeof(error)));
+    for (auto &f : files) paths.push_back(f.c_str());
+    assert(!qx_weights_open_set(paths.data(), 4, &set, error, sizeof(error)));
 
-    qx_pack layout;
-    layout.init(trunk);
-    const uint64_t routed_bytes = 2 * 344064 + 589824, shared_bytes = 3 * 1114112;
-    assert(routed_bytes % 4096 == 0 && layout.size == 4096 + 40 * (256 * routed_bytes + shared_bytes));
-    uint64_t end = qxp_header.size();
-    for (unsigned l = 0; l < 40; ++l) for (unsigned e = 0; e <= 256; ++e) {
-        qx_pack_record r = layout.record(l, e);
-        assert(r.offset == end && r.offset % 4096 == 0 && r.bytes == (e == 256 ? shared_bytes : routed_bytes));
-        // Version 3 stores routed Q2_K and Q4_K as 32-row tiles.
-        const uint32_t types[] = {QX_TYPE_Q2_K_TILED, QX_TYPE_Q2_K_TILED, QX_TYPE_Q4_K_TILED};
-        for (unsigned i = 0; i < 3; ++i) assert(r.projection[i].type == (e == 256 ? 8 : types[i]));
-        end = r.offset + r.bytes;
-    }
-    assert(end == layout.size);
-
-    // A missing routed tensor or a trunk in place of build B fails before any read.
-    const qx_weights *const *sources = routed;
-    try { layout.source(sources, count - 1); assert(!"missing tensor accepted"); } catch (const std::exception &) {}
-    try { layout.source((const qx_weights *const *)&trunk, 1); assert(!"trunk accepted"); } catch (const std::exception &) {}
-    layout.source(sources, count);
-
-    std::vector<std::pair<unsigned, unsigned>> checks;
-    for (unsigned e : sampled) checks.push_back({0, e}), checks.push_back({39, e});
-    checks.push_back({39, 256});
-    for (auto [l, e] : checks) {
-        auto bytes = layout.encode(l, e);
-        auto r = layout.record(l, e);
-        for (unsigned i = 0; i < 3; ++i) {
-            const qx_weights *owner = nullptr;
-            const qx_tensor *t = qx_weights_find_split(e == 256 ? (const qx_weights *const *)&trunk : sources,
-                                                       e == 256 ? 1 : count, name(l, i, e == 256).c_str(), &owner);
-            const auto &p = r.projection[i];
-            std::vector<unsigned char> raw(p.bytes);
-            assert(t && !qx_weights_raw(owner, t, (e == 256 ? 0 : e) * uint64_t(p.bytes), raw.data(), raw.size()));
-            // Routed projections hold the tiles of the source rows, and the inverse gives the source bytes back.
-            if (e != 256) {
-                std::vector<unsigned char> tiles(raw.size()), back(raw.size());
-                qx_k_tile_rows(qx_k_tile_base(p.type), p.rows, p.cols, tiles.data(), raw.data(), 1);
-                qx_k_tile_rows(qx_k_tile_base(p.type), p.rows, p.cols, bytes.data() + p.offset, back.data(), 0);
-                assert(!memcmp(tiles.data(), bytes.data() + p.offset, raw.size()) && back == raw);
-            } else assert(!memcmp(raw.data(), bytes.data() + p.offset, raw.size()));
-            assert(raw[7] != raw[8]);
-        }
-    }
-
-    // The sample pack ends after layer 0 expert 150, so it stays below 200 MB.
-    const std::string path = dir + "/sample";
-    int fd = open(path.c_str(), O_CREAT | O_EXCL | O_RDWR, 0600);
-    assert(fd >= 0 && write(fd, qxp_header.data(), qxp_header.size()) == (ssize_t)qxp_header.size());
-    for (unsigned e : {0u, 1u, 2u, 3u, 150u}) {
-        auto bytes = layout.encode(0, e);
-        assert(pwrite(fd, bytes.data(), bytes.size(), layout.record(0, e).offset) == (ssize_t)bytes.size());
-    }
-    layout.fd = open(path.c_str(), O_RDONLY);
-    std::vector<unsigned char> data(routed_bytes), run[4];
-    void *out[4];
-    for (unsigned i = 0; i < 4; ++i) run[i].resize(routed_bytes), out[i] = run[i].data();
-    assert(qx_pack_read(&layout, 0, 150, data.data(), data.size() - 1));
-    assert(!qx_pack_read(&layout, 0, 150, data.data(), data.size()) && data == layout.encode(0, 150));
-    assert(!qx_pack_read_adjacent(&layout, 0, 0, 4, out, routed_bytes));
-    for (unsigned i = 0; i < 4; ++i) assert(run[i] == layout.encode(0, i));
-    assert(qx_pack_read_adjacent(&layout, 0, 0, 1, out, routed_bytes) < 0);
-    qx_pack_record bad{};
-    assert(qx_pack_get(&layout, 40, 0, &bad) && qx_pack_get(&layout, 0, 257, &bad));
-
-    // Open checks the header before the trunk pin. A synthetic trunk fails the pin.
+    // The lossless pack: written, opened as the runtime does and compared with the sources (qxp_check).
+    const std::string path = dir + "/lossless.qxpack";
+    qxp_write(set, qxp_variant::lossless, path.c_str());
     qx_pack *pack = nullptr;
-    assert(qx_pack_open(path.c_str(), trunk, &pack, error, sizeof(error)) && !pack && strstr(error, "pinned"));
-    // A version 2 pack (untiled experts) is rejected like any other header.
-    assert(!memcmp(qxp_header.data(), "QX-EXPERT-PACK-v3\n", 18));
-    assert(pwrite(fd, "2", 1, 16) == 1);
-    assert(qx_pack_open(path.c_str(), trunk, &pack, error, sizeof(error)) && !pack && strstr(error, "header"));
-    assert(pwrite(fd, "1", 1, 16) == 1);
-    assert(qx_pack_open(path.c_str(), trunk, &pack, error, sizeof(error)) && !pack && strstr(error, "header"));
+    assert(!qx_pack_open(path.c_str(), &pack, error, sizeof(error)) && !strcmp(qx_pack_variant(pack), "lossless"));
+    qx_weights *w = qx_pack_weights(pack);
+    assert(qx_weights_count(w) == qxp_tensors);
+    for (size_t i = 0; i < qxp_tensors; ++i) {
+        const qx_tensor *a = qx_weights_at(set, i), *b = qx_weights_at(w, i);
+        assert(!strcmp(a->name, b->name) && b->ordinal == i && b->rank == a->rank && !memcmp(a->dims, b->dims, sizeof(a->dims)));
+    }
+    auto find = [&](const char *name) { return qx_weights_find(w, name); };
+    assert(find("blk.0.ffn_gate_exps.weight")->type == QX_TYPE_Q2_K_TILED && !find("blk.0.ffn_gate_exps.weight")->bytes);
+    assert(find("blk.0.ffn_down_exps.weight")->type == QX_TYPE_Q4_K_TILED);
+    for (const char *name : {"blk.0.attn_qkv_gate.weight", "blk.0.hc_attn_down_inject.weight", "blk.0.ffn_gate_shexp.weight", "output.weight"})
+        assert(find(name)->type == QX_TYPE_Q8_0_TILED && find(name)->row_bytes == qx_weights_find(set, name)->row_bytes);
+    assert(find("token_embd.weight")->type == 8 && find("blk.0.hc_ffn_up.weight")->type == 30);
+    // The PLE table keeps its IQ4_NL bytes and serves Q8_0 rows, as the source does.
+    const qx_tensor *ple = find("per_layer_token_embd.weight");
+    uint32_t stored = 0;
+    assert(ple->type == 8 && ple->row_bytes == 136 && !qx_weights_stored(w, ple, 0, nullptr, 0, &stored, nullptr) && stored == 20);
+    std::vector<unsigned char> ple_rows(136 * 3), source_rows(136 * 3);
+    const uint32_t ids[] = {63, 0, 5};
+    assert(!qx_weights_ple_rows(w, ple, ids, 3, ple_rows.data(), ple_rows.size(), nullptr));
+    assert(!qx_weights_ple_rows(set, qx_weights_find(set, ple->name), ids, 3, source_rows.data(), source_rows.size(), nullptr));
+    assert(ple_rows == source_rows);
+    // Tiled Q8_0, including a partial final panel, converts back to the source rows.
+    for (const char *name : {"blk.0.attn_qkv_gate.weight", "blk.0.hc_attn_down_inject.weight", "blk.0.ffn_gate_shexp.weight"}) {
+        const qx_tensor *t = find(name), *s = qx_weights_find(set, name);
+        std::vector<unsigned char> tiles(t->bytes), rows(s->bytes), back(s->bytes);
+        assert(!qx_weights_raw(w, t, 0, tiles.data(), tiles.size()) && !qx_weights_raw(set, s, 0, rows.data(), rows.size()));
+        qx_k_tile_rows(8, t->dims[1], t->dims[0], tiles.data(), back.data(), 0);
+        assert(back == rows && tiles != rows);
+    }
+    // Routed records hold the tiles of the source rows.
+    std::vector<unsigned char> record(1277952);
+    assert(!qx_pack_read(pack, 39, 255, record.data(), record.size()) && record == qxp_encode_routed(set, 39, 255));
+    assert(qx_pack_read(pack, 40, 0, record.data(), record.size()) && qx_pack_read(pack, 0, 256, record.data(), record.size()));
+    std::vector<unsigned char> run[4];
+    void *out[4];
+    for (unsigned i = 0; i < 4; ++i) run[i].resize(record.size()), out[i] = run[i].data();
+    assert(!qx_pack_read_adjacent(pack, 0, 0, 2, out, record.size()) && run[1] == qxp_encode_routed(set, 0, 1));
+    qx_pack_close(pack);
+
+    // Open rejects a changed table, a changed header, a truncated file and an older version.
+    auto rejects = [&](uint64_t offset, const char *bytes, size_t n, const char *why) {
+        std::vector<unsigned char> saved(n);
+        int fd = open(path.c_str(), O_RDWR);
+        assert(fd >= 0 && pread(fd, saved.data(), n, offset) == (ssize_t)n && pwrite(fd, bytes, n, offset) == (ssize_t)n);
+        qx_pack *bad = nullptr;
+        assert(qx_pack_open(path.c_str(), &bad, error, sizeof(error)) && !bad && strstr(error, why));
+        assert(pwrite(fd, saved.data(), n, offset) == (ssize_t)n);
+        close(fd);
+    };
+    qx_pack_header h;
+    int fd = open(path.c_str(), O_RDONLY);
+    assert(pread(fd, &h, sizeof(h), 0) == sizeof(h));
     close(fd);
+    rejects(h.table_offset + 70, "\x7f", 1, "integrity");
+    rejects(offsetof(qx_pack_header, variant), "dense-q4k", 9, "integrity");
+    rejects(0, "QX-EXPERT-PACK-v3\n", 18, "version");
+    rejects(offsetof(qx_pack_header, version), "\x03", 1, "version");
+    assert(!truncate(path.c_str(), h.file_bytes - 1));
+    assert(qx_pack_open(path.c_str(), &pack, error, sizeof(error)) && strstr(error, "extent"));
     unlink(path.c_str());
 
-    // The pinned build refuses synthetic sources, and an interrupted write publishes nothing.
-    assert(qxp_build(trunk, path.c_str(), error, sizeof(error)) && access(path.c_str(), F_OK) != 0);
-    pid_t pid = fork();
-    assert(pid >= 0);
-    if (!pid) {
-        struct rlimit limit{4 * 1024 * 1024, 4 * 1024 * 1024};
-        assert(!setrlimit(RLIMIT_FSIZE, &limit));
-        signal(SIGXFSZ, SIG_IGN);
-        try { qxp_write(trunk, sources, count, path.c_str()); } catch (const std::exception &) { _exit(0); }
-        _exit(1);
+    // The 4.5-bit layout: Q8_0 matrices become Q4_K tiles, the head Q5_K windows. The shared expert and a
+    // matrix with a partial panel keep tiled Q8_0.
+    qxp_plan plan = qxp_layout(set, qxp_variant::dense_q4k);
+    auto item = [&](const char *name) -> const qxp_item & {
+        for (auto &i : plan.items) if (!strcmp(i.source->name, name)) return i;
+        abort();
+    };
+    assert(item("blk.0.attn_qkv_gate.weight").kind == qxp_kind::q4k && item("output.weight").kind == qxp_kind::head);
+    assert(item("blk.0.ffn_gate_shexp.weight").kind == qxp_kind::panel && item("blk.0.hc_attn_down_inject.weight").kind == qxp_kind::panel);
+    assert(item("output.weight").entry.bytes == 248320ull * QX_Q5_HEAD_ROW_BYTES && !strcmp(plan.header.variant, "dense-q4k"));
+    auto decoded_error = [&](const qxp_item &it, uint64_t rows, const std::vector<unsigned char> &gguf, bool q5) {
+        const uint64_t k = it.source->dims[0];
+        std::vector<float> a(rows * k), b(rows * k);
+        assert(!qx_weights_f32(set, it.source, 0, 0, rows, a.data(), a.size()));
+        if (q5) qz_decode_q5_k(gguf.data(), b.data(), b.size());
+        else qz_decode_q4_k(gguf.data(), b.data(), b.size());
+        double e = 0, s = 0;
+        for (size_t i = 0; i < a.size(); ++i) e += (a[i] - b[i]) * (a[i] - b[i]), s += a[i] * a[i];
+        return std::sqrt(e / s);
+    };
+    qxp_error stats{};
+    auto tiles = qxp_encode(set, item("blk.0.attn_qkv_gate.weight"), 0, 64, &stats);
+    std::vector<unsigned char> q4(tiles.size());
+    qx_k_tile_rows(12, 64, 256, tiles.data(), q4.data(), 0);
+    double e4 = decoded_error(item("blk.0.attn_qkv_gate.weight"), 64, q4, false);
+    assert(e4 < 0.12 && std::fabs(std::sqrt(stats.error / stats.signal) - e4) < 1e-4);
+    auto head = qxp_encode(set, item("output.weight"), 0, 2048, nullptr);
+    std::vector<unsigned char> q5(head.size());
+    for (unsigned r = 0; r < 2048; r += 1024) {
+        qx_q5_head_window win{QX_Q5_HEAD_V1, r, 1024};
+        assert(!qx_q5_head_decode(&win, head.data() + r * QX_Q5_HEAD_ROW_BYTES, qx_q5_head_bytes(&win),
+                                  q5.data() + r * QX_Q5_HEAD_ROW_BYTES, qx_q5_head_bytes(&win)));
     }
-    int status;
-    assert(waitpid(pid, &status, 0) == pid && WIFEXITED(status) && WEXITSTATUS(status) == 0);
-    assert(access(path.c_str(), F_OK) != 0);
+    double e5 = decoded_error(item("output.weight"), 2048, q5, true);
+    assert(e5 < 0.06);
 
-    for (auto *shard : routed) qx_weights_close(shard);
-    qx_weights_close(trunk);
+    qx_weights_close(set);
     for (auto &file : files) unlink(file.c_str());
-    printf("PASS 10280 record extents; %zu sampled records match build-A and build-B source bytes; "
-           "tiled routed projections, 121-shard lookup, adjacent read, v1/v2 header, pin, missing tensor, interrupted publication\n", checks.size());
+    printf("PASS v4 lossless pack: 912 tensors in set order, tiled Q8_0 and routed tiles invert to source bytes, "
+           "PLE rows equal; integrity, version, truncation rejected; dense-q4k rel_l2 q4_k=%.4f q5_k_head=%.4f\n", e4, e5);
 }

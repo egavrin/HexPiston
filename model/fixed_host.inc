@@ -70,19 +70,23 @@ static void *read_fixed_lane(void *arg) {
             qx_q5_head_window candidate={QX_Q5_HEAD_V1,(r->spec.key%256)*QX_Q5_HEAD_WINDOW,r->spec.rows};
             if (r->parts==1 && qx_q5_head_bytes(&candidate)==r->bytes) head=candidate;
         }
+        /* A matrix in a pack layout goes to the window as it is. */
+        const qx_tensor *matrix=r->parts==1 && r->spec.kind!=QG_BANK_EXPERT ? r->source[0].tensor : NULL;
+        unsigned laid_out=matrix ? matrix->type : 0;
         for (unsigned j=0;j<r->parts;++j) {
             const fixed_source *src=r->source+j;
             unsigned layer=src->tensor?0:(r->spec.key-QG_DENSE_KEYS)/257;
+            int encode=head.version && laid_out!=QX_TYPE_Q5_K_HEAD;
             lane->rc=read_compact_source(m,&lane->stats,m->trunk,src->tensor,src->offset,layer,QG_EXPERTS,
-                                         head.version?lane->scratch.head:dst,src->bytes);
+                                         encode?lane->scratch.head:dst,src->bytes);
             if (lane->rc) return NULL;
-            if (head.version && qx_q5_head_encode(&head,lane->scratch.head,src->bytes,dst,src->bytes)) {
+            if (encode && qx_q5_head_encode(&head,lane->scratch.head,src->bytes,dst,src->bytes)) {
                 memcpy(dst,lane->scratch.head,src->bytes);head=(qx_q5_head_window){0};
             }
             dst+=src->bytes;
         }
-        unsigned version=0,type=r->spec.type[0];
-        if (lane->scratch.dense && r->parts==1 && (r->spec.kind==QG_BANK_MATRIX || r->spec.kind==QG_BANK_HEAD) &&
+        unsigned version=laid_out==QX_TYPE_Q8_0_TILED?QX_DENSE_V1:0,type=r->spec.type[0];
+        if (!version && laid_out!=QX_TYPE_Q5_K_HEAD && lane->scratch.dense && r->parts==1 && (r->spec.kind==QG_BANK_MATRIX || r->spec.kind==QG_BANK_HEAD) &&
             qx_dense_bytes(QX_DENSE_V1,type,r->spec.rows,r->spec.cols)==r->bytes &&
             qx_dense_finite(type,raw,r->bytes)) {
             unsigned stride=r->bytes/r->spec.rows;

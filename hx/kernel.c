@@ -456,16 +456,20 @@ int qx_dsp_int_tiles(qx_dsp_context *ctx,unsigned type,unsigned n,unsigned k,con
    shortcut: each matrix converts its rows again, hold them for each source register if a profile shows it. */
 static int dense_int_route(qx_dsp_context *ctx,unsigned type,unsigned m,unsigned n,unsigned k,
                            const uint16_t *input,const void *encoded,float *out,int *rc) {
-    if (m>QX_INT_MAX_ROWS || n%WIDTH || k>QX_INT_ROW_K) return 0;
+    /* A Q8_0 matrix with a partial final panel (the 260-row hyperconnection projections) runs its whole panels
+       here and the final rows in float. */
+    unsigned tail=type==8 ? n%WIDTH : 0;
+    if (m>QX_INT_MAX_ROWS || (n-tail)%WIDTH || n==tail || k>QX_INT_ROW_K) return 0;
     uint64_t start=qx_dsp_ticks();
     int ready;
     qx_int_row *rows=qx_rows_acquire(ctx->row_cache,QX_ROWS_INT,m,k,input,m*sizeof(*rows),&ready);
     unsigned done=ready?m:0;
     while (rows && done<m && !qx_int_quantize(input+done*k,k,rows+done)) ++done;
     if (done==m) {
-        int_panels job={type,n,k,encoded,qx_dense_bytes(QX_DENSE_V1,type,WIDTH,k),rows,m,out,n,.dma=NULL,
+        int_panels job={type,n-tail,k,encoded,qx_dense_bytes(QX_DENSE_V1,type,WIDTH,k),rows,m,out,n,.dma=NULL,
                         .unit_rows=WIDTH,.kernel=int_panels_matmul,.kind=QX_KERNEL_DENSE};
         *rc=run_int_panels(ctx,&job);
+        if (tail) dense_int_tail(tail,k,(const uint8_t *)encoded+(size_t)(n-tail)/WIDTH*job.unit_bytes,input,m,out+n-tail,n);
     }
     qx_rows_release(ctx->row_cache,rows,done==m);
     if (done==m) qx_dsp_count_total(ctx,QX_KERNEL_DENSE,start);

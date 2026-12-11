@@ -600,28 +600,14 @@ static void init_hc_sigmoid(graph *g) {
     record_peak(g,0);
 }
 
+/* The sigmoid of x rounded to binary16. HMX outputs are binary16 values, so the prefill result stays exact. */
 static inline float hc_mix_sigmoid(const float *table,float x) {
-    uint32_t bits;
-    memcpy(&bits,&x,sizeof(bits));
-    unsigned sign=(bits>>16)&0x8000;
-    uint32_t magnitude=bits&0x7fffffff;
-    /* Normal binary16 values have 13 zero fraction bits in this binary32 range. */
-    uint32_t normal=magnitude-0x38800000u;
-    if (normal<=0x0effe000u && !(normal&0x1fffu)) return table[sign|((normal>>13)+0x0400)];
-    if (!magnitude) return table[sign];
-    /* Binary16 subnormals are integer multiples of 2^-24. */
-    unsigned exponent=magnitude>>23;
-    if (exponent>=103 && exponent<=112) {
-        unsigned shift=126-exponent;
-        unsigned significand=(magnitude&0x7fffff)|0x800000;
-        if (!(significand&((1u<<shift)-1))) return table[sign|(significand>>shift)];
-    }
-    return qx_sigmoid(x);
+    return fabsf(x)<65504.0f ? table[half_bits(x)] : qx_sigmoid(x);
 }
 
 static void hyper(graph *g,unsigned op,const float *w) {
     const float *sigmoid=NULL;
-    if (op==QG_HC_MIX && g->running==QG_SLAB_START) {
+    if (op==QG_HC_MIX) {
         init_hc_sigmoid(g);
         sigmoid=g->hc_sigmoid;
     }
@@ -1056,6 +1042,7 @@ static inline float router_bf16_at(const uint16_t *w,unsigned i) {
     return value;
 }
 
+#if !(defined(__HEXAGON_ARCH__) && __HEXAGON_ARCH__ >= 81)
 static float route_dot(const float *row,const void *weights,unsigned expert,int bf16) {
     if (!bf16) return dot(row,(const float *)weights+expert*QG_H,QG_H);
     const uint16_t *w=(const uint16_t *)weights+expert*QG_H;
@@ -1065,35 +1052,15 @@ static float route_dot(const float *row,const void *weights,unsigned expert,int 
     }
     return sum;
 }
+#endif
 #if defined(__HEXAGON_ARCH__) && __HEXAGON_ARCH__ >= 81
-/* Independent FMA chains preserve the dimension order of each expert dot product. */
-static void route_scores4(float *scores, const float *x, const void *w,int bf16) {
-    for (unsigned e = 0; e < QG_EXPERTS; e += 4) {
-        float a=0,b=0,c=0,d=0;
-        if (bf16) {
-            const uint16_t *p=(const uint16_t *)w+e*QG_H;
-            for (unsigned k=0;k<QG_H;++k) {
-                float activation=x[k];
-                a+=activation*router_bf16_at(p,k);
-                b+=activation*router_bf16_at(p,QG_H+k);
-                c+=activation*router_bf16_at(p,2*QG_H+k);
-                d+=activation*router_bf16_at(p,3*QG_H+k);
-            }
-        } else {
-            const float *p=(const float *)w+e*QG_H;
-            for (unsigned k=0;k<QG_H;++k) {
-                float activation=x[k];
-                a+=activation*p[k];
-                b+=activation*p[QG_H+k];
-                c+=activation*p[2*QG_H+k];
-                d+=activation*p[3*QG_H+k];
-            }
-        }
-        scores[e] = a;
-        scores[e+1] = b;
-        scores[e+2] = c;
-        scores[e+3] = d;
-    }
+#include "float_dot.h"
+/* The 256 routed scores and the shared gate score (row 256) on the HVX float kernel of F32 and BF16 rows.
+   Its lane order of additions differs from route_dot, so a near tie can pick a different expert. */
+static void route_scores(float *scores,const float *x,const void *w,int bf16) {
+    float row[QG_H] __attribute__((aligned(128)));
+    memcpy(row,x,sizeof(row));
+    float_dot_matmul(bf16?30:0,QG_EXPERTS+1,QG_H,(const uint8_t *)w,row,1,scores,QG_EXPERTS+1);
 }
 #endif
 
@@ -1102,8 +1069,8 @@ static void route(graph *g,const void *w,int bf16,uint32_t *ids) {
         token_row *r=g->rows+j;
         for (unsigned k=0; k<QG_TOP; ++k) r->route[k]=-INFINITY;
 #if defined(__HEXAGON_ARCH__) && __HEXAGON_ARCH__ >= 81
-        float scores[QG_EXPERTS];
-        route_scores4(scores,r->mixed,w,bf16);
+        float scores[QG_EXPERTS+1];
+        route_scores(scores,r->mixed,w,bf16);
 #endif
         for (unsigned e=0; e<QG_EXPERTS; ++e) {
 #if defined(__HEXAGON_ARCH__) && __HEXAGON_ARCH__ >= 81
@@ -1120,7 +1087,11 @@ static void route(graph *g,const void *w,int bf16,uint32_t *ids) {
         float max=r->route[0],sum=0;
         for (unsigned k=0; k<QG_TOP; ++k) { sum+=(r->route[k]=expf(r->route[k]-max)); if (ids) ids[j*QG_TOP+k]=r->experts[k]; }
         for (unsigned k=0; k<QG_TOP; ++k) r->route[k]/=sum;
+#if defined(__HEXAGON_ARCH__) && __HEXAGON_ARCH__ >= 81
+        r->shared=qx_sigmoid(scores[QG_EXPERTS]);
+#else
         r->shared=qx_sigmoid(route_dot(r->mixed,w,QG_EXPERTS,bf16));
+#endif
         memset(r->result,0,sizeof(r->result));
     }
 }

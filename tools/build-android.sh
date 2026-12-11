@@ -47,7 +47,8 @@ mkdir -p "$out"
 "$cxx" -std=c++17 -fexceptions -O2 -Iinclude -c weights/qx_weights.cpp -o "$out/weights.o"
 if [[ "$mode" == pack || "$mode" == full ]]; then
     "$cxx" -std=c++17 -fexceptions -O2 -Iinclude -c weights/qx_pack.cpp -o "$out/pack.o"
-    "$cxx" -std=c++17 -O2 -Iinclude -static-libstdc++ weights/pack_cli.cpp "$out/pack.o" "$out/weights.o" -o "$out/qx-pack"
+    "$cc" -std=c11 -O2 -Iinclude -c weights/q5_head.c -o "$out/q5_head.o"
+    "$cxx" -std=c++17 -O2 -Iinclude -static-libstdc++ weights/pack_cli.cpp "$out/pack.o" "$out/weights.o" "$out/q5_head.o" -o "$out/qx-pack"
     if [[ "$mode" == pack ]]; then exit 0; fi
 fi
 : "${QX_TOOLS_ROOT:?Set QX_TOOLS_ROOT to the Hexagon build inputs directory}"
@@ -74,7 +75,6 @@ fi
 if [[ "$mode" == full ]]; then
     model_flags=(-O2 -Iinclude -Ihx)
     if [[ ${QX_PREFILL_PROFILE:-0} == 1 ]]; then model_flags+=(-DQX_PREFILL_PROFILE); fi
-    "$cc" -std=c11 -O2 -Iinclude -c weights/q5_head.c -o "$out/q5_head.o"
     "$cc" -std=c11 "${model_flags[@]}" -c model/graph_host.c -o "$out/graph_host.o"
     "$cxx" -std=c++17 "${model_flags[@]}" -static-libstdc++ model/main.cpp "$out/graph_host.o" "$out/q5_head.o" \
         "$tokenizer" "$out/pack.o" "${libs[@]}" -o "$out/qx-run"

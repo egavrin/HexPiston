@@ -1,7 +1,7 @@
 #ifndef QX_MODEL_H
 #define QX_MODEL_H
 #include "qx_hmx.h"
-#include "qx_weights.h"
+#include "qx_pack.h"
 #ifdef __cplusplus
 extern "C" {
 #endif
@@ -24,9 +24,9 @@ typedef struct {
     double compact_read_seconds;
     uint64_t compact_uploads, compact_upload_bytes, compact_evictions, compact_experts, compact_head_windows;
 } qx_model_stats;
-/* The caller owns the model set (qx_weights_open_set) and the exclusive DSP session. Layer range is inclusive.
-   Context must be 4096. Layers must be 0..39. Set QX_EXPERT_PACK to the verified pack path. */
-int qx_model_open(qx_model **out, qx_weights *weights, qx_hmx *hmx,
+/* The caller owns the device pack (qx_pack_open) and the exclusive DSP session, and closes the pack after
+   the model. Layer range is inclusive. Context must be 4096. Layers must be 0..39. */
+int qx_model_open(qx_model **out, qx_pack *pack, qx_hmx *hmx,
                   unsigned context, unsigned first_layer, unsigned last_layer);
 /* Enable before prefill. The verified step consumes the known anchor and returns up to
    three canonical IDs. Width must be 2. */

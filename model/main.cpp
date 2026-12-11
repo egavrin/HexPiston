@@ -2,9 +2,9 @@
 #include "qx_tokenizer.h"
 #include "graph_wire.h"
 #include "cli_close.h"
+#include "qx_pack.h"
 #ifdef QX_PREFILL_PROFILE
 #include "prefill_profile.h"
-#include "qx_pack.h"
 #endif
 #include <algorithm>
 #include <cerrno>
@@ -56,6 +56,7 @@ struct Phase {
 #endif
 };
 struct Session {
+    qx_pack *pack=nullptr;
     qx_weights *trunk=nullptr;
     qx_hmx *hmx=nullptr;
     qx_model *model=nullptr;
@@ -63,18 +64,19 @@ struct Session {
 #ifdef QX_PREFILL_PROFILE
     qx_prefill_profile prefill_profile{};
 #endif
-    /* The three Q2_K shards in split order, then the MTP file. */
-    void open_weights(char **paths) {
+    /* The device pack that qx-pack wrote. Open checks its integrity record and reads no tensor data. */
+    void open_weights(const char *path) {
         char error[256]={};
-        if (qx_weights_open_set(paths,4,&trunk,error,sizeof(error))) throw std::runtime_error(error);
+        if (qx_pack_open(path,&pack,error,sizeof(error))) throw std::runtime_error(error);
+        trunk=qx_pack_weights(pack);
     }
-    void open_transport(char **paths) {
-        open_weights(paths);
+    void open_transport(const char *path) {
+        open_weights(path);
         qx_weights_enable_stats(trunk,1);
         check(qx_hmx_open(&hmx),"cDSP session");
     }
     void open_graph(unsigned context,unsigned first,unsigned last) {
-        check(qx_model_open(&model,trunk,hmx,context,first,last),"model open");
+        check(qx_model_open(&model,pack,hmx,context,first,last),"model open");
     }
     void snapshot(Phase &p) const {
         p.start=Clock::now();
@@ -254,17 +256,12 @@ struct Session {
         model=nullptr;
         closed=true;
         int hrc=close_session(&hmx);
-        if (trunk) qx_weights_close(trunk);
+        qx_pack_close(pack);
+        pack=nullptr;trunk=nullptr;
         return rc ? rc : hrc;
     }
     ~Session() { if (!closed) close(); }
 };
-void verify(char **a) {
-    Session s; s.open_weights(a);
-    char error[256]={};
-    if (qx_weights_verify(s.trunk,QX_MODEL,error,sizeof(error))) throw std::runtime_error(error);
-    check(s.close(),"close"); std::puts("Verified pinned sizes and SHA-256 for the three Q2_K shards and the MTP file");
-}
 
 void emit_token(qx_tokenizer *tok,uint32_t id) {
     int64_t n=qx_tokenizer_decode_token(tok,id,nullptr,0);
@@ -321,15 +318,15 @@ void write_prefill_capture(qx_model *model,const char *path,unsigned layer) {
     }
 }
 #endif
-void generate(char **files,bool fixed_count) {
+void generate(char **args,bool fixed_count) {
     auto start=Clock::now();
-    char **a=files+2; /* Arguments after the four weight files start at a[2]. */
+    /* PACK TIKTOKEN_MODEL CONTEXT PANEL COUNT TEXT */
     constexpr unsigned context=QG_CONTEXT,panel=QG_CHUNK,draft_width=QX_OPPO_MTP_WIDTH;
-    if (integer(a[3],1,QG_CONTEXT)!=context || integer(a[4],1,QG_SLAB_MAX)!=panel)
+    if (integer(args[2],1,QG_CONTEXT)!=context || integer(args[3],1,QG_SLAB_MAX)!=panel)
         throw std::runtime_error("production requires context 4096 and panel 32");
-    unsigned cap=integer(a[5],1,context);
+    unsigned cap=integer(args[4],1,context);
     Session s;
-    std::packaged_task prepare_prompt([path=a[2],text=a[6],context,cap] {
+    std::packaged_task prepare_prompt([path=args[1],text=args[5],context,cap] {
         std::unique_ptr<qx_tokenizer,decltype(&qx_tokenizer_close)> tok(qx_tokenizer_open(path),&qx_tokenizer_close);
         if (!tok) throw std::runtime_error("cannot open released tokenizer");
         size_t bytes=std::strlen(text);
@@ -350,7 +347,7 @@ void generate(char **files,bool fixed_count) {
         try { worker.thread=std::thread([&prepare_prompt] { prepare_prompt(); }); }
         catch (const std::system_error &) { prepare_prompt(); }
         auto transport_start=Clock::now();
-        try { s.open_transport(files); }
+        try { s.open_transport(args[0]); }
         catch (...) { transport_error=std::current_exception(); }
         transport_s=seconds(transport_start);
     }
@@ -364,8 +361,8 @@ void generate(char **files,bool fixed_count) {
         if (const char *layer=std::getenv("QX_PREFILL_CAPTURE_LAYER")) capture_layer=integer(layer,0,39);
     } else capture_path=nullptr;
 #endif
-    std::fprintf(stderr,"mode=%s shard_verification=external_preflight mtp_width=%u\n",
-                 fixed_count ? "fixed-count-benchmark" : "generate",draft_width);
+    std::fprintf(stderr,"mode=%s pack=v%u pack_variant=%s mtp_width=%u\n",fixed_count ? "fixed-count-benchmark" : "generate",
+                 (unsigned)QX_PACK_VERSION,s.pack?qx_pack_variant(s.pack):"none",draft_width);
     std::fprintf(stderr,"prompt_ids=");
     for (size_t j=0; j<ids.size(); ++j) std::fprintf(stderr,"%s%u",j ? "," : "",ids[j]);
     std::fputc('\n',stderr);
@@ -426,12 +423,11 @@ void generate(char **files,bool fixed_count) {
 }
 int main(int argc,char **argv) {
     try {
-        if (argc==6 && !std::strcmp(argv[1],"verify")) verify(argv+2);
-        else if (argc==11 && !std::strcmp(argv[1],"generate")) generate(argv+2,false);
-        else if (argc==11 && !std::strcmp(argv[1],"benchmark")) generate(argv+2,true);
-        else throw std::runtime_error("usage: qx-run verify SHARD1 SHARD2 SHARD3 MTP\n"
-                                     "       qx-run generate SHARD1 SHARD2 SHARD3 MTP TIKTOKEN_MODEL 4096 32 MAX_NEW RAW_TEXT\n"
-                                     "       qx-run benchmark SHARD1 SHARD2 SHARD3 MTP TIKTOKEN_MODEL 4096 32 FIXED_COUNT RAW_TEXT");
+        if (argc==8 && !std::strcmp(argv[1],"generate")) generate(argv+2,false);
+        else if (argc==8 && !std::strcmp(argv[1],"benchmark")) generate(argv+2,true);
+        else throw std::runtime_error("usage: qx-run generate PACK TIKTOKEN_MODEL 4096 32 MAX_NEW RAW_TEXT\n"
+                                     "       qx-run benchmark PACK TIKTOKEN_MODEL 4096 32 FIXED_COUNT RAW_TEXT\n"
+                                     "Write PACK with qx-pack build.");
     } catch (const std::exception &e) { std::fprintf(stderr,"%s\n",e.what()); return 1; }
     return 0;
 }

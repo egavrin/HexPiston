@@ -12,6 +12,7 @@
 #undef main
 
 struct qx_weights {};
+struct qx_pack {};
 struct qx_hmx {};
 struct qx_model {};
 struct qx_tokenizer {};
@@ -26,6 +27,7 @@ Prompt prompt_case;
 Open open_case;
 bool open_entered,transport_entered,tokenizer_entered,encode_finished,graph_entered,transport_closed;
 qx_weights weight;
+qx_pack device_pack;
 qx_hmx transport;
 qx_model graph;
 qx_tokenizer tokenizer;
@@ -42,9 +44,9 @@ void run_startup(Prompt prompt_input,Open open_result,const char *expected) {
     open_entered=transport_entered=tokenizer_entered=encode_finished=graph_entered=transport_closed=false;
     prompt_case=prompt_input;
     open_case=open_result;
-    char s1[]="s1",s2[]="s2",s3[]="s3",mtp[]="mtp",vocab[]="vocab",context[]="4096",chunk[]="32",cap[]="1";
+    char pack[]="pack",vocab[]="vocab",context[]="4096",chunk[]="32",cap[]="1";
     char prompt[]={prompt_case==Prompt::malformed ? '\xff' : 'x','\0'};
-    char *args[]={s1,s2,s3,mtp,vocab,context,chunk,cap,prompt};
+    char *args[]={pack,vocab,context,chunk,cap,prompt};
     try {
         generate(args,false);
         assert(!expected);
@@ -86,18 +88,19 @@ int64_t qx_tokenizer_encode(const qx_tokenizer *,const char *text,size_t bytes,i
 int64_t qx_tokenizer_decode_token(const qx_tokenizer *,uint32_t,char *,size_t) { std::abort(); }
 int qx_tokenizer_is_eos(uint32_t id) { return id==1; }
 
-int qx_weights_open_set(const char *const paths[],size_t count,qx_weights **out,char *error,size_t capacity) {
-    assert(count==4 && !std::strcmp(paths[0],"s1") && !std::strcmp(paths[3],"mtp"));
+int qx_pack_open(const char *path,qx_pack **out,char *error,size_t capacity) {
+    assert(!std::strcmp(path,"pack"));
     if (open_case==Open::weight_failure) {
         meet_tokenizer();
-        std::snprintf(error,capacity,"cannot open GGUF file");
-        return EIO;
+        std::snprintf(error,capacity,"cannot open pack");
+        return -1;
     }
-    *out=&weight;
+    *out=&device_pack;
     return 0;
 }
-int qx_weights_verify(const qx_weights *,qx_weight_role,char *,size_t) { std::abort(); }
-void qx_weights_close(qx_weights *) {}
+qx_weights *qx_pack_weights(const qx_pack *pack) { assert(pack==&device_pack); return &weight; }
+const char *qx_pack_variant(const qx_pack *) { return "lossless"; }
+void qx_pack_close(qx_pack *) {}
 void qx_weights_enable_stats(qx_weights *,int) {}
 void qx_weights_stats(const qx_weights *,qx_weight_stats *) {}
 
@@ -122,9 +125,9 @@ int qx_hmx_close(qx_hmx **session) {
 int qx_hmx_get_stats(qx_hmx *,qx_hmx_stats *) { return 0; }
 int qx_hmx_dsp_counters(qx_hmx *,qx_dsp_counters *) { return 0; }
 
-int qx_model_open(qx_model **out,qx_weights *,qx_hmx *hmx,unsigned context,unsigned first,unsigned last) {
+int qx_model_open(qx_model **out,qx_pack *pack,qx_hmx *hmx,unsigned context,unsigned first,unsigned last) {
     assert(std::this_thread::get_id()==main_thread && encode_finished);
-    assert(hmx==&transport && context==QG_CONTEXT && first==0 && last==39);
+    assert(pack==&device_pack && hmx==&transport && context==QG_CONTEXT && first==0 && last==39);
     graph_entered=true;
     *out=&graph;
     return 0;

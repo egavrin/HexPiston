@@ -11,13 +11,15 @@
 #endif
 
 /* The host writes versioned Q8_0 and IQ4_XS planes, FP16 rows and a double-precision reference.
-   The v81 simulator runs the integer kernel and checks each row by relative L2 error. */
-enum { N=64, K=512, INPUTS=INT_INPUTS, Q8_BYTES=N*(K/32)*34, IQ4_BYTES=N*(K/256)*136 };
+   The v81 simulator runs the integer kernel and checks each row by relative L2 error.
+   Q8_0 has 4 more rows in a partial final panel (as the 260-row hyperconnection projections), which
+   dense_int_tail computes. */
+enum { N=64, TAIL=4, Q8_N=N+TAIL, K=512, INPUTS=INT_INPUTS, Q8_BYTES=Q8_N*(K/32)*34, IQ4_BYTES=N*(K/256)*136 };
 
 typedef struct {
     uint8_t q8[Q8_BYTES], iq4[IQ4_BYTES];
     uint16_t input[INPUTS*K];
-    float expected[2][INPUTS*N];
+    float expected_q8[INPUTS*Q8_N], expected_iq4[INPUTS*N];
 } fixture;
 
 static fixture f;
@@ -26,7 +28,7 @@ static fixture f;
 /* The vendor decoder gives a reference that shares no formula with the kernel. */
 #include "../../weights/vendor/decode.inc"
 static uint8_t raw[Q8_BYTES];
-static float weights[N*K];
+static float weights[Q8_N*K];
 
 
 
@@ -34,7 +36,7 @@ static void generate(void) {
     uint32_t state=13;
     int_inputs(&state,K,f.input);
     /* Q8_0: one binary16 scale and 32 signed bytes for each block. */
-    for (unsigned r=0;r<N;++r) for (unsigned b=0;b<K/32;++b) {
+    for (unsigned r=0;r<Q8_N;++r) for (unsigned b=0;b<K/32;++b) {
         uint8_t *block=raw+(r*(K/32)+b)*34;
         uint16_t d=half(0.001f*(1+r+3*b)*((r+b)%3 ? 1.0f : -1.0f));
         memcpy(block,&d,2);
@@ -44,9 +46,9 @@ static void generate(void) {
         }
         qz_decode_q8_0(block,weights+r*K+32*b,32);
     }
-    for (unsigned p=0;p<N;p+=32)
-        qx_dense_reorder_panel(8,32,K,raw+p*(K/32)*34,f.q8+p*(K/32)*34,0);
-    int_reference(weights,N,K,f.input,f.expected[0]);
+    for (unsigned p=0;p<Q8_N;p+=32)
+        qx_dense_reorder_panel(8,Q8_N-p<32?Q8_N-p:32,K,raw+p*(K/32)*34,f.q8+p*(K/32)*34,0);
+    int_reference(weights,Q8_N,K,f.input,f.expected_q8);
     /* IQ4_XS: scale, eight 6-bit group multipliers and 256 table codes for each block. */
     for (unsigned r=0;r<N;++r) for (unsigned b=0;b<K/256;++b) {
         uint8_t *block=raw+(r*(K/256)+b)*136;
@@ -57,7 +59,7 @@ static void generate(void) {
     }
     for (unsigned p=0;p<N;p+=32)
         qx_dense_reorder_panel(23,32,K,raw+p*(K/256)*136,f.iq4+p*(K/256)*136,0);
-    int_reference(weights,N,K,f.input,f.expected[1]);
+    int_reference(weights,N,K,f.input,f.expected_iq4);
 }
 #endif
 
@@ -75,20 +77,22 @@ int main(int argc,char **argv) {
     const unsigned types[2]={8,23};
     unsigned failures=0;
     static qx_int_row rows[INPUTS];
-    static float actual[INPUTS*N];
+    static float actual[INPUTS*Q8_N];
     for (unsigned n=0;n<INPUTS;++n)
         if (qx_int_quantize(f.input+n*K,K,rows+n)) return 1;
     for (unsigned t=0;t<2;++t) {
-        dense_int_matmul(types[t],N,K,t?f.iq4:f.q8,rows,INPUTS,actual,N);
+        unsigned n_out=t?N:Q8_N;
+        dense_int_matmul(types[t],N,K,t?f.iq4:f.q8,rows,INPUTS,actual,n_out);
+        if (!t) dense_int_tail(TAIL,K,f.q8+N*(K/32)*34,f.input,INPUTS,actual+N,Q8_N);
         for (unsigned n=0;n<INPUTS;++n)
-            failures+=int_failed("dense_int",types[t],n,actual+n*N,f.expected[t]+n*N,N);
+            failures+=int_failed("dense_int",types[t],n,actual+n*n_out,(t?f.expected_iq4:f.expected_q8)+n*n_out,n_out);
     }
     /* Counts cover one weight pass for m rows. */
     hexagon_sim_init_timer();
     for (unsigned t=0;t<2;++t) for (unsigned m=1;m<=INPUTS;++m) {
         hexagon_sim_clear_timer();
         hexagon_sim_start_timer();
-        dense_int_matmul(types[t],N,K,t?f.iq4:f.q8,rows,m,actual,N);
+        dense_int_matmul(types[t],N,K,t?f.iq4:f.q8,rows,m,actual,t?N:Q8_N);
         hexagon_sim_end_timer();
         printf("integer_path type=%u rows=%u weights=%u ",types[t],m,N*K);
         hexagon_sim_show_timer(stdout);

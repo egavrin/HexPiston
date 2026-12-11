@@ -3,6 +3,25 @@
 #include "int_row.h"
 #include "qx_dense_layout.h"
 
+/* The rows of a final Q8_0 panel of fewer than 32 rows, in float. Its planes have one byte for each of its rows. */
+static inline void dense_int_tail(unsigned rows,unsigned k,const uint8_t *panel,const uint16_t *input,unsigned m,float *out,unsigned stride) {
+    for (unsigned j=0;j<m;++j) for (unsigned c=0;c<rows;++c) {
+        float total=0;
+        for (unsigned b=0;b<k/32;++b) {
+            const uint8_t *plane=panel+(size_t)b*34*rows+c;
+            uint16_t bits=(uint16_t)(plane[0]|plane[rows]<<8);
+            __fp16 d; memcpy(&d,&bits,2);
+            float sum=0;
+            for (unsigned i=0;i<32;++i) {
+                __fp16 x; memcpy(&x,input+(size_t)j*k+32*b+i,2);
+                sum+=(float)(int8_t)plane[(2+i)*rows]*(float)x;
+            }
+            total+=(float)d*sum;
+        }
+        out[(size_t)j*stride+c]=total;
+    }
+}
+
 #if defined(__HVX__)
 #include "q5_head_tile.h"
 

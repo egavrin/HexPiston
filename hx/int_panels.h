@@ -38,6 +38,7 @@ typedef struct {
 static inline void int_panels_matmul(unsigned type,unsigned n,unsigned k,const uint8_t *at,const void *rows,
                                      unsigned m,float *out,size_t stride) {
     if (type==13) q5_int_window(at,n,rows,m,out,stride);
+    else if (type==QX_TYPE_Q8_0_TILED) dense_int_matmul(8,n,k,at,rows,m,out,stride);
     else if (qx_k_tile_base(type)) k_tile_matmul(qx_k_tile_base(type),n,k,at,rows,m,out,stride);
     else dense_int_matmul(type,n,k,at,rows,m,out,stride);
 }

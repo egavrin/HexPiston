@@ -7,9 +7,10 @@ static int refill_fixed(qx_model *m,const qg_instruction *ins,unsigned key) {
     if (ins->op==QG_COMPACT_MATRIX) {
         if (p->layer!=key || !p->rows || t->dims[0]!=p->cols || p->start>t->dims[1] ||
             p->rows>t->dims[1]-p->start || t->row_bytes>(QX_HMX_SLOT_BYTES-sizeof(*p)-sizeof(spec))/p->rows) return -1;
-        spec.kind=p->flag?QG_BANK_HEAD:QG_BANK_MATRIX; spec.type[0]=t->type; spec.rows=p->rows; spec.cols=p->cols;
+        spec.kind=p->flag?QG_BANK_HEAD:QG_BANK_MATRIX; spec.type[0]=matrix_type(t); spec.rows=p->rows; spec.cols=p->cols;
         bytes=p->rows*t->row_bytes;
         TRY(compact_read(m,m->trunk,t,(uint64_t)p->start*t->row_bytes,0,bank_data(m),bytes));
+        TRY(upload_rows(t,p->start,p->rows,bank_data(m)));
     } else if (ins->op==QG_COMPACT_PARAM) {
         if (p->start!=key) return -1;
         spec.kind=QG_BANK_PARAM; spec.type[0]=p->src;

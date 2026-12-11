@@ -113,6 +113,28 @@ static const qx_tensor *tensor(qx_model *m,const char *suffix,int global) {
     if (!t) fprintf(stderr,"missing tensor %s\n",name);
     return t;
 }
+/* The GGUF type that the DSP receives for a matrix of a pack layout. */
+static unsigned matrix_type(const qx_tensor *t) {
+    return t->type==QX_TYPE_Q8_0_TILED ? 8 : t->type==QX_TYPE_Q5_K_HEAD ? 13 : t->type;
+}
+/* Only a fixed window takes tiled Q8_0 and Q5_K head windows of a matrix as they are in the pack.
+   An uploaded matrix record gets GGUF rows. Rows start at first, a multiple of 32 (1024 for the head). */
+static int upload_rows(const qx_tensor *t,unsigned first,unsigned rows,uint8_t *data) {
+    if (t->type!=QX_TYPE_Q8_0_TILED && t->type!=QX_TYPE_Q5_K_HEAD) return 0;
+    size_t bytes=(size_t)rows*t->row_bytes;
+    uint8_t *gguf=malloc(bytes);
+    if (!gguf) return -2;
+    int rc=0;
+    if (t->type==QX_TYPE_Q8_0_TILED) qx_k_tile_rows(8,rows,t->dims[0],data,gguf,0);
+    else for (unsigned r=0;r<rows && !rc;r+=QX_Q5_HEAD_WINDOW) {
+        qx_q5_head_window w={QX_Q5_HEAD_V1,first+r,rows-r<QX_Q5_HEAD_WINDOW?rows-r:QX_Q5_HEAD_WINDOW};
+        size_t n=qx_q5_head_bytes(&w);
+        rc=!n || qx_q5_head_decode(&w,data+(size_t)r*t->row_bytes,n,gguf+(size_t)r*t->row_bytes,n);
+    }
+    if (!rc) memcpy(data,gguf,bytes);
+    free(gguf);
+    return rc?-1:0;
+}
 static int read_compact_source(const qx_model *m,qx_model_stats *stats,const qx_weights *file,
                                const qx_tensor *t,uint64_t offset,unsigned layer,unsigned expert,
                                void *out,size_t bytes) {
@@ -301,7 +323,7 @@ static int compact_matrix(qx_model *m,const qx_tensor *t,unsigned src,unsigned d
     unsigned batch_end=0;
     for (unsigned start=0;start<rows;) {
         unsigned n=rows-start<cap?rows-start:cap, key=t->ordinal*256+start/cap;
-        if (draft_head && t->type==13 && t->row_bytes==QX_Q5_HEAD_ROW_BYTES &&
+        if (draft_head && matrix_type(t)==13 && t->row_bytes==QX_Q5_HEAD_ROW_BYTES &&
             cap==QG_HEAD_ROWS && m->stats.fixed_records && start==batch_end) {
             unsigned count=(rows-1-start)/cap+1;
             if (count>QG_DRAFT_HEAD_WINDOWS) count=QG_DRAFT_HEAD_WINDOWS;
@@ -325,8 +347,9 @@ static int compact_matrix(qx_model *m,const qx_tensor *t,unsigned src,unsigned d
         }
         unsigned bytes=n*t->row_bytes,slot=find_bank(m,key);
         if (slot==QG_BANKS) {
-            qg_bank_spec spec={.key=key,.kind=head?QG_BANK_HEAD:QG_BANK_MATRIX,.type={t->type},.rows=n,.cols=cols};
+            qg_bank_spec spec={.key=key,.kind=head?QG_BANK_HEAD:QG_BANK_MATRIX,.type={matrix_type(t)},.rows=n,.cols=cols};
             TRY(compact_read(m,m->trunk,t,(uint64_t)start*t->row_bytes,0,bank_data(m),bytes));
+            if (!m->catalog) TRY(upload_rows(t,start,n,bank_data(m)));
             TRY(upload(m,spec,bytes,&slot));
         }
         qg_request p={.id=slot,.layer=key,.src=src,.dst=dst,.start=start,.rows=n,.cols=cols,
@@ -497,15 +520,14 @@ static int mixture(qx_model *m) {
     return 0;
 }
 
-int qx_model_open(qx_model **out,qx_weights *trunk,qx_hmx *hmx,unsigned context,unsigned first,unsigned last) {
+int qx_model_open(qx_model **out,qx_pack *pack,qx_hmx *hmx,unsigned context,unsigned first,unsigned last) {
     if (!out) return -1;
     *out=NULL;
+    qx_weights *trunk=qx_pack_weights(pack);
     if (!hmx || !trunk || context!=QG_CONTEXT || first || last!=39) return -1;
     if (qx_weights_count(trunk)!=QG_TENSORS) return -1;
     const qx_tensor *embedding=qx_weights_find(trunk,"token_embd.weight"),
                     *ple_table=qx_weights_find(trunk,"per_layer_token_embd.weight");
-    const char *path=getenv("QX_EXPERT_PACK");
-    if (!path || !*path) { fprintf(stderr,"set QX_EXPERT_PACK to the verified expert pack path\n"); return -1; }
     if (!embedding || embedding->rank!=2 || embedding->type!=8 || embedding->dims[0]!=QG_H ||
         embedding->dims[1]!=QG_VOCAB || embedding->row_bytes!=QG_H/32*34 ||
         !ple_table || ple_table->rank!=2 || ple_table->type!=8 || ple_table->dims[0]!=128 ||
@@ -515,22 +537,17 @@ int qx_model_open(qx_model **out,qx_weights *trunk,qx_hmx *hmx,unsigned context,
     m->packet=malloc(QX_HMX_SLOT_BYTES);
     if (!m->packet) { free(m); return -2; }
     m->trunk=trunk; m->hmx=hmx; m->context=context; m->first=first; m->last=last;
-    m->embedding=embedding; m->ple_table=ple_table;
-    char error[256]={0};
-    if (qx_pack_open(path,trunk,&m->pack,error,sizeof(error))) {
-        fprintf(stderr,"expert pack open failed: %s\n",error);
-        free(m->packet); free(m); return -1;
-    }
-    fprintf(stderr,"compact_expert_source=pack\n");
+    m->embedding=embedding; m->ple_table=ple_table; m->pack=pack;
+    fprintf(stderr,"compact_expert_source=pack pack_variant=%s\n",qx_pack_variant(pack));
     m->cache.budget=(size_t)1024<<20;
     m->cache.arena=malloc(m->cache.budget);
     if (!m->cache.arena) {
         fprintf(stderr,"cannot allocate the 1024 MiB expert cache (rc=-2)\n");
-        qx_pack_close(m->pack);free(m->packet);free(m);return -2;
+        free(m->packet);free(m);return -2;
     }
     int rc=qx_hmx_reset(hmx);
     if (!rc) rc=rpc(m,QG_INIT,(qg_request){.rows=context,.layer=first,.id=last,.flag=1},0,NULL,0);
-    if (rc) { free(m->cache.arena); qx_pack_close(m->pack); free(m->packet); free(m); return rc; }
+    if (rc) { free(m->cache.arena); free(m->packet); free(m); return rc; }
     qx_weights_advise_ple_random(trunk);
     *out=m; return 0;
 }
@@ -541,7 +558,7 @@ int qx_model_close(qx_model *m) {
     TRY(qx_hmx_reset(m->hmx));
     TRY(qx_hmx_bank_close(&m->route_stage));
     for (unsigned i=0;i<QG_WINDOWS;++i) TRY(qx_hmx_bank_close(&m->windows[i]));
-    free(m->cache.arena); qx_pack_close(m->pack); free(m->plan); free(m->packet); free(m); return 0;
+    free(m->cache.arena); free(m->plan); free(m->packet); free(m); return 0;
 }
 int qx_model_dsp_memory(qx_model *m,uint64_t *retained_bytes,uint64_t *peak_bytes) {
     if (!m || !retained_bytes || !peak_bytes) return -1;
