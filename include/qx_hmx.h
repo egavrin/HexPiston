@@ -37,6 +37,25 @@ typedef struct {
     uint64_t dsp_time_us;
 } qx_hmx_stats;
 
+/* Integer HVX kernel classes: vocabulary head, dense projections, routed and shared experts. */
+enum { QX_KERNEL_HEAD, QX_KERNEL_DENSE, QX_KERNEL_EXPERT, QX_KERNEL_CLASSES };
+typedef struct {
+    /* total: the whole call with row preparation. acquire: VTCM and HMX acquisition inside the call.
+       run: worker wake to join. kernel: the slowest worker. dma_wait: the sum over workers. All times in microseconds. */
+    uint64_t calls, bytes, total_us, acquire_us, run_us, kernel_us, dma_wait_us;
+} qx_kernel_counters;
+/* Votes and workers count from session open. The other fields count from the last reset. */
+typedef struct {
+    uint32_t power_vote_failures, workers, hvx_units, vtcm_max_bytes;
+    /* Weight rows of the integer kernels: dense from VTCM, dense from DDR, expert from VTCM, expert from DDR. */
+    uint64_t stream_rows[4];
+    qx_kernel_counters kernel[QX_KERNEL_CLASSES];
+    /* Matrix calls that reused or prepared their activation rows. */
+    uint64_t row_hits, row_misses;
+} qx_dsp_counters;
+/* One RPC that does not change qx_hmx_stats. */
+int qx_hmx_dsp_counters(qx_hmx *session, qx_dsp_counters *counters);
+
 /* Initialize *session to NULL. One owner per session. All calls are synchronous.
    If open or close fails and *session remains set, call close again to release it.
    A session with pending cleanup accepts only close. */

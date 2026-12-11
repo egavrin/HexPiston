@@ -39,7 +39,7 @@ static inline void qx_k_int_prepare(unsigned type, const qx_int_row *row, unsign
    Row j writes out[j*stride] to out[j*stride+n-1]. The output is not bit-equal to the HMX path. */
 static inline __attribute__((always_inline)) void k_int_matmul_rows(unsigned type, unsigned n, unsigned k, const uint8_t *raw,
                                 const qx_k_int_row *rows, unsigned m, float *out, size_t stride) {
-    enum { MAX_ROWS = 3 };
+    enum { MAX_ROWS = QX_INT_MAX_ROWS };
     const unsigned block_bytes = type == 14 ? 210 : type == 13 ? 176 : type == 12 ? 144 : 84, codes_at = block_bytes-128;
     /* A table selector above 31 gives zero. */
     uint8_t select[8][128] __attribute__((aligned(128)));
@@ -147,6 +147,7 @@ static inline __attribute__((always_inline)) void k_int_matmul_rows(unsigned typ
                 for (unsigned h = 0; h < 2; ++h)
                     factor[h] = Q6_Vsf_vmpy_VsfVsf(d, Q6_Vsf_equals_Vw(Q6_Vb_vlut32_VbVbI(qx_int_load(select[h]), entries, 0)));
             }
+#pragma clang loop unroll(full)
             for (unsigned j = 0; j < m; ++j) {
                 const qx_k_int_row *row = rows+j;
                 HVX_Vector sum = Q6_Vsf_vmpy_VsfVsf(minimum, *(const HVX_Vector *)row->sum[b]);
@@ -171,14 +172,18 @@ static inline __attribute__((always_inline)) void k_int_matmul_rows(unsigned typ
 /* A constant type and row count let the compiler keep the accumulators in registers. */
 static inline void k_int_matmul(unsigned type, unsigned n, unsigned k, const uint8_t *raw,
                                 const qx_k_int_row *rows, unsigned m, float *out, size_t stride) {
-#define K_INT_ROWS(t) (m == 1 ? k_int_matmul_rows(t, n, k, raw, rows, 1, out, stride) : \
-                       m == 2 ? k_int_matmul_rows(t, n, k, raw, rows, 2, out, stride) : \
-                                k_int_matmul_rows(t, n, k, raw, rows, 3, out, stride))
-    if (type == 10) K_INT_ROWS(10);
-    else if (type == 12) K_INT_ROWS(12);
-    else if (type == 13) K_INT_ROWS(13);
-    else K_INT_ROWS(14);
-#undef K_INT_ROWS
+#define K_INT_Q2(M) k_int_matmul_rows(10, n, k, raw, rows, M, out, stride)
+#define K_INT_Q4(M) k_int_matmul_rows(12, n, k, raw, rows, M, out, stride)
+#define K_INT_Q5(M) k_int_matmul_rows(13, n, k, raw, rows, M, out, stride)
+#define K_INT_Q6(M) k_int_matmul_rows(14, n, k, raw, rows, M, out, stride)
+    if (type == 10) QX_INT_ROWS(m, K_INT_Q2);
+    else if (type == 12) QX_INT_ROWS(m, K_INT_Q4);
+    else if (type == 13) QX_INT_ROWS(m, K_INT_Q5);
+    else QX_INT_ROWS(m, K_INT_Q6);
+#undef K_INT_Q2
+#undef K_INT_Q4
+#undef K_INT_Q5
+#undef K_INT_Q6
 }
 #endif
 #endif

@@ -5,10 +5,10 @@
 #include <stdio.h>
 #include <string.h>
 
-/* Shared parts of the integer kernel tests: three FP16 input rows and the row error check. */
-enum { INT_INPUTS=3 };
-/* Rows 0 and 1 carry the error of the second 8-bit pass. Row 2 is exact in 8 bits. */
-static const double int_limit[INT_INPUTS]={0.0001,0.0001,0.00001};
+/* Shared parts of the integer kernel tests: six FP16 input rows and the row error check. */
+enum { INT_INPUTS=6 };
+/* Rows 0, 1, 3, 4 and 5 carry the error of the second 8-bit pass. Row 2 is exact in 8 bits. */
+static const double int_limit[INT_INPUTS]={0.0001,0.0001,0.00001,0.0001,0.0001,0.0001};
 
 static inline uint32_t lcg(uint32_t *state) { return *state=*state*1664525u+1013904223u; }
 
@@ -34,6 +34,15 @@ static inline void int_inputs(uint32_t *state,unsigned k,uint16_t *input) {
         input[k+i]=half(sparse);
         /* Row 2 has only full-scale values. */
         input[2*k+i]=half(i/32==8 ? 1.5f : i%3 ? 1.5f : -1.5f);
+    }
+    /* Rows 3 to 5 use their own sequence, so that rows 0 to 2 and the caller sequence stay unchanged. */
+    uint32_t extra=*state^0x9e3779b9u;
+    for (unsigned i=0;i<k;++i) {
+        float random=((int)(lcg(&extra)>>16)-32768)/16384.0f;
+        /* Row 3 is random. Row 4 is row 0 negated with one large value in each group. Row 5 mixes small and large groups. */
+        input[3*k+i]=half(random);
+        input[4*k+i]=half(i%32==17 ? 24.0f : -single(input[i]));
+        input[5*k+i]=half(i/32%2 ? random*0.001f : random*4.0f);
     }
 }
 

@@ -131,7 +131,7 @@ int main(int argc,char **argv) {
         for (unsigned n=0;n<INPUTS;++n) failures+=int_failed("k_int",types[t],n,actual+n*N,f.expected[t]+n*N,N);
     }
     hexagon_sim_init_timer();
-    for (unsigned t=0;t<TYPES;++t) for (unsigned m=1;m<=INPUTS;m+=2) {
+    for (unsigned t=0;t<TYPES;++t) for (unsigned m=1;m<=INPUTS;++m) {
         hexagon_sim_clear_timer();
         hexagon_sim_start_timer();
         k_int_matmul(types[t],N,K,weight_rows(t),rows+(t==3?2:t==2)*INPUTS,m,actual,N);

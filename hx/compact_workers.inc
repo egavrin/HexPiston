@@ -137,11 +137,14 @@ static int compact_workers_open(qx_compact_workers **slot) {
     return p->count<WORKERS ? (rc?rc:AEE_EFAILED) : 0;
 }
 static qx_compact_workers *compact_workers_get(session *s) {
-    if (!s->workers && compact_workers_open(&s->workers)) {
+    if (s->workers) return s->workers;
+    if (compact_workers_open(&s->workers)) {
         s->workers_disabled=1;
         compact_workers_close(&s->workers);
         return NULL;
     }
+    s->counters.workers=s->workers->count;
+    s->counters.hvx_units=qurt_hvx_get_units?(uint32_t)qurt_hvx_get_units():0;
     return s->workers;
 }
 qx_compact_workers *qx_workers_for_matrix(qx_dsp_context *ctx,unsigned type,unsigned m,unsigned n,unsigned k) {

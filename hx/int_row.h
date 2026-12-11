@@ -4,13 +4,23 @@
 #include <stdint.h>
 #include <string.h>
 
-enum { QX_INT_ROW_K = 8192 };
+/* The integer kernels take one to QX_INT_MAX_ROWS activation rows in one weight pass. */
+enum { QX_INT_ROW_K = 8192, QX_INT_MAX_ROWS = 6 };
+
+/* Expand call(M) for a constant M equal to m (1 to QX_INT_MAX_ROWS), so that the compiler keeps
+   the accumulators of each row count in registers. */
+#define QX_INT_ROWS(m, call) do { switch (m) { \
+    case 1: call(1); break; case 2: call(2); break; case 3: call(3); break; \
+    case 4: call(4); break; case 5: call(5); break; default: call(6); break; } } while (0)
 
 /* One activation row as two 8-bit passes for each group of 32 values. Pass 1 holds
    the rounding error of pass 0. One pass alone gave logit errors near 0.1 on a real row. */
 typedef struct {
     int32_t q[2][QX_INT_ROW_K/4];
     float scale[2][QX_INT_ROW_K/32], sum[QX_INT_ROW_K/32];
+    /* 128 times the sum of the 32 bytes of each group and pass. A kernel that multiplies
+       signed codes plus 128 subtracts it. */
+    int32_t bias[2][QX_INT_ROW_K/32];
 } qx_int_row;
 
 /* k is a multiple of 32, at most QX_INT_ROW_K. Returns nonzero for a non-finite input.
@@ -30,13 +40,16 @@ static inline int qx_int_quantize(const uint16_t *input, unsigned k, qx_int_row 
         for (unsigned pass = 0; pass < 2; ++pass) {
             float inverse = peak ? 127.0f/peak : 0, step = peak*(1.0f/127), next = 0;
             int8_t bytes[32];
+            int32_t total = 0;
             for (unsigned i = 0; i < 32; ++i) {
                 float q = values[i]*inverse;
                 bytes[i] = (int8_t)(q + (q < 0 ? -0.5f : 0.5f));
+                total += bytes[i];
                 values[i] -= (float)bytes[i]*step;
                 next = fmaxf(next, fabsf(values[i]));
             }
             memcpy(row->q[pass] + 8*g, bytes, sizeof(bytes));
+            row->bias[pass][g] = 128*total;
             row->scale[pass][g] = step;
             peak = next;
         }

@@ -1,6 +1,7 @@
 #ifndef QX_INT_PANELS_H
 #define QX_INT_PANELS_H
 #include "dma.h"
+#include <HAP_perf.h>
 #include "q5_head_int.h"
 #include "dense_int.h"
 
@@ -27,6 +28,9 @@ typedef struct {
     unsigned streamed,direct;
     unsigned unit_rows;
     int_panels_kernel kernel;
+    /* A QX_KERNEL_* class. Worker i writes busy[i]. All workers add their DMA wait. Both in qtimer ticks. */
+    unsigned kind;
+    uint64_t busy[8],dma_wait;
 } int_panels;
 
 /* The plane-major kernel. Type 13 is the vocabulary head. */
@@ -56,17 +60,25 @@ static inline const uint8_t *int_panels_start(const int_panels *j,qx_dma *dma,un
 }
 
 /* A second wait drains a late transfer so that the session can continue. The slot of a failed wait stays unread. */
-static inline int int_panels_wait(qx_dma *dma) {
+static inline int int_panels_wait(int_panels *j,qx_dma *dma) {
+    uint64_t start=HAP_perf_get_qtimer_count();
     int rc=qx_dma_wait(dma,QX_INT_DMA_TIMEOUT_US);
     if (rc && dma->active) qx_dma_wait(dma,QX_INT_DMA_TIMEOUT_US);
+    __atomic_fetch_add(&j->dma_wait,HAP_perf_get_qtimer_count()-start,__ATOMIC_RELAXED);
     return rc;
 }
 
 /* Each worker takes a range of units.
    The worker moves the next chunk of its units to VTCM while it reads the previous chunk there.
    After a failed start or wait, it reads its remaining units from DDR and never reads that slot. */
+static void int_panels_work(int_panels *j,unsigned index,unsigned count);
 static void int_panels_job(void *arg,unsigned index,unsigned count) {
     int_panels *j=arg;
+    uint64_t start=HAP_perf_get_qtimer_count();
+    int_panels_work(j,index,count);
+    if (index<8) j->busy[index]=HAP_perf_get_qtimer_count()-start;
+}
+static void int_panels_work(int_panels *j,unsigned index,unsigned count) {
     unsigned units=j->n/j->unit_rows,begin=units*index/count,end=units*(index+1)/count,at=begin;
     if (begin==end) return;
     size_t ub=j->unit_bytes,slot=j->ring_bytes/count&~(size_t)127,half_bytes=slot/2&~(size_t)127;
@@ -80,7 +92,7 @@ static void int_panels_job(void *arg,unsigned index,unsigned count) {
         size_t half[2]={index*slot,index*slot+half_bytes};
         unsigned size=chunk<end-at?chunk:end-at,which=0;
         const uint8_t *ready=int_panels_start(j,dma,at,size,half[0]);
-        while (ready && !int_panels_wait(dma)) {
+        while (ready && !int_panels_wait(j,dma)) {
             unsigned next=at+size,next_size=chunk<end-next?chunk:end-next;
             const uint8_t *current=ready;
             ready=next_size ? int_panels_start(j,dma,next,next_size,half[which^1]) : NULL;

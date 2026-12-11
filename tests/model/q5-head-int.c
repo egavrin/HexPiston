@@ -100,7 +100,7 @@ int main(int argc,char **argv) {
 
     /* Counts cover one weight pass for m rows. The FP16 count excludes its HMX work. */
     hexagon_sim_init_timer();
-    for (unsigned m=1;m<=INPUTS;m+=2) {
+    for (unsigned m=1;m<=INPUTS;++m) {
         hexagon_sim_clear_timer();
         hexagon_sim_start_timer();
         q5_int_window(f.encoded,ROWS,rows,m,actual,ROWS);

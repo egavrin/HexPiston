@@ -49,12 +49,12 @@ int qx_dma_wait(qx_dma *d,unsigned timeout_us) {
 enum { PANELS=11, WORKERS=2, MAX_K=512, GUARD=256, ROWS=37, EXPERT_BYTES=1277952 };
 static uint8_t source[EXPERT_BYTES+128+GUARD] __attribute__((aligned(128)));
 static uint8_t ring[(4*32*QX_Q5_HEAD_ROW_BYTES+256)*WORKERS] __attribute__((aligned(128)));
-static uint16_t input[3*QX_Q5_HEAD_K];
-static qx_int_row rows[3] __attribute__((aligned(128)));
-static qx_k_int_row k_rows[3];
-static qx_iq2_int_row iq2_rows[3];
-static float float_rows[3*MAX_K] __attribute__((aligned(128)));
-static float expected[3*PANELS*32],actual[3*PANELS*32];
+static uint16_t input[INT_INPUTS*QX_Q5_HEAD_K];
+static qx_int_row rows[INT_INPUTS] __attribute__((aligned(128)));
+static qx_k_int_row k_rows[INT_INPUTS];
+static qx_iq2_int_row iq2_rows[INT_INPUTS];
+static float float_rows[INT_INPUTS*MAX_K] __attribute__((aligned(128)));
+static float expected[INT_INPUTS*PANELS*32],actual[INT_INPUTS*PANELS*32];
 static qx_dma dma[QX_WORKER_MAX];
 
 static void run(int_panels *job,int stream,uint8_t poison) {
@@ -242,15 +242,18 @@ uint16_t *qx_workers_submit(qx_compact_workers *p,qx_decode_rows d,unsigned type
 void qx_workers_submit_dense(qx_compact_workers *p,unsigned type,const uint8_t *raw,unsigned k,uint16_t *bank) { abort(); }
 void qx_workers_finish(qx_compact_workers *p) { abort(); }
 
-static float reference[3*2048],streamed[3*2048],fused[3*1024],split[3*1024];
+static float reference[INT_INPUTS*2048],streamed[INT_INPUTS*2048],fused[INT_INPUTS*1024],split[INT_INPUTS*1024];
 static uint64_t counters[4];
+static qx_dsp_counters kernels;
 
 static int expert(unsigned m,const uint8_t *record,float *y,int stream) {
     static const uint32_t types[3]={10,10,12};
     qx_dsp_context ctx={0};
     ctx.stream_dma=stream ? dma : NULL;
     ctx.stream_rows=counters;
+    ctx.counters=&kernels;
     memset(counters,0,sizeof(counters));
+    memset(&kernels,0,sizeof(kernels));
     starts=waits=0;
     memset(vtcm,0xff,sizeof(vtcm));
     assert(!qx_dsp_compact_expert(&ctx,m,input,record,types,y));
@@ -272,17 +275,39 @@ static void check_expert(unsigned m,unsigned skew) {
     qx_dsp_context ctx={0};
     ctx.stream_dma=dma;
     ctx.stream_rows=counters;
+    ctx.counters=&kernels;
+    /* The three calls share one input. The second and third reuse its prepared rows. */
+    qx_row_cache cache={0};
+    ctx.row_cache=&cache;
     memset(counters,0,sizeof(counters));
+    memset(&kernels,0,sizeof(kernels));
     assert(!qx_dsp_compact_matmul(&ctx,10,m,1024,2048,input,record,fused));
     assert(!qx_dsp_compact_matmul(&ctx,10,m,512,2048,input,record,split));
     assert(!qx_dsp_compact_matmul(&ctx,10,m,512,2048,input,record+gate,split+m*512));
-    assert(!qx_dsp_release(&ctx));
+    assert(cache.hits==2 && cache.misses==1);
     assert(counters[0]==2048 && !counters[1] && !counters[2] && !counters[3]);
+    /* Each call counts its weight bytes once in its class, and its run time is inside its total time. */
+    const qx_kernel_counters *dense=&kernels.kernel[QX_KERNEL_DENSE];
+    assert(dense->calls==3 && dense->bytes==4*gate && !kernels.kernel[QX_KERNEL_EXPERT].calls);
+    assert(dense->run_us<=dense->total_us && dense->kernel_us<=dense->run_us);
+    /* A changed input value or another format prepares new rows. */
+    input[m*2048-1]^=1;
+    assert(!qx_dsp_compact_matmul(&ctx,10,m,512,2048,input,record,reference));
+    input[m*2048-1]^=1;
+    assert(!qx_dsp_compact_matmul(&ctx,12,m,512,2048,input,record,reference));
+    assert(cache.hits==2 && cache.misses==3);
+    assert(!qx_dsp_compact_matmul(&ctx,10,m,512,2048,input,record,reference));
+    assert(cache.hits==3 && !memcmp(reference,split,m*512*sizeof(float)));
+    qx_row_cache_free(&cache);
+    assert(!qx_dsp_release(&ctx));
+
     for (unsigned j=0;j<m;++j)
         for (unsigned h=0;h<2;++h) assert(!memcmp(fused+j*1024+h*512,split+h*m*512+j*512,512*sizeof(float)));
 
     assert(!expert(m,record,reference,0));
     assert(!counters[0] && !counters[1] && !counters[2] && counters[3]==3072);
+    const qx_kernel_counters *routed=&kernels.kernel[QX_KERNEL_EXPERT];
+    assert(routed->calls==2 && routed->bytes==EXPERT_BYTES && !kernels.kernel[QX_KERNEL_DENSE].calls && !routed->dma_wait_us);
     assert(!expert(m,record,streamed,1));
     assert(!memcmp(reference,streamed,m*2048*sizeof(float)));
     /* Each worker moves four chunks of gate and up, then four chunks of down. */
@@ -306,16 +331,83 @@ static void check_expert(unsigned m,unsigned skew) {
     dma[0].active=dma[1].active=0;
 }
 
+/* The head pick equals a scalar scan of the window logits: the first row with the largest value. */
+static void check_pick(void) {
+    static float logits[512] __attribute__((aligned(128)));
+    const qx_q5_head_window window={QX_Q5_HEAD_V1,QX_Q5_HEAD_ROWS-512,512};
+    const size_t bytes=qx_q5_head_bytes(&window),block=32*QX_Q5_HEAD_BLOCK_BYTES;
+    assert(bytes && bytes<=sizeof(source));
+    uint32_t state=3;
+    int_inputs(&state,QX_Q5_HEAD_K,input);
+    for (unsigned zero=0;zero<2;++zero) {
+        for (size_t i=0;i<bytes;++i) source[i]=zero?0:lcg(&state)>>24;
+        if (!zero) for (size_t b=0;b<bytes;b+=block) for (unsigned c=0;c<64;++c) source[b+2*c+1]=0x20;
+        qx_dsp_context ctx={0};
+        assert(!qx_dsp_q5_head_matmul(&ctx,&window,1,input,source,bytes,logits,512,NULL,NULL));
+        qx_q5_head_pick pick={0,0},expected={-INFINITY,0};
+        for (unsigned r=0;r<512;++r) if (logits[r]>expected.logit) expected=(qx_q5_head_pick){logits[r],window.first_row+r};
+        assert(!qx_dsp_q5_head_matmul(&ctx,&window,1,input,source,bytes,NULL,0,NULL,&pick));
+        assert(pick.token==expected.token && pick.logit==expected.logit);
+        /* A session buffer for the window logits gives the same pick. */
+        static float session_logits[QX_Q5_HEAD_WINDOW] __attribute__((aligned(128)));
+        ctx.head_logits=session_logits;
+        pick=(qx_q5_head_pick){0,0};
+        assert(!qx_dsp_q5_head_matmul(&ctx,&window,1,input,source,bytes,NULL,0,NULL,&pick));
+        assert(!qx_dsp_release(&ctx));
+        assert(pick.token==expected.token && pick.logit==expected.logit);
+        /* Zero weights give equal logits, so the first row wins. */
+        assert(!zero || pick.token==window.first_row);
+    }
+}
+
+/* Six rows take the integer head and dense routes. Each row equals the same row alone, bit for bit. */
+static void check_six_rows(void) {
+    enum { M=INT_INPUTS, N=64, K=512 };
+    static float six[M*512] __attribute__((aligned(128))),one[512] __attribute__((aligned(128)));
+    const qx_q5_head_window window={QX_Q5_HEAD_V1,QX_Q5_HEAD_ROWS-512,512};
+    const size_t head_bytes=qx_q5_head_bytes(&window),head_block=32*QX_Q5_HEAD_BLOCK_BYTES;
+    const size_t dense_bytes=qx_dense_bytes(QX_DENSE_V1,8,N,K),dense_block=32*qx_dense_block_bytes(8);
+    uint32_t state=17;
+    int_inputs(&state,QX_Q5_HEAD_K,input);
+    for (unsigned dense=0;dense<2;++dense) {
+        size_t bytes=dense?dense_bytes:head_bytes,block=dense?dense_block:head_block;
+        unsigned rows=dense?N:512,k=dense?K:QX_Q5_HEAD_K;
+        for (size_t i=0;i<bytes;++i) source[i]=lcg(&state)>>24;
+        for (size_t b=0;b<bytes;b+=block)
+            for (unsigned c=0;c<(dense?32:64);++c) source[b+(dense?32+c:2*c+1)]=0x20;
+        qx_dsp_context ctx={0};
+        memset(&kernels,0,sizeof(kernels));
+        ctx.counters=&kernels;
+        if (dense) assert(!qx_dsp_dense_matmul(&ctx,QX_DENSE_V1,8,M,N,K,input,source,bytes,six));
+        else assert(!qx_dsp_q5_head_matmul(&ctx,&window,M,input,source,bytes,six,M*512,NULL,NULL));
+        for (unsigned j=0;j<M;++j) {
+            if (dense) assert(!qx_dsp_dense_matmul(&ctx,QX_DENSE_V1,8,1,N,K,input+j*k,source,bytes,one));
+            else assert(!qx_dsp_q5_head_matmul(&ctx,&window,1,input+j*k,source,bytes,one,512,NULL,NULL));
+            assert(!memcmp(six+j*rows,one,rows*sizeof(float)));
+        }
+        assert(!qx_dsp_release(&ctx));
+        assert(kernels.kernel[dense?QX_KERNEL_DENSE:QX_KERNEL_HEAD].calls==M+1);
+    }
+}
+
 int main(void) {
+    check_pick();
+    check_six_rows();
+    puts("PASS six head and dense rows take the integer routes and equal one row each");
+    puts("PASS head window pick equals a scalar scan, with ties");
     check(13,QX_Q5_HEAD_K,2,13);
     check(8,MAX_K,3,0);
     check(23,MAX_K,1,63);
+    check(13,QX_Q5_HEAD_K,5,7);
+    check(8,MAX_K,6,0);
+    check(23,MAX_K,4,63);
     static const unsigned types[]={10,12,13,14,16,22,0,30};
     for (unsigned t=0;t<sizeof(types)/sizeof(*types);++t)
-        for (unsigned m=1;m<=3;m+=2) check_rows(types[t],m,t*29%128);
+        for (unsigned m=1;m<=INT_INPUTS;m+=m<3?2:3) check_rows(types[t],m,t*29%128);
     puts("PASS integer row and panel streaming equals DDR reads, with unaligned sources, start and wait failures, and a short last chunk");
     check_expert(1,0);
     check_expert(3,77);
+    check_expert(6,5);
     puts("PASS routed Q2_K and Q4_K expert streamed through VTCM equals DDR reads, with start and wait failures");
     return 0;
 }

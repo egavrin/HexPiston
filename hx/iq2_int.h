@@ -27,9 +27,9 @@ static inline uint64_t qx_iq2_int_signed(uint64_t grid, unsigned signs) {
 
 /* Project m rows through n raw GGUF rows of IQ2_XXS (type 16) or IQ2_S (type 22).
    Row j writes out[j*stride] to out[j*stride+n-1]. The output is not bit-equal to the HMX path. */
-static inline void iq2_int_matmul(unsigned type, unsigned n, unsigned k, const uint8_t *raw,
-                                  const qx_iq2_int_row *rows, unsigned m, float *out, size_t stride) {
-    enum { MAX_ROWS = 3 };
+static inline __attribute__((always_inline)) void iq2_int_matmul_rows(unsigned type, unsigned n, unsigned k,
+        const uint8_t *raw, const qx_iq2_int_row *rows, unsigned m, float *out, size_t stride) {
+    enum { MAX_ROWS = QX_INT_MAX_ROWS };
     const unsigned block_bytes = type == 22 ? 82 : 66;
     /* Word w of vector h takes scale entry 8h+w/4. A table selector above 31 gives zero. */
     uint8_t select[2][128] __attribute__((aligned(128)));
@@ -83,6 +83,7 @@ static inline void iq2_int_matmul(unsigned type, unsigned n, unsigned k, const u
                 factor[h] = Q6_Vsf_vmpy_VsfVsf(d, Q6_Vsf_equals_Vw(Q6_Vb_vlut32_VbVbI(qx_int_load(select[h]), entries, 0)));
                 weights[h] = qx_int_load(codes + 16*h);
             }
+#pragma clang loop unroll(full)
             for (unsigned j = 0; j < m; ++j) {
                 const qx_iq2_int_row *row = rows+j;
                 HVX_Vector sum = total[j];
@@ -105,6 +106,17 @@ static inline void iq2_int_matmul(unsigned type, unsigned n, unsigned k, const u
             memcpy(out + j*stride + r, &word, sizeof(word));
         }
     }
+}
+
+/* A constant type and row count let the compiler keep the accumulators in registers. */
+static inline void iq2_int_matmul(unsigned type, unsigned n, unsigned k, const uint8_t *raw,
+                                  const qx_iq2_int_row *rows, unsigned m, float *out, size_t stride) {
+#define IQ2_XXS(M) iq2_int_matmul_rows(16, n, k, raw, rows, M, out, stride)
+#define IQ2_S(M) iq2_int_matmul_rows(22, n, k, raw, rows, M, out, stride)
+    if (type == 16) QX_INT_ROWS(m, IQ2_XXS);
+    else QX_INT_ROWS(m, IQ2_S);
+#undef IQ2_XXS
+#undef IQ2_S
 }
 #endif
 #endif

@@ -47,6 +47,7 @@ static int request_workspace(qx_dsp_context *ctx,unsigned bytes,int verify) {
     }
     ctx->vtcm=base;
     ctx->vtcm_bytes=grant;
+    if (ctx->counters && grant>ctx->counters->vtcm_max_bytes) ctx->counters->vtcm_max_bytes=grant;
     ctx->vtcm_verified=verify;
     return 0;
 }
@@ -399,10 +400,13 @@ static unsigned dense_panel_matmul(qx_dsp_context *ctx,const qx_activation_panel
 
 /* Without VTCM or the session DMA descriptors, the workers read all weights from DDR.
    A VTCM resource that failed its HMX lock fails the command, as in the HMX paths. */
+_Static_assert(QX_WORKER_MAX<=sizeof(((int_panels *)0)->busy)/sizeof(uint64_t),"one busy time per worker");
 static int run_int_panels(qx_dsp_context *ctx,int_panels *job) {
     if (!ctx->resource) {
+        uint64_t start=qx_dsp_ticks();
         /* The same request as prepare_panel, so that a later HMX path in this command gets its workspace. */
         int rc=acquire(ctx,(job->k+WIDTH-1)/WIDTH,0);
+        if (ctx->counters) ctx->counters->kernel[job->kind].acquire_us+=qx_dsp_ticks()-start;
         if (rc && ctx->resource) return rc;
     }
     if (ctx->locked && ctx->stream_dma && ctx->vtcm_bytes>HMX_WORKSPACE) {
@@ -410,7 +414,18 @@ static int run_int_panels(qx_dsp_context *ctx,int_panels *job) {
         job->ring=ctx->vtcm+HMX_WORKSPACE;
         job->ring_bytes=ctx->vtcm_bytes-HMX_WORKSPACE;
     }
+    uint64_t start=qx_dsp_ticks();
     qx_workers_run(ctx,int_panels_job,job);
+    if (ctx->counters) {
+        qx_kernel_counters *c=&ctx->counters->kernel[job->kind];
+        uint64_t slowest=0;
+        for (unsigned i=0;i<8;++i) if (job->busy[i]>slowest) slowest=job->busy[i];
+        c->run_us+=qx_dsp_ticks()-start;
+        c->kernel_us+=slowest;
+        c->dma_wait_us+=job->dma_wait;
+        c->calls++;
+        c->bytes+=(uint64_t)(job->n/job->unit_rows)*job->unit_bytes;
+    }
     if (ctx->stream_rows) {
         uint64_t *rows=ctx->stream_rows+(ctx->stream_expert?2:0);
         rows[0]+=(uint64_t)job->streamed*job->unit_rows;
@@ -421,25 +436,29 @@ static int run_int_panels(qx_dsp_context *ctx,int_panels *job) {
 
 int qx_dsp_int_rows(qx_dsp_context *ctx,unsigned type,unsigned n,unsigned k,const uint8_t *raw,size_t row_bytes,
                     const void *rows,unsigned m,float *y) {
-    int_panels job={type,n,k,raw,row_bytes,rows,m,y,n,.dma=NULL,.unit_rows=1,.kernel=qx_int_rows_matmul};
+    int_panels job={type,n,k,raw,row_bytes,rows,m,y,n,.dma=NULL,.unit_rows=1,.kernel=qx_int_rows_matmul,
+                    .kind=ctx->stream_expert?QX_KERNEL_EXPERT:QX_KERNEL_DENSE};
     return run_int_panels(ctx,&job);
 }
 
-/* One to three rows take the integer HVX path. Its output is not bit-equal to the HMX path.
+/* One to QX_INT_MAX_ROWS rows take the integer HVX path. Its output is not bit-equal to the HMX path.
    Returns nonzero when it wrote the output or set *rc. A non-finite row leaves all rows to the HMX path.
    shortcut: each matrix converts its rows again, hold them for each source register if a profile shows it. */
 static int dense_int_route(qx_dsp_context *ctx,unsigned type,unsigned m,unsigned n,unsigned k,
                            const uint16_t *input,const void *encoded,float *out,int *rc) {
-    if (m>3 || n%WIDTH || k>QX_INT_ROW_K) return 0;
-    qx_int_row *rows=memalign(128,m*sizeof(*rows));
-    unsigned done=0;
+    if (m>QX_INT_MAX_ROWS || n%WIDTH || k>QX_INT_ROW_K) return 0;
+    uint64_t start=qx_dsp_ticks();
+    int ready;
+    qx_int_row *rows=qx_rows_acquire(ctx->row_cache,QX_ROWS_INT,m,k,input,m*sizeof(*rows),&ready);
+    unsigned done=ready?m:0;
     while (rows && done<m && !qx_int_quantize(input+done*k,k,rows+done)) ++done;
     if (done==m) {
         int_panels job={type,n,k,encoded,qx_dense_bytes(QX_DENSE_V1,type,WIDTH,k),rows,m,out,n,.dma=NULL,
-                        .unit_rows=WIDTH,.kernel=int_panels_matmul};
+                        .unit_rows=WIDTH,.kernel=int_panels_matmul,.kind=QX_KERNEL_DENSE};
         *rc=run_int_panels(ctx,&job);
     }
-    free(rows);
+    qx_rows_release(ctx->row_cache,rows,done==m);
+    if (done==m) qx_dsp_count_total(ctx,QX_KERNEL_DENSE,start);
     return done==m;
 }
 
@@ -636,6 +655,30 @@ int qx_dsp_dense_matmul128(qx_dsp_context *ctx,unsigned version,unsigned type,un
 }
 #endif
 
+/* The first row with the largest logit, as a scalar scan with a strict greater test gives.
+   Returns -1 for a non-finite logit. rows is a multiple of 32 and logits is 128-byte aligned. */
+static int pick_window(const float *logits,unsigned rows,unsigned first,qx_q5_head_pick *pick) {
+    const HVX_Vector exponent=Q6_V_vsplat_R(0x7f800000);
+    HVX_Vector top=Q6_V_vsplat_R(0xff800000),bad=Q6_V_vzero();
+    for (unsigned r=0;r<rows;r+=WIDTH) {
+        HVX_Vector v=*(const HVX_Vector *)(logits+r);
+        bad=Q6_V_vor_VV(bad,Q6_V_vand_QR(Q6_Q_vcmp_eq_VwVw(Q6_V_vand_VV(v,exponent),exponent),-1));
+        top=Q6_Vsf_vmax_VsfVsf(top,v);
+    }
+    for (unsigned step=64;step>=4;step/=2) {
+        bad=Q6_V_vor_VV(bad,Q6_V_vror_VR(bad,step));
+        top=Q6_Vsf_vmax_VsfVsf(top,Q6_V_vror_VR(top,step));
+    }
+    if (Q6_R_vextract_VR(bad,0)) return -1;
+    int32_t bits=Q6_R_vextract_VR(top,0);
+    float best;
+    memcpy(&best,&bits,sizeof(best));
+    unsigned r=0;
+    while (r+1<rows && logits[r]!=best) ++r;
+    *pick=(qx_q5_head_pick){logits[r],first+r};
+    return 0;
+}
+
 int qx_dsp_q5_head_matmul(qx_dsp_context *ctx, const qx_q5_head_window *window,
                           unsigned m, const uint16_t *input, const void *encoded,
                           size_t encoded_bytes, float *logits, size_t logit_count,
@@ -644,29 +687,33 @@ int qx_dsp_q5_head_matmul(qx_dsp_context *ctx, const qx_q5_head_window *window,
     if (!ctx || !input || !encoded || !m || m>WIDTH || !bytes || encoded_bytes!=bytes ||
         (pick ? m!=1 || logits || logit_count : !logits || logit_count<(size_t)m*window->rows)) return AEE_EBADPARM;
 
-    /* One to three rows take the integer HVX path. Its logits are not bit-equal to the HMX path.
+    /* One to QX_INT_MAX_ROWS rows take the integer HVX path. Its logits are not bit-equal to the HMX path.
        shortcut: each window quantizes its rows again. Hold the rows for the command if a profile shows this cost. */
-    struct { float logits[QX_Q5_HEAD_WINDOW]; qx_int_row rows[]; } *work=
-        m<=3 && !(window->rows%WIDTH)?memalign(128,sizeof(*work)+m*sizeof(qx_int_row)):NULL;
-    unsigned done=0;
-    while (work && done<m && !qx_int_quantize(input+done*QX_Q5_HEAD_K,QX_Q5_HEAD_K,work->rows+done)) ++done;
+    uint64_t start=qx_dsp_ticks();
+    int ready=0;
+    int integer=m<=QX_INT_MAX_ROWS && !(window->rows%WIDTH);
+    float *scratch=integer && pick && !ctx->head_logits?memalign(128,QX_Q5_HEAD_WINDOW*sizeof(float)):NULL;
+    float *window_logits=integer && pick?(ctx->head_logits?ctx->head_logits:scratch):logits;
+    qx_int_row *rows=integer && window_logits?qx_rows_acquire(ctx->row_cache,QX_ROWS_INT,m,QX_Q5_HEAD_K,input,
+                                                              m*sizeof(qx_int_row),&ready):NULL;
+    unsigned done=ready?m:0;
+    while (rows && done<m && !qx_int_quantize(input+done*QX_Q5_HEAD_K,QX_Q5_HEAD_K,rows+done)) ++done;
+    if (!rows) done=m+1;
     int rc=0;
     if (done==m) {
-        int_panels job={13,window->rows,QX_Q5_HEAD_K,encoded,WIDTH*QX_Q5_HEAD_ROW_BYTES,work->rows,m,
-                        pick?work->logits:logits,window->rows,.dma=NULL,.unit_rows=WIDTH,.kernel=int_panels_matmul};
+        int_panels job={13,window->rows,QX_Q5_HEAD_K,encoded,WIDTH*QX_Q5_HEAD_ROW_BYTES,rows,m,
+                        window_logits,window->rows,.dma=NULL,.unit_rows=WIDTH,.kernel=int_panels_matmul,
+                        .kind=QX_KERNEL_HEAD};
         rc=run_int_panels(ctx,&job);
     }
-    if (done==m && pick && !rc) {
-        qx_q5_head_pick winner={-INFINITY,0};
-        for (unsigned r=0;r<window->rows && !rc;++r) {
-            if (!isfinite(work->logits[r])) rc=-1;
-            else if (work->logits[r]>winner.logit) winner=(qx_q5_head_pick){work->logits[r],window->first_row+r};
-        }
-        if (!rc) *pick=winner;
-    }
-    free(work);
+    if (done==m && pick && !rc) rc=pick_window(window_logits,window->rows,window->first_row,pick);
+    if (rows) qx_rows_release(ctx->row_cache,rows,done==m);
+    free(scratch);
     /* A non-finite input row or a failed allocation uses the HMX path for all rows. */
-    if (done==m) return rc;
+    if (done==m) {
+        qx_dsp_count_total(ctx,QX_KERNEL_HEAD,start);
+        return rc;
+    }
     qx_activation_panel local={0};
     if (!panel) panel=&local;
     if (!panel->input) {

@@ -29,14 +29,14 @@ void qx_workers_finish(qx_compact_workers *);
 /* Run job(arg,index,count) for each index below count, and wait. Without a worker pool, count is 1. */
 typedef void (*qx_worker_job)(void *arg,unsigned index,unsigned count);
 void qx_workers_run(qx_dsp_context *,qx_worker_job,void *arg);
-/* Project m prepared rows (1 to 3) through n raw GGUF rows of an integer or float type with an HVX row kernel.
+/* Project m prepared rows (1 to QX_INT_MAX_ROWS) through n raw GGUF rows of an integer or float type with an HVX row kernel.
    Row j writes out[j*stride] to out[j*stride+n-1]. */
 void qx_int_rows_matmul(unsigned type,unsigned n,unsigned k,const uint8_t *raw,const void *rows,unsigned m,
                         float *out,size_t stride);
 /* Run qx_int_rows_matmul on the workers and stream the weight rows through VTCM when it is available. */
 int qx_dsp_int_rows(qx_dsp_context *,unsigned type,unsigned n,unsigned k,const uint8_t *raw,size_t row_bytes,
                     const void *rows,unsigned m,float *y);
-/* Project m FP16 rows (1 to 3) on the integer or float HVX path. Returns nonzero when it wrote y or set *rc.
+/* Project m FP16 rows (1 to QX_INT_MAX_ROWS) on the integer or float HVX path. Returns nonzero when it wrote y or set *rc.
    Returns zero for a type without that path, a non-finite row, or a failed allocation. */
 int qx_dsp_int_matmul(qx_dsp_context *,unsigned type,unsigned m,unsigned n,unsigned k,const uint16_t *input,
                       const uint8_t *raw,unsigned stride,float *y,int *rc);

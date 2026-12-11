@@ -72,7 +72,7 @@ int main(int argc,char **argv) {
             failures+=row_failed("float_dot",types[t],n,actual+n*N,f.expected[t]+n*N,N,0.00001);
     }
     hexagon_sim_init_timer();
-    for (unsigned t=0;t<2;++t) for (unsigned m=1;m<=INPUTS;m+=2) {
+    for (unsigned t=0;t<2;++t) for (unsigned m=1;m<=INPUTS;++m) {
         hexagon_sim_clear_timer();
         hexagon_sim_start_timer();
         float_dot_matmul(types[t],N,K,raw[t],x,m,actual,N);

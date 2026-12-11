@@ -85,7 +85,7 @@ int main(int argc,char **argv) {
     }
     /* Counts cover one weight pass for m rows. */
     hexagon_sim_init_timer();
-    for (unsigned t=0;t<2;++t) for (unsigned m=1;m<=INPUTS;m+=2) {
+    for (unsigned t=0;t<2;++t) for (unsigned m=1;m<=INPUTS;++m) {
         hexagon_sim_clear_timer();
         hexagon_sim_start_timer();
         dense_int_matmul(types[t],N,K,t?f.iq4:f.q8,rows,m,actual,N);

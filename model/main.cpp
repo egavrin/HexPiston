@@ -228,6 +228,22 @@ struct Session {
                      (unsigned long long)dsp.hmx_tiles,(unsigned long long)dsp.commands,(unsigned long long)dsp.input_bytes,
                      (unsigned long long)dsp.output_bytes,dsp.slot_bytes,dsp.mapped_slots,(unsigned long long)s.expert_sets,
                      (unsigned long long)s.ple_rows,(unsigned long long)s.weight_rows,s.unpack_seconds,s.rpc_seconds);
+        qx_dsp_counters c{}; check(qx_hmx_dsp_counters(hmx,&c),"cDSP counters");
+        std::fprintf(stderr,"dsp_counters power_vote_failures=0x%x workers=%u hvx_units=0x%x vtcm_max_bytes=%u"
+                     " stream_rows dense_vtcm=%" PRIu64 " dense_ddr=%" PRIu64 " expert_vtcm=%" PRIu64 " expert_ddr=%" PRIu64
+                     " row_hits=%" PRIu64 " row_misses=%" PRIu64 "\n",
+                     c.power_vote_failures,c.workers,c.hvx_units,c.vtcm_max_bytes,
+                     c.stream_rows[0],c.stream_rows[1],c.stream_rows[2],c.stream_rows[3],c.row_hits,c.row_misses);
+        static const char *names[QX_KERNEL_CLASSES]={"head","dense","expert"};
+        for (unsigned i=0;i<QX_KERNEL_CLASSES;++i) {
+            const auto &k=c.kernel[i];
+            auto rate=[&](uint64_t us) { return us ? static_cast<double>(k.bytes)/us/1e3 : 0.0; };
+            std::fprintf(stderr,"dsp_kernel class=%s calls=%" PRIu64 " bytes=%" PRIu64 " total_us=%" PRIu64
+                         " acquire_us=%" PRIu64 " run_us=%" PRIu64 " kernel_us=%" PRIu64 " dma_wait_us=%" PRIu64
+                         " total_GB_s=%.3f run_GB_s=%.3f kernel_GB_s=%.3f\n",
+                         names[i],k.calls,k.bytes,k.total_us,k.acquire_us,k.run_us,k.kernel_us,k.dma_wait_us,
+                         rate(k.total_us),rate(k.run_us),rate(k.kernel_us));
+        }
     }
     int close() {
         if (closed) return 0;

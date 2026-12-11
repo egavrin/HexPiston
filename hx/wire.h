@@ -2,7 +2,8 @@
 #define QX_WIRE_H
 #include "qx_hmx.h"
 
-enum { QX_OP_MATMUL = 1, QX_OP_EXPERT = 2 };
+/* QX_OP_COUNTERS takes no input and writes one qx_dsp_counters. */
+enum { QX_OP_MATMUL = 1, QX_OP_EXPERT = 2, QX_OP_COUNTERS = 3 };
 typedef struct { uint32_t m,n,k; } qx_dims;
 
 /* Reject each product before conversion to DSP size_t. */

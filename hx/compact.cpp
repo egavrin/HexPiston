@@ -161,28 +161,34 @@ extern "C" void qx_int_rows_matmul(unsigned type,unsigned n,unsigned k,const uin
 }
 #endif
 
-/* One to three rows of Q2_K, Q4_K, Q5_K, Q6_K, IQ2_XXS or IQ2_S take the integer HVX path, and F32 or BF16 rows take
+/* One to QX_INT_MAX_ROWS rows of Q2_K, Q4_K, Q5_K, Q6_K, IQ2_XXS or IQ2_S take the integer HVX path, and F32 or BF16 rows take
    float32 HVX dot products. The output is not bit-equal to the HMX path.
    A non-finite row (integer path only) or a failed allocation leaves all rows to the HMX path.
    Returns nonzero when it wrote y or set *rc. */
 extern "C" int qx_dsp_int_matmul(qx_dsp_context *ctx,unsigned type,unsigned m,unsigned n,unsigned k,const uint16_t *input,
                                  const uint8_t *raw,unsigned stride,float *y,int *rc) {
     bool real=type==0 || type==30, iq2=type==16 || type==22;
-    if (!m || m>3 || !(real || iq2 || type==10 || type==12 || type==13 || type==14)) return 0;
-    unsigned done=0;
-    void *rows=memalign(128,m*(real?k*sizeof(float):iq2?sizeof(qx_iq2_int_row):sizeof(qx_k_int_row)));
-    auto *row=real?nullptr:(qx_int_row *)memalign(128,sizeof(qx_int_row));
-    if (real && rows) {
+    if (!m || m>QX_INT_MAX_ROWS || !(real || iq2 || type==10 || type==12 || type==13 || type==14)) return 0;
+    uint64_t start=qx_dsp_ticks();
+    unsigned format=real?QX_ROWS_FLOAT:iq2?QX_ROWS_IQ2:type==14?QX_ROWS_K6:type==10?QX_ROWS_K2:QX_ROWS_K45;
+    int ready;
+    void *rows=qx_rows_acquire(ctx->row_cache,format,m,k,input,
+                               m*(real?k*sizeof(float):iq2?sizeof(qx_iq2_int_row):sizeof(qx_k_int_row)),&ready);
+    unsigned done=ready?m:0;
+    qx_int_row *row=nullptr;
+    if (real && rows && !ready) {
         qx_float_rows(input,m*k,(float *)rows);
         done=m;
     }
+    if (done<m) row=(qx_int_row *)memalign(128,sizeof(qx_int_row));
     for (;row && rows && done<m && !qx_int_quantize(input+done*k,k,row);++done) {
         if (iq2) qx_iq2_int_prepare(row,k,(qx_iq2_int_row *)rows+done);
         else qx_k_int_prepare(type,row,k,(qx_k_int_row *)rows+done);
     }
     if (done==m) *rc=qx_dsp_int_rows(ctx,type,n,k,raw,stride,rows,m,y);
     free(row);
-    free(rows);
+    if (rows) qx_rows_release(ctx->row_cache,rows,done==m);
+    if (done==m) qx_dsp_count_total(ctx,ctx->stream_expert?QX_KERNEL_EXPERT:QX_KERNEL_DENSE,start);
     return done==m;
 }
 

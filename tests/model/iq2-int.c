@@ -80,7 +80,7 @@ int main(int argc,char **argv) {
     }
     hexagon_sim_init_timer();
     for (unsigned t=0;t<2;++t) {
-        for (unsigned m=1;m<=INPUTS;m+=2) {
+        for (unsigned m=1;m<=INPUTS;++m) {
             hexagon_sim_clear_timer();
             hexagon_sim_start_timer();
             iq2_int_matmul(types[t],N,K,t?f.s:f.xxs,rows,m,actual,N);

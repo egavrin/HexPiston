@@ -219,6 +219,13 @@ int qx_hmx_get_stats(qx_hmx *s,qx_hmx_stats *stats) {
     *stats=s->stats;
     return 0;
 }
+int qx_hmx_dsp_counters(qx_hmx *s,qx_dsp_counters *counters) {
+    if (!s || s->closing || !counters) return EINVAL;
+    uint64 tiles=0,dsp_time_us=0;
+    int rc=qx_rpc_run(s->remote,QX_OP_COUNTERS,s->input.base,0,s->output.base,sizeof(*counters),&tiles,&dsp_time_us);
+    if (!rc) memcpy(counters,s->output.base,sizeof(*counters));
+    return rc;
+}
 static int run(qx_hmx *s,uint32_t op,size_t ni,size_t no) {
     uint64 tiles=0,dsp_time_us=0;
     int rc;

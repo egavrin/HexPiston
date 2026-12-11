@@ -22,7 +22,9 @@ typedef struct {
     atomic_uint busy;
     qx_dma expert_dma;
     qx_dma stream_dma[QX_WORKER_MAX];
-    uint64_t stream_rows[4];
+    qx_dsp_counters counters;
+    qx_row_cache rows;
+    float head_logits[QX_Q5_HEAD_WINDOW] __attribute__((aligned(128)));
 } session;
 #include "compact_workers.inc"
 
@@ -70,7 +72,8 @@ int qx_rpc_open(const char *uri, remote_handle64 *handle) {
     memset(s,0,sizeof(*s));
     atomic_init(&s->busy,0);
     *handle=(uintptr_t)s;
-    FARF(ALWAYS,"QX_V81 cDSP session open power_vote_failures=0x%x",burst_votes(s));
+    s->counters.power_vote_failures=burst_votes(s);
+    FARF(ALWAYS,"QX_V81 cDSP session open power_vote_failures=0x%x",s->counters.power_vote_failures);
     return 0;
 }
 static int dma_active(const session *s) {
@@ -78,13 +81,13 @@ static int dma_active(const session *s) {
 }
 static int reset_session(session *s) {
     if (dma_active(s)) return AEE_EBADSTATE;
-    FARF(ALWAYS,"QX_V81 cDSP stream_rows dense_vtcm=%llu dense_ddr=%llu expert_vtcm=%llu expert_ddr=%llu",
-         (unsigned long long)s->stream_rows[0],(unsigned long long)s->stream_rows[1],
-         (unsigned long long)s->stream_rows[2],(unsigned long long)s->stream_rows[3]);
-    memset(s->stream_rows,0,sizeof(s->stream_rows));
     int rc=compact_workers_close(&s->workers);
     if (rc) return rc;
     s->workers_disabled=0;
+    qx_dsp_counters *c=&s->counters;
+    memset(c->stream_rows,0,sizeof(*c)-offsetof(qx_dsp_counters,stream_rows));
+    c->vtcm_max_bytes=0;
+    qx_row_cache_free(&s->rows);
     rc=qx_dsp_graph_close(s->graph);
     if (rc) return rc;
     s->graph=NULL;
@@ -118,6 +121,20 @@ static int matrix_command(qx_dsp_context *ctx,uint32_t op,const uint8_t *in,size
     if (op==QX_OP_MATMUL) return qx_dsp_matmul(ctx,d.m,d.n,d.k,x,w,(float *)out);
     return qx_dsp_expert(ctx,d.m,d.k,d.n,x,w,w+wi/2,w+wi,(float *)out);
 }
+static int report_counters(const session *s,size_t ni,uint8_t *out,size_t no) {
+    if (ni || no!=sizeof(qx_dsp_counters)) return AEE_EBADPARM;
+    qx_dsp_counters c=s->counters;
+    c.row_hits=s->rows.hits;
+    c.row_misses=s->rows.misses;
+    for (unsigned i=0;i<QX_KERNEL_CLASSES;++i) {
+        qx_kernel_counters *k=&c.kernel[i];
+        uint64_t *times[]={&k->total_us,&k->acquire_us,&k->run_us,&k->kernel_us,&k->dma_wait_us};
+        /* The qtimer counts at 19.2 MHz. */
+        for (unsigned t=0;t<5;++t) *times[t]=*times[t]*10/192;
+    }
+    memcpy(out,&c,sizeof(c));
+    return 0;
+}
 static int run(remote_handle64 handle, unsigned int op, const unsigned char *in,int ni,
                unsigned char *out,int no,uint64 *tiles,uint64 *dsp_time_us,uint64_t *profile) {
     session *s=(session *)(uintptr_t)handle;
@@ -137,11 +154,16 @@ static int run(remote_handle64 handle, unsigned int op, const unsigned char *in,
 #endif
     ctx.expert_dma=&s->expert_dma;
     ctx.stream_dma=s->stream_dma;
-    ctx.stream_rows=s->stream_rows;
+    ctx.stream_rows=s->counters.stream_rows;
+    ctx.counters=&s->counters;
+    ctx.row_cache=&s->rows;
+    ctx.head_logits=s->head_logits;
     ctx.worker_owner=s;
     int rc=AEE_EUNSUPPORTED;
     if (op==QX_OP_MATMUL || op==QX_OP_EXPERT)
         rc=matrix_command(&ctx,op,in,(size_t)ni,out,(size_t)no);
+    else if (op==QX_OP_COUNTERS)
+        rc=report_counters(s,(size_t)ni,out,(size_t)no);
 #ifdef QX_BUILD_BENCH
     else if (qb_valid_opcode(op))
         rc=qb_dsp(&ctx,op,in,(size_t)ni,out,(size_t)no);

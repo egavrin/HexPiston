@@ -3,6 +3,9 @@
 #include "qx_dsp.h"
 #include "dma.h"
 #include <HAP_compute_res.h>
+#include <HAP_perf.h>
+#include "qx_hmx.h"
+#include "row_cache.h"
 #ifdef QX_PREFILL_PROFILE
 #include "prefill_profile.h"
 #include <HAP_perf.h>
@@ -41,6 +44,11 @@ struct qx_dsp_context {
     qx_dma *expert_dma,*stream_dma;
     /* Weight rows of the integer kernels: dense from VTCM, dense from DDR, expert from VTCM, expert from DDR. */
     uint64_t *stream_rows;
+    /* Null or the session counters. The time fields hold qtimer ticks until the service reports them. */
+    qx_dsp_counters *counters;
+    qx_row_cache *row_cache;
+    /* Null or QX_Q5_HEAD_WINDOW session floats, 128-byte aligned, for the logits of one head window. */
+    float *head_logits;
     int stream_expert;
     size_t expert_heap_peak;
     void *worker_owner;
@@ -53,6 +61,13 @@ static inline int qx_dsp_release_optional_heap(qx_dsp_context *ctx) {
     return ctx->release_optional_heap && ctx->release_optional_heap(ctx->heap_owner);
 }
 int qx_dsp_release(qx_dsp_context *ctx);
+/* Prepared row formats of the row cache. */
+enum { QX_ROWS_INT=1, QX_ROWS_FLOAT, QX_ROWS_IQ2, QX_ROWS_K45, QX_ROWS_K6, QX_ROWS_K2 };
+/* Add the time since start, from qx_dsp_ticks, to the total of one kernel class. */
+static inline uint64_t qx_dsp_ticks(void) { return HAP_perf_get_qtimer_count(); }
+static inline void qx_dsp_count_total(qx_dsp_context *ctx,unsigned kind,uint64_t start) {
+    if (ctx->counters) ctx->counters->kernel[kind].total_us+=qx_dsp_ticks()-start;
+}
 #ifdef __cplusplus
 extern "C" {
 #endif
