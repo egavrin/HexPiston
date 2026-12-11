@@ -1,10 +1,7 @@
 #include "AEEStdDef.idl"
 #include "remote.idl"
+/* Commands go on the dspqueue that start imports. FastRPC keeps open, start, stop and close. */
 interface qx_rpc : remote_handle64 {
-    long run(in unsigned long opcode, in sequence<octet> input, rout sequence<octet> output,
-             rout unsigned long long tiles, rout unsigned long long dsp_time_us);
-    long reset();
-    long run_profile(in unsigned long opcode, in sequence<octet> input, rout sequence<octet> output,
-                     rout unsigned long long tiles, rout unsigned long long dsp_time_us,
-                     rout sequence<octet> profile);
+    long start(in unsigned long long queue_id);
+    long stop();
 };

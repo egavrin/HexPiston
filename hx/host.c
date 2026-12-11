@@ -1,5 +1,5 @@
 #include "qx_hmx.h"
-#include "wire.h"
+#include "queue_call.h"
 #include "qx_rpc.h"
 #include "bank_wire.h"
 #include <linux/dma-buf.h>
@@ -7,19 +7,20 @@
 #include <stdatomic.h>
 #include "remote.h"
 #include "rpcmem.h"
+#include "dspqueue.h"
+#include "AEEStdErr.h"
 #include <errno.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#ifdef QX_PREFILL_PROFILE
-#include "prefill_profile.h"
 #include <time.h>
-#endif
 
 struct slot { uint8_t *base; int fd, mapped; };
 struct qx_hmx {
     remote_handle64 remote;
-    int closing;
+    dspqueue_t queue;
+    int closing,started;
+    qx_queue_client client;
     unsigned banks;
     struct slot input,output;
     qx_hmx_stats stats;
@@ -28,12 +29,12 @@ struct qx_hmx {
 #endif
 };
 
-#ifdef QX_PREFILL_PROFILE
 static uint64_t host_ns(void) {
     struct timespec t;
     clock_gettime(CLOCK_MONOTONIC,&t);
     return (uint64_t)t.tv_sec*1000000000+t.tv_nsec;
 }
+#ifdef QX_PREFILL_PROFILE
 void qx_hmx_set_prefill_profile(qx_hmx *session,qx_prefill_profile *profile) {
     session->profile=profile;
 }
@@ -151,10 +152,10 @@ static int slot_open(struct slot *slot) {
     if (!slot->base) return ENOMEM;
     slot->fd=rpcmem_to_fd(slot->base);
     if (slot->fd<0) return ENODEV;
-    int rc=fastrpc_mmap(CDSP_DOMAIN_ID,slot->fd,slot->base,0,QX_HMX_SLOT_BYTES,
-                       FASTRPC_MAP_STATIC);
+    /* A dspqueue buffer reference needs an FD mapping. */
+    int rc=fastrpc_mmap(CDSP_DOMAIN_ID,slot->fd,slot->base,0,QX_HMX_SLOT_BYTES,FASTRPC_MAP_FD);
     if (!rc) slot->mapped=1;
-    fprintf(stderr,"FastRPC static map fd=%d bytes=%u rc=0x%x\n",slot->fd,QX_HMX_SLOT_BYTES,rc);
+    fprintf(stderr,"FastRPC fd map fd=%d bytes=%u rc=0x%x\n",slot->fd,QX_HMX_SLOT_BYTES,rc);
     return rc;
 }
 static int slot_close(struct slot *slot) {
@@ -169,13 +170,74 @@ static int slot_close(struct slot *slot) {
     }
     return 0;
 }
+
+enum { QUEUE_BYTES=16384, QUEUE_WRITE_US=1000000 };
+static uint64_t queue_now_us(void) { return host_ns()/1000; }
+static void queue_error(dspqueue_t queue,AEEResult error,void *context) {
+    (void)queue;
+    fprintf(stderr,"DSP queue error rc=0x%x\n",(unsigned)error);
+    atomic_store(&((qx_hmx *)context)->client.failed,1);
+}
+static int queue_write(void *context,const qx_queue_request *q) {
+    qx_hmx *s=context;
+    struct dspqueue_buffer b[2];
+    uint32_t count=0;
+    memset(b,0,sizeof(b));
+    if (q->ni) b[count++]=(struct dspqueue_buffer){.fd=s->input.fd,.size=q->ni,.ptr=s->input.base,
+        .flags=DSPQUEUE_BUFFER_FLAG_FLUSH_SENDER|DSPQUEUE_BUFFER_FLAG_INVALIDATE_RECIPIENT};
+    if (q->no) b[count++]=(struct dspqueue_buffer){.fd=s->output.fd,.size=q->no,.ptr=s->output.base};
+    return dspqueue_write(s->queue,0,count,b,sizeof(*q),(const uint8_t *)q,QUEUE_WRITE_US);
+}
+static int queue_read(void *context,uint32_t timeout_us,qx_queue_reply *r) {
+    qx_hmx *s=context;
+    uint32_t flags=0,count=0,length=0;
+    struct dspqueue_buffer b[2];
+    int rc=timeout_us ? dspqueue_read(s->queue,&flags,2,&count,b,sizeof(*r),&length,(uint8_t *)r,timeout_us)
+                      : dspqueue_read_noblock(s->queue,&flags,2,&count,b,sizeof(*r),&length,(uint8_t *)r);
+    if (rc==AEE_EWOULDBLOCK || rc==AEE_EEXPIRED) return QX_QUEUE_EMPTY;
+    return rc ? rc : length==sizeof(*r) ? 0 : EPROTO;
+}
+static int queue_open(qx_hmx *s) {
+    int rc=dspqueue_create(CDSP_DOMAIN_ID,0,QUEUE_BYTES,QUEUE_BYTES,NULL,queue_error,s,&s->queue);
+    if (rc) {
+        s->queue=NULL;
+        return rc;
+    }
+    uint64_t id=0;
+    rc=dspqueue_export(s->queue,&id);
+    if (!rc) rc=qx_rpc_start(s->remote,id);
+    if (rc) return rc;
+    s->started=1;
+    s->client.write=queue_write;
+    s->client.read=queue_read;
+    s->client.now_us=queue_now_us;
+    s->client.queue=s;
+    return 0;
+}
+/* Stop the DSP queue thread before the slots go. A command in flight fails the stop and keeps the slots. */
+static int queue_close(qx_hmx *s) {
+    if (s->started) {
+        int rc=qx_rpc_stop(s->remote);
+        if (rc) return rc;
+        s->started=0;
+    }
+    if (s->queue) {
+        int rc=dspqueue_close(s->queue);
+        if (rc) return rc;
+        s->queue=NULL;
+    }
+    return 0;
+}
+
 int qx_hmx_close(qx_hmx **session) {
     if (!session) return EINVAL;
     qx_hmx *s=*session;
     if (!s) return 0;
     if (s->banks) return EBUSY;
     s->closing=1;
-    int rc=slot_close(&s->output);
+    int rc=queue_close(s);
+    if (rc) return rc;
+    rc=slot_close(&s->output);
     int status=slot_close(&s->input);
     if (rc || status) return rc ? rc : status;
     if (s->remote) {
@@ -201,6 +263,7 @@ int qx_hmx_open(qx_hmx **session) {
     }
     if (!rc) rc=slot_open(&s->input);
     if (!rc) rc=slot_open(&s->output);
+    if (!rc) rc=queue_open(s);
     if (rc) {
         int cleanup=qx_hmx_close(&s);
         *session=s;
@@ -211,9 +274,18 @@ int qx_hmx_open(qx_hmx **session) {
     *session=s;
     return 0;
 }
+static int call(qx_hmx *s,uint32_t op,size_t ni,size_t no,qx_queue_reply *r) {
+    qx_queue_request q={.op=op,.ni=(uint32_t)ni,.no=(uint32_t)no};
+#ifdef QX_PREFILL_PROFILE
+    q.profile=s->profile!=NULL;
+#endif
+    int rc=qx_queue_call(&s->client,&q,r);
+    return rc ? rc : r->rc;
+}
 int qx_hmx_reset(qx_hmx *s) {
     if (!s || s->closing) return EINVAL;
-    int rc=qx_rpc_reset(s->remote);
+    qx_queue_reply r;
+    int rc=call(s,QX_OP_RESET,0,0,&r);
     if (!rc) {
         s->stats.commands=s->stats.input_bytes=s->stats.output_bytes=s->stats.hmx_tiles=0;
         s->stats.dsp_time_us=0;
@@ -227,30 +299,28 @@ int qx_hmx_get_stats(qx_hmx *s,qx_hmx_stats *stats) {
 }
 int qx_hmx_dsp_counters(qx_hmx *s,qx_dsp_counters *counters) {
     if (!s || s->closing || !counters) return EINVAL;
-    uint64 tiles=0,dsp_time_us=0;
-    int rc=qx_rpc_run(s->remote,QX_OP_COUNTERS,s->input.base,0,s->output.base,sizeof(*counters),&tiles,&dsp_time_us);
+    qx_queue_reply r;
+    int rc=call(s,QX_OP_COUNTERS,0,sizeof(*counters),&r);
     if (!rc) memcpy(counters,s->output.base,sizeof(*counters));
     return rc;
 }
 static int run(qx_hmx *s,uint32_t op,size_t ni,size_t no) {
-    uint64 tiles=0,dsp_time_us=0;
-    int rc;
+    qx_queue_reply r;
+#ifdef QX_PREFILL_PROFILE
+    uint64_t start=s->profile?host_ns():0;
+#endif
+    int rc=call(s,op,ni,no,&r);
 #ifdef QX_PREFILL_PROFILE
     if (s->profile) {
-        uint64_t times[QX_DSP_PROFILE_COUNT];
-        uint64_t start=host_ns();
-        rc=qx_rpc_run_profile(s->remote,op,s->input.base,(int)ni,s->output.base,(int)no,&tiles,&dsp_time_us,
-                              (unsigned char *)times,sizeof(times));
         s->profile->rpc_ns+=host_ns()-start;
-        if (!rc) for (unsigned i=0;i<QX_DSP_PROFILE_COUNT;++i) s->profile->dsp_us[i]+=times[i];
-    } else
+        if (!rc) for (unsigned i=0;i<QX_DSP_PROFILE_COUNT;++i) s->profile->dsp_us[i]+=r.profile[i];
+    }
 #endif
-        rc=qx_rpc_run(s->remote,op,s->input.base,(int)ni,s->output.base,(int)no,&tiles,&dsp_time_us);
     if (!rc) {
         s->stats.commands++;
         s->stats.input_bytes+=ni; s->stats.output_bytes+=no;
-        s->stats.hmx_tiles+=tiles;
-        s->stats.dsp_time_us+=dsp_time_us;
+        s->stats.hmx_tiles+=r.tiles;
+        s->stats.dsp_time_us+=r.dsp_time_us;
     }
     return rc;
 }

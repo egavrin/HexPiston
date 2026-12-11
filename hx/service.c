@@ -5,6 +5,8 @@
 #include <HAP_dcvs.h>
 #include <HAP_farf.h>
 #include <HAP_perf.h>
+#include <dspqueue.h>
+#include <qurt_thread.h>
 #include <stdatomic.h>
 #include <stdlib.h>
 #include <string.h>
@@ -25,6 +27,12 @@ typedef struct {
     qx_dsp_counters counters;
     qx_row_cache rows;
     qx_dsp_context ctx;
+    /* One fixed thread serves the queue, so the HMX unlock comes from the thread that locked. */
+    dspqueue_t queue;
+    qurt_thread_t thread;
+    atomic_int stop;
+    int stop_rc;
+    void *stack;
     float head_logits[QX_Q5_HEAD_WINDOW] __attribute__((aligned(128)));
 } session;
 #include "compact_workers.inc"
@@ -96,9 +104,14 @@ static int reset_session(session *s) {
     s->graph=NULL;
     return 0;
 }
+static int stop_queue(session *s);
 static int close_session(remote_handle64 handle,int close) {
     session *s=(session *)(uintptr_t)handle;
     if (!s) return AEE_EBADPARM;
+    if (close) {
+        int rc=stop_queue(s);
+        if (rc) return rc;
+    }
     if (atomic_exchange_explicit(&s->busy,1,memory_order_acquire)) return AEE_EBADSTATE;
     int rc=reset_session(s);
     if (!rc && close) {
@@ -108,7 +121,6 @@ static int close_session(remote_handle64 handle,int close) {
     } else atomic_store_explicit(&s->busy,0,memory_order_release);
     return rc;
 }
-int qx_rpc_reset(remote_handle64 handle) { return close_session(handle,0); }
 int qx_rpc_close(remote_handle64 handle) { return close_session(handle,1); }
 static int matrix_command(qx_dsp_context *ctx,uint32_t op,const uint8_t *in,size_t ni,
                           uint8_t *out,size_t no) {
@@ -181,27 +193,97 @@ static int run(remote_handle64 handle, unsigned int op, const unsigned char *in,
     return rc ? rc : release;
 }
 
-int qx_rpc_run(remote_handle64 handle,unsigned int op,const unsigned char *in,int ni,
-               unsigned char *out,int no,uint64 *tiles,uint64 *dsp_time_us) {
-    return run(handle,op,in,ni,out,no,tiles,dsp_time_us,NULL);
+enum { QUEUE_STACK_BYTES=256u<<10, QUEUE_READ_US=100000, QUEUE_WRITE_US=1000000 };
+
+static void serve_one(session *s,const qx_queue_request *q,uint32_t length,uint32_t count,
+                      const struct dspqueue_buffer *b) {
+    qx_queue_reply r;
+    memset(&r,0,sizeof(r));
+    r.seq=q->seq;
+    uint8_t *in=NULL,*out=NULL;
+    struct dspqueue_buffer reply_buffer;
+    if (length!=sizeof(*q) || count!=(q->ni!=0)+(q->no!=0) || (q->ni && b[0].size<q->ni) ||
+        (q->no && b[count-1].size<q->no)) r.rc=AEE_EBADPARM;
+    else {
+        if (q->ni) in=b[0].ptr;
+        if (q->no) {
+            out=b[count-1].ptr;
+            reply_buffer=b[count-1];
+            reply_buffer.size=q->no;
+            reply_buffer.flags=DSPQUEUE_BUFFER_FLAG_FLUSH_SENDER|DSPQUEUE_BUFFER_FLAG_INVALIDATE_RECIPIENT;
+        }
+        if (q->op==QX_OP_RESET) r.rc=q->ni || q->no ? AEE_EBADPARM : close_session((uintptr_t)s,0);
+        else r.rc=run((uintptr_t)s,q->op,in,(int)q->ni,out,(int)q->no,&r.tiles,&r.dsp_time_us,
+                      q->profile?r.profile:NULL);
+    }
+    int rc=dspqueue_write(s->queue,0,out?1:0,out?&reply_buffer:NULL,sizeof(r),(const uint8_t *)&r,QUEUE_WRITE_US);
+    if (rc) FARF(ALWAYS,"QX_V81 cDSP queue reply failed rc=0x%x",rc);
 }
 
-int qx_rpc_run_profile(remote_handle64 handle,unsigned int op,const unsigned char *in,int ni,
-                       unsigned char *out,int no,uint64 *tiles,uint64 *dsp_time_us,
-                       unsigned char *profile,int profile_size) {
-#ifdef QX_PREFILL_PROFILE
-    uint64 start=HAP_perf_get_time_us();
-    uint64_t times[QX_DSP_PROFILE_COUNT]={0};
-    if (!profile || profile_size!=(int)sizeof(times)) return AEE_EBADPARM;
-    int rc=run(handle,op,in,ni,out,no,tiles,dsp_time_us,times);
+static void serve(void *arg) {
+    session *s=arg;
+    qx_queue_request q;
+    struct dspqueue_buffer b[2];
+    while (!atomic_load(&s->stop)) {
+        uint32_t flags=0,count=0,length=0;
+        int rc=dspqueue_read(s->queue,&flags,2,&count,b,sizeof(q),&length,(uint8_t *)&q,QUEUE_READ_US);
+        if (rc==(int)AEE_EEXPIRED || rc==(int)AEE_EWOULDBLOCK) continue;
+        if (rc) {
+            FARF(ALWAYS,"QX_V81 cDSP queue read failed rc=0x%x",rc);
+            break;
+        }
+        serve_one(s,&q,length,count,b);
+    }
+    /* Release the VTCM and HMX on the thread that locked them. */
+    s->stop_rc=close_session((uintptr_t)s,0);
+    qurt_thread_exit(0);
+}
+
+/* A command in flight keeps the thread: the call fails and the host keeps its slots. */
+static int stop_queue(session *s) {
+    if (!s->queue) return 0;
+    if (atomic_load_explicit(&s->busy,memory_order_acquire)) return AEE_EBADSTATE;
+    atomic_store(&s->stop,1);
+    int status=0;
+    qurt_thread_join(s->thread,&status);
+    int rc=dspqueue_close(s->queue);
+    s->queue=NULL;
+    free(s->stack);
+    s->stack=NULL;
+    return s->stop_rc ? s->stop_rc : rc;
+}
+
+int qx_rpc_start(remote_handle64 handle,uint64 queue_id) {
+    session *s=(session *)(uintptr_t)handle;
+    if (!s) return AEE_EBADPARM;
+    if (s->queue) return AEE_EBADSTATE;
+    s->stack=memalign(128,QUEUE_STACK_BYTES);
+    if (!s->stack) return AEE_ENOMEMORY;
+    /* No callbacks: the framework starts no thread of its own. */
+    int rc=dspqueue_import(queue_id,NULL,NULL,NULL,&s->queue);
     if (!rc) {
-        memcpy(profile,times,sizeof(times));
-        *dsp_time_us=HAP_perf_get_time_us()-start;
+        qurt_thread_attr_t attr;
+        qurt_thread_attr_init(&attr);
+        qurt_thread_attr_set_detachstate(&attr,QURT_THREAD_ATTR_CREATE_JOINABLE);
+        qurt_thread_attr_set_stack_addr(&attr,s->stack);
+        qurt_thread_attr_set_stack_size(&attr,QUEUE_STACK_BYTES);
+        qurt_thread_attr_set_priority(&attr,qurt_thread_get_priority(qurt_thread_get_id()));
+        qurt_thread_attr_set_name(&attr,"qx_queue");
+        atomic_store(&s->stop,0);
+        s->stop_rc=0;
+        rc=qurt_thread_create(&s->thread,&attr,serve,s);
+        if (rc) dspqueue_close(s->queue);
+    }
+    FARF(ALWAYS,"QX_V81 cDSP queue start rc=0x%x",rc);
+    if (rc) {
+        s->queue=NULL;
+        free(s->stack);
+        s->stack=NULL;
     }
     return rc;
-#else
-    (void)handle; (void)op; (void)in; (void)ni; (void)out; (void)no;
-    (void)tiles; (void)dsp_time_us; (void)profile; (void)profile_size;
-    return AEE_EUNSUPPORTED;
-#endif
+}
+
+int qx_rpc_stop(remote_handle64 handle) {
+    session *s=(session *)(uintptr_t)handle;
+    return s ? stop_queue(s) : AEE_EBADPARM;
 }
