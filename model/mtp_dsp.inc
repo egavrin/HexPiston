@@ -9,7 +9,7 @@ static int mtp_save_anchor(graph *g,unsigned pos,const float *residual) {
     memcpy(g->mtp->anchor[page]+(pos%QG_CHUNK)*QG_X,residual,QG_X*4); return 0;
 }
 
-static int mtp_draft_attention(graph *g,const qg_request *p,const float *w,size_t bytes,size_t no) {
+static int mtp_draft_attention(qx_dsp_context *ctx,graph *g,const qg_request *p,const float *w,size_t bytes,size_t no) {
     mtp_state *s=g->mtp;
     unsigned cell=g->indexed[40];
     if (!s || s->drafting!=3 || g->count!=1 || no || bytes!=768*4 || cell>=g->limit) return -1;
@@ -21,7 +21,7 @@ static int mtp_draft_attention(graph *g,const qg_request *p,const float *w,size_
         qsa_write_cache(g->attn+40,g->rows,cell,w,&rotation);
     } else {
         if (p->flag || p->rows) return -1;
-        int rc=qsa(g,40,w);
+        int rc=qsa(ctx,g,40,w);
         if (rc) return rc;
     }
     ++g->indexed[40];

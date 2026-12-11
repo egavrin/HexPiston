@@ -1,4 +1,5 @@
 #include "../weights/vendor/decode.inc"
+#include "qx_k_panel.h"
 
 struct Format {
     unsigned block;
@@ -20,6 +21,7 @@ Format format(unsigned type) {
     case 0: return {1024,decode_f32};
     case 8: return {8*sizeof(qz_blk_q8_0),qz_decode_q8_0};
     case 10: return {sizeof(qz_blk_q2_k),qz_decode_q2_k};
+    case 11: return {110,qx_q3_k_decode};
     case 12: return {sizeof(qz_blk_q4_k),qz_decode_q4_k};
     case 13: return {sizeof(qz_blk_q5_k),qz_decode_q5_k};
     case 14: return {sizeof(qz_blk_q6_k),qz_decode_q6_k};

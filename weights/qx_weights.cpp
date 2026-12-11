@@ -84,6 +84,7 @@ Format format(uint32_t type) {
     // Pack layouts (qx_pack.h, qx_k_panel.h) have the block sizes of their GGUF types and no row decoder.
     case 108: return {32, sizeof(qz_blk_q8_0), nullptr};
     case 110: return {256, sizeof(qz_blk_q2_k), nullptr};
+    case 111: return {256, 110, nullptr};
     case 112: return {256, sizeof(qz_blk_q4_k), nullptr};
     case 113: return {256, sizeof(qz_blk_q5_k), nullptr};
     default: throw std::runtime_error("unsupported tensor type");

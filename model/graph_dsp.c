@@ -216,7 +216,6 @@ static float *reg(token_row *t, unsigned id) {
     float *v[] = {t->hyper,t->norm,t->down,t->up,t->mixed,t->qkv,t->ba,t->key,t->value,t->iq,t->ik,t->core,t->result};
     return v[id];
 }
-static float from_half(uint16_t bits) { __fp16 h; memcpy(&h,&bits,2); return h; }
 static float dot(const float *a, const float *b, unsigned n) {
     float sum = 0;
     for (unsigned i=0; i<n; ++i) sum += a[i]*b[i];
@@ -805,38 +804,16 @@ static void qsa_keep_groups(const float *query,const float *index,unsigned full,
 #define QG_QSA_HVX 1
 #endif
 
+/* Widen 256 stored halves. The HVX path keeps the NaN payloads of the scalar decode, so both give the same bits. */
+#ifdef QG_QSA_HVX
+static inline void qsa_decode_tile(float decoded[256],const uint16_t *packed) { qsa_widen_values(decoded,packed); }
+#else
+static float from_half(uint16_t bits) { __fp16 h; memcpy(&h,&bits,2); return h; }
 static inline void qsa_decode_kv(float *out,const uint16_t *in,unsigned count) {
     for (unsigned i=0;i<count;++i) out[i]=from_half(in[i]);
 }
-
-#if __HVX_LENGTH__ == 128 && __HEXAGON_ARCH__ >= 81
-static inline HVX_Vector qsa_restore_nan(HVX_Vector decoded,HVX_Vector half) {
-    HVX_Vector magnitude=Q6_V_vand_VV(half,Q6_V_vsplat_R(0x7fff));
-    HVX_VectorPred nan=Q6_Q_vcmp_gt_VuwVuw(magnitude,Q6_V_vsplat_R(0x7c00));
-    HVX_Vector sign=Q6_V_vand_VV(Q6_Vw_vasl_VwR(half,16),Q6_V_vsplat_R(INT32_MIN));
-    HVX_Vector payload=Q6_Vw_vasl_VwR(Q6_V_vand_VV(half,Q6_V_vsplat_R(0x3ff)),13);
-    return Q6_V_vmux_QVV(nan,Q6_V_vor_VV(Q6_V_vor_VV(sign,payload),Q6_V_vsplat_R(0x7f800000)),decoded);
-}
+static inline void qsa_decode_tile(float decoded[256],const uint16_t *packed) { qsa_decode_kv(decoded,packed,256); }
 #endif
-
-static inline void qsa_decode_tile(float decoded[256],const uint16_t *packed,unsigned rows) {
-#if __HVX_LENGTH__ == 128 && __HEXAGON_ARCH__ >= 81
-    if (rows==2) {
-        for (unsigned d=0;d<256;d+=64) {
-            HVX_Vector half=*(const HVX_UVector *)(packed+d);
-            HVX_VectorPair expanded=Q6_Wsf_vcvt_Vhf(Q6_Vh_vshuff_Vh(half));
-            /* HVX widening canonicalizes NaNs. Preserve the scalar payload. */
-            HVX_VectorPair bits=Q6_Wuw_vunpack_Vuh(half);
-            *(HVX_UVector *)(decoded+d)=qsa_restore_nan(Q6_V_lo_W(expanded),Q6_V_lo_W(bits));
-            *(HVX_UVector *)(decoded+d+32)=qsa_restore_nan(Q6_V_hi_W(expanded),Q6_V_hi_W(bits));
-        }
-        return;
-    }
-#else
-    (void)rows;
-#endif
-    qsa_decode_kv(decoded,packed,256);
-}
 
 static void qsa_write_cache(attention_cache *c,token_row *r,unsigned pos,
                             const float *w,const qsa_rotation *rotation) {
@@ -878,72 +855,79 @@ static inline unsigned qsa_visible(const qsa_query *q,unsigned t) {
     return t<=q->pos && (t/4>=(q->pos+1)/4 || q->keep[t/4]);
 }
 
-static void qsa_reduce(const attention_cache *c,const qsa_query *queries,unsigned rows,const float *w) {
-    unsigned total=queries[rows-1].pos+1;
-    for (unsigned base=0;base<16;base+=8) {
-        unsigned offset=(base/8)*256;
-        float maxima[2][8], denominators[2][8]={0}, decoded[256];
-        for (unsigned j=0;j<rows;++j) for (unsigned lane=0;lane<8;++lane) {
-            unsigned h=base+lane;
-            token_row *r=queries[j].row;
-            float *q=r->qkv+h*512;
-            rms(q,q,w,256); rotate(q,&queries[j].rotation);
-            maxima[j][lane]=-INFINITY;
-            memset(r->core+h*256,0,256*sizeof(float));
+typedef struct { const attention_cache *c; const qsa_query *queries; unsigned rows; const float *w; } qsa_job;
+
+/* Query head h (0 to 15) of each row: kv head h/8. Each head keeps the order of its own sums, so the heads run
+   on any worker and give the same bits. */
+static void qsa_head(const qsa_job *job,unsigned h) {
+    const attention_cache *c=job->c;
+    const qsa_query *queries=job->queries;
+    const unsigned rows=job->rows,offset=(h/8)*256,total=queries[rows-1].pos+1;
+    float maxima[2], denominators[2]={0}, decoded[256];
+    for (unsigned j=0;j<rows;++j) {
+        token_row *r=queries[j].row;
+        float *q=r->qkv+h*512;
+        rms(q,q,job->w,256); rotate(q,&queries[j].rotation);
+        maxima[j]=-INFINITY;
+        memset(r->core+h*256,0,256*sizeof(float));
+    }
+    for (unsigned t=0;t<total;) {
+        unsigned active=qsa_visible(queries,t)+2*(rows==2 && qsa_visible(queries+1,t));
+        if (!active) { t=(t/4+1)*4; continue; }
+        qsa_decode_tile(decoded,c->kv+t*1024+offset);
+        for (unsigned j=0;j<rows;++j) {
+            if (!(active & (1u<<j))) continue;
+            const float *q=queries[j].row->qkv+h*512;
+            float sum=0;
+            for (unsigned d=0;d<256;++d) sum+=q[d]*decoded[d];
+            float *score=queries[j].scores+t*16+h;
+            *score=sum*(1.0f/16);
+            maxima[j]=fmaxf(maxima[j],*score);
         }
-        for (unsigned t=0;t<total;) {
-            unsigned active=qsa_visible(queries,t)+2*(rows==2 && qsa_visible(queries+1,t));
-            if (!active) { t=(t/4+1)*4; continue; }
-            qsa_decode_tile(decoded,c->kv+t*1024+offset,rows);
-            for (unsigned j=0;j<rows;++j) {
-                if (!(active & (1u<<j))) continue;
-                float *scores=queries[j].scores+t*8;
-                for (unsigned lane=0;lane<8;++lane) {
-                    const float *q=queries[j].row->qkv+(base+lane)*512;
-                    float sum=0;
-                    for (unsigned d=0;d<256;++d) sum+=q[d]*decoded[d];
-                    scores[lane]=sum*(1.0f/16);
-                    maxima[j][lane]=fmaxf(maxima[j][lane],scores[lane]);
-                }
-            }
-            ++t;
+        ++t;
+    }
+    for (unsigned t=0;t<total;) {
+        unsigned active=qsa_visible(queries,t)+2*(rows==2 && qsa_visible(queries+1,t));
+        if (!active) { t=(t/4+1)*4; continue; }
+        qsa_decode_tile(decoded,c->kv+t*1024+512+offset);
+        for (unsigned j=0;j<rows;++j) {
+            if (!(active & (1u<<j))) continue;
+            float score=queries[j].scores[t*16+h];
+            if (score==-INFINITY) continue;
+            float probability=expf(score-maxima[j]);
+            denominators[j]+=probability;
+            float *out=queries[j].row->core+h*256;
+            for (unsigned d=0;d<256;++d) out[d]+=probability*decoded[d];
         }
-        for (unsigned t=0;t<total;) {
-            unsigned active=qsa_visible(queries,t)+2*(rows==2 && qsa_visible(queries+1,t));
-            if (!active) { t=(t/4+1)*4; continue; }
-            const uint16_t *values=c->kv+t*1024+512+offset;
-#ifdef QG_QSA_HVX
-            if (rows==1) qsa_widen_values(decoded,values);
-            else
-#endif
-                qsa_decode_tile(decoded,values,rows);
-            for (unsigned j=0;j<rows;++j) {
-                if (!(active & (1u<<j))) continue;
-                const float *scores=queries[j].scores+t*8;
-                for (unsigned lane=0;lane<8;++lane) {
-                    float score=scores[lane];
-                    if (score==-INFINITY) continue;
-                    float probability=expf(score-maxima[j][lane]);
-                    denominators[j][lane]+=probability;
-                    float *out=queries[j].row->core+(base+lane)*256;
-                    for (unsigned d=0;d<256;++d) out[d]+=probability*decoded[d];
-                }
-            }
-            ++t;
-        }
-        for (unsigned j=0;j<rows;++j) for (unsigned lane=0;lane<8;++lane) {
-            unsigned h=base+lane;
-            token_row *r=queries[j].row;
-            float *out=r->core+h*256,*gate=r->qkv+h*512+256;
-            for (unsigned d=0;d<256;++d) out[d]=out[d]/denominators[j][lane]*qx_sigmoid(gate[d]);
-        }
+        ++t;
+    }
+    for (unsigned j=0;j<rows;++j) {
+        token_row *r=queries[j].row;
+        float *out=r->core+h*256,*gate=r->qkv+h*512+256;
+        for (unsigned d=0;d<256;++d) out[d]=out[d]/denominators[j]*qx_sigmoid(gate[d]);
     }
 }
 
-static int qsa(graph *g,unsigned layer,const float *w) {
+static void qsa_heads_job(void *arg,unsigned index,unsigned workers) {
+    for (unsigned h=index;h<16;h+=workers) qsa_head(arg,h);
+}
+
+/* Without a context (host fixtures), the heads run on the calling thread. */
+static void qsa_reduce(qx_dsp_context *ctx,const attention_cache *c,const qsa_query *queries,unsigned rows,const float *w) {
+    qsa_job job={c,queries,rows,w};
+#ifdef __hexagon__
+    if (ctx) { qx_workers_run(ctx,qsa_heads_job,&job); return; }
+#else
+    (void)ctx;
+#endif
+    qsa_heads_job(&job,0,1);
+}
+
+static int qsa(qx_dsp_context *ctx,graph *g,unsigned layer,const float *w) {
     if (prepare_cache(g,layer)) return -2;
     attention_cache *c=g->attn+layer;
-    size_t score_bytes=8*(size_t)g->limit*sizeof(float);
+    /* One score for each query head and position, so that the heads run in parallel. */
+    size_t score_bytes=16*(size_t)g->limit*sizeof(float);
     unsigned group_count=(g->limit+3)/4;
     float *scores=graph_malloc(g,score_bytes);
     ranked_group *groups=graph_malloc(g,group_count*sizeof(*groups));
@@ -968,7 +952,7 @@ static int qsa(graph *g,unsigned layer,const float *w) {
             qsa_prepare_row(g,c,query->row,layer,j+i,query->pos,w,&query->rotation);
             qsa_keep_groups(query->row->iq,c->index,(query->pos+1)/4,groups,query->keep);
         }
-        qsa_reduce(c,queries,rows,w);
+        qsa_reduce(ctx,c,queries,rows,w);
         j+=rows;
     }
     free(extra); free(scores); free(groups); free(keep);
@@ -1233,7 +1217,7 @@ static int command_impl(qx_dsp_context *ctx,void **state,uint32_t op,const void 
         return 0;
     }
     case QG_GDN: case QG_QSA:
-        if (op==QG_QSA && p.layer==40) return mtp_draft_attention(g,&p,w,bytes,no);
+        if (op==QG_QSA && p.layer==40) return mtp_draft_attention(ctx,g,&p,w,bytes,no);
         if (no || p.layer<g->first || p.layer>g->last || g->indexed[p.layer]!=g->pos ||
             (op==QG_QSA && p.flag) || (op==QG_QSA)!=(p.layer%4==3) || bytes!=(op==QG_QSA ? 768u : (8192*4+32+32+128))*4u) return -1;
         if (op==QG_GDN && g->running==QG_VERIFY_START && g->mtp->prefix && param_bank)
@@ -1245,7 +1229,7 @@ static int command_impl(qx_dsp_context *ctx,void **state,uint32_t op,const void 
             return rc;
         }
 #endif
-        { int rc=op==QG_QSA ? qsa(g,p.layer,w) : gdn(ctx,g,p.layer,w); if (!rc) g->indexed[p.layer]+=g->count; return rc; }
+        { int rc=op==QG_QSA ? qsa(ctx,g,p.layer,w) : gdn(ctx,g,p.layer,w); if (!rc) g->indexed[p.layer]+=g->count; return rc; }
     case QG_PLE_ROWS:
         if (bytes || no!=g->count*16*4) return -1;
         ple_rows(g,output); return 0;

@@ -1,7 +1,10 @@
 // The pack quantizers give GGUF Q4_K and Q5_K blocks that the vendor decoder reads, with less error
 // than a plain min/max 4-bit quantizer of each 32-value group (FP16 scale and minimum, 5 bits per weight).
+// Q3_K (qx_q3_k_decode) and Q2_K blocks have less error than plain quantizers of each 16-value group with
+// the same codes and FP16 fields (3 + 1 and 2 + 2 bits per weight).
 // c++ -std=c++17 -O2 -Iinclude tests/weights/k-quant.cpp -o k-quant && ./k-quant
 #include "../../weights/k_quant.h"
+#include "qx_k_panel.h"
 #include <cassert>
 #include <cstdio>
 #include <random>
@@ -46,5 +49,35 @@ int main() {
     double e4 = error(x, q4), e5 = error(x, q5), e0 = error(x, plain);
     std::printf("rel_l2 q4_k=%.5f q5_k=%.5f plain_minmax_4bit=%.5f\n", e4, e5, e0);
     assert(e4 < e0 && e5 < 0.6 * e4);
-    std::puts("PASS Q4_K and Q5_K quantizers decode with the vendor decoder below the plain 4-bit error");
+    std::vector<float> q3(n), q2(n), plain3(n), plain2(n);
+    std::vector<uint8_t> b3(blocks * 110), b2(blocks * 84);
+    for (size_t b = 0; b < blocks; ++b) {
+        qx_k_quant::q3_k(&x[b * 256], &b3[b * 110]);
+        qx_k_quant::q2_k(&x[b * 256], &b2[b * 84]);
+    }
+    qx_q3_k_decode(b3.data(), q3.data(), n);
+    qz_decode_q2_k(b2.data(), q2.data(), n);
+    auto h = [](float v) { return qx_k_quant::half_float(qx_k_quant::half_bits(v)); };
+    for (size_t g = 0; g < n / 16; ++g) {
+        float lo = x[16 * g], hi = lo, amax = 0;
+        for (int i = 0; i < 16; ++i) {
+            float v = x[16 * g + i];
+            lo = std::fmin(lo, v), hi = std::fmax(hi, v), amax = std::fmax(amax, std::fabs(v));
+        }
+        float d3 = h(amax / 4), d2 = h((hi - lo) / 3), m = h(lo);
+        for (int i = 0; i < 16; ++i) {
+            float v = x[16 * g + i];
+            int l3 = d3 ? qx_k_quant::nearest(v / d3) : 0, l2 = d2 ? qx_k_quant::nearest((v - m) / d2) : 0;
+            plain3[16 * g + i] = d3 * (l3 < -4 ? -4 : l3 > 3 ? 3 : l3);
+            plain2[16 * g + i] = m + d2 * (l2 < 0 ? 0 : l2 > 3 ? 3 : l2);
+        }
+    }
+    // The zero block decodes exactly. The constant block keeps its value within the coarse grid.
+    for (size_t i = 0; i < 256; ++i) assert(q3[i] == 0 && q2[i] == 0);
+    for (size_t i = 256; i < 512; ++i) assert(std::fabs(q3[i] - 0.5f) <= 0.02f && std::fabs(q2[i] - 0.5f) <= 0.02f);
+    double e3 = error(x, q3), e2 = error(x, q2), p3 = error(x, plain3), p2 = error(x, plain2);
+    std::printf("rel_l2 q3_k=%.5f plain_absmax_3bit=%.5f q2_k=%.5f plain_minmax_2bit=%.5f\n", e3, p3, e2, p2);
+    assert(e3 < p3 && e2 < p2 && e4 < e3 && e3 < e2);
+    std::puts("PASS Q4_K and Q5_K quantizers decode with the vendor decoder below the plain 4-bit error; "
+              "Q3_K and Q2_K below their plain quantizers");
 }

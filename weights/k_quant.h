@@ -1,5 +1,5 @@
 #pragma once
-// Q4_K and Q5_K block quantizers for the pack tool. They follow the reference K-quant method of GGUF:
+// Q3_K, Q4_K and Q5_K block quantizers for the pack tool. They follow the reference K-quant method of GGUF:
 // a weighted search of each 32-value scale and minimum (weights |x| plus the block RMS), then 6-bit
 // sub-scales and minimums under the FP16 d and dmin of the 256-value block.
 // The output has the GGUF block layout, so the vendor decoder reads it.
@@ -107,6 +107,106 @@ inline void scales(const float *x, int nmax, float rmin, int steps, uint8_t *blo
             L[32 * j + i] = (uint8_t)(l < 0 ? 0 : l > nmax ? nmax : l);
         }
     }
+}
+
+// One 256-value GGUF Q2_K block (84 bytes): 16 bytes of 4-bit scale | 4-bit minimum << 4, qs[64], FP16 d and dmin.
+// Each 16-value group takes the weighted scale and minimum search (weights |x|), then the 4-bit fields.
+inline void q2_k(const float *x, uint8_t *block) {
+    float scale[16], minimum[16], w[16], max_scale = 0, max_min = 0;
+    uint8_t L[256];
+    for (int j = 0; j < 16; ++j) {
+        for (int i = 0; i < 16; ++i) w[i] = fabsf(x[16 * j + i]);
+        scale[j] = fit(16, 3, x + 16 * j, w, L + 16 * j, minimum + j, -0.5f, 0.1f, 15);
+        max_scale = fmaxf(max_scale, scale[j]);
+        max_min = fmaxf(max_min, minimum[j]);
+    }
+    uint8_t *sc = block, *qs = block + 16;
+    memset(block, 0, 84);
+    for (int j = 0; j < 16; ++j) {
+        int ls = max_scale > 0 ? nearest(15 / max_scale * scale[j]) : 0, lm = max_min > 0 ? nearest(15 / max_min * minimum[j]) : 0;
+        sc[j] = (uint8_t)((ls > 15 ? 15 : ls) | (lm > 15 ? 15 : lm) << 4);
+    }
+    uint16_t d = half_bits(max_scale / 15), dmin = half_bits(max_min / 15);
+    memcpy(block + 80, &d, 2);
+    memcpy(block + 82, &dmin, 2);
+    for (int j = 0; j < 16; ++j) {
+        float dl = half_float(d) * (sc[j] & 15), ml = half_float(dmin) * (sc[j] >> 4);
+        for (int i = 0; i < 16; ++i) {
+            int l = dl ? nearest((x[16 * j + i] + ml) / dl) : 0;
+            L[16 * j + i] = (uint8_t)(l < 0 ? 0 : l > 3 ? 3 : l);
+        }
+    }
+    for (int h = 0; h < 2; ++h)
+        for (int l = 0; l < 32; ++l)
+            qs[32 * h + l] = (uint8_t)(L[128 * h + l] | L[128 * h + l + 32] << 2 | L[128 * h + l + 64] << 4 | L[128 * h + l + 96] << 6);
+}
+
+// Fit x to scale * L with L in -nmax..nmax-1 (the weighted search of the GGUF symmetric K-quants).
+// Writes L + nmax and returns the scale.
+inline float fit_symmetric(int n, int nmax, const float *x, const float *w, uint8_t *L) {
+    float peak = 0, amax = 0;
+    for (int i = 0; i < n; ++i)
+        if (fabsf(x[i]) > amax) amax = fabsf(x[i]), peak = x[i];
+    if (amax < 1e-30f) {
+        memset(L, nmax, n);
+        return 0;
+    }
+    float scale = 0, best = -1;
+    int8_t aux[32];
+    for (int step = -9; step <= 9; ++step) {
+        float iscale = -(nmax + 0.1f * step) / peak, sum_lx = 0, sum_l2 = 0;
+        for (int i = 0; i < n; ++i) {
+            int l = nearest(iscale * x[i]);
+            l = l < -nmax ? -nmax : l > nmax - 1 ? nmax - 1 : l;
+            aux[i] = (int8_t)l;
+            sum_lx += w[i] * x[i] * l; sum_l2 += w[i] * l * l;
+        }
+        // The scale sum_lx / sum_l2 removes sum_lx^2 / sum_l2 from the weighted error.
+        if (sum_l2 > 0 && sum_lx * sum_lx > best * sum_l2) {
+            best = sum_lx * sum_lx / sum_l2;
+            scale = sum_lx / sum_l2;
+            for (int i = 0; i < n; ++i) L[i] = (uint8_t)(aux[i] + nmax);
+        }
+    }
+    return scale;
+}
+
+// One 256-value GGUF Q3_K block (110 bytes): hmask[32], qs[64], 12 scale bytes, FP16 d.
+// Value i is d * (s - 32) * (c - 4): s is the 6-bit scale of 16-value group i/16, c the 3-bit code.
+// Codes and group scales are weighted fits (weight sqrt(2 * block mean square + x^2), as GGUF), the
+// 16 group scales a weighted 6-bit fit, then the codes are fitted again to the stored scales.
+inline void q3_k(const float *x, uint8_t *block) {
+    float sum = 0, w[256], scale[16], group_weight[16];
+    for (int i = 0; i < 256; ++i) sum += x[i] * x[i];
+    const float sigma2 = 2 * sum / 256;
+    uint8_t L[256], Ls[16];
+    for (int i = 0; i < 256; ++i) w[i] = sqrtf(sigma2 + x[i] * x[i]);
+    for (int j = 0; j < 16; ++j) {
+        scale[j] = fit_symmetric(16, 4, x + 16 * j, w + 16 * j, L + 16 * j);
+        group_weight[j] = 0;
+        for (int i = 0; i < 16; ++i) group_weight[j] += w[16 * j + i];
+    }
+    float d = fit_symmetric(16, 32, scale, group_weight, Ls);
+    uint16_t bits = half_bits(d);
+    d = half_float(bits);
+    memset(block, 0, 110);
+    uint8_t *hmask = block, *qs = block + 32, *sc = block + 96;
+    for (int j = 0; j < 16; ++j) {
+        const int s = Ls[j];
+        sc[j % 8] |= (uint8_t)((s & 15) << (j < 8 ? 0 : 4));
+        sc[8 + j % 4] |= (uint8_t)((s >> 4) << (2 * (j / 4)));
+        const float dl = d * (s - 32);
+        for (int i = 0; i < 16; ++i) {
+            int l = dl ? nearest(x[16 * j + i] / dl) : 0;
+            L[16 * j + i] = (uint8_t)((l < -4 ? -4 : l > 3 ? 3 : l) + 4);
+        }
+    }
+    for (int i = 0; i < 256; ++i) {
+        const int l = i % 32, half = i / 128, pair = i % 128 / 32;
+        qs[32 * half + l] |= (uint8_t)((L[i] & 3) << (2 * pair));
+        if (L[i] & 4) hmask[l] |= (uint8_t)(1 << (4 * half + pair));
+    }
+    memcpy(block + 108, &bits, 2);
 }
 
 // One 256-value Q4_K block (144 bytes).

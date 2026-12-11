@@ -17,6 +17,7 @@
 #include <unistd.h>
 
 namespace {
+#include "vendor/decode.inc"
 void require(bool ok,const char *why) { if (!ok) throw std::runtime_error(why); }
 int fail(char *error,size_t cap,const char *why) {
     if (error && cap) snprintf(error,cap,"%s",why);
@@ -63,17 +64,24 @@ struct Temporary {
     }
 };
 
-// Routed records hold the Q2_K gate and up and the Q4_K down projection of the pinned set as tiles.
-constexpr uint32_t routed_type[3]={QX_TYPE_Q2_K_TILED,QX_TYPE_Q2_K_TILED,QX_TYPE_Q4_K_TILED},
-                   routed_row_bytes[3]={672,672,288};
-qx_pack_record routed_record() {
+// Routed records hold the gate, up and down projections of the pinned set as tiles. The sources are Q2_K, Q2_K
+// and Q4_K. The lossless pack keeps them. The dense pack requantizes the down projection to Q3_K
+// (rel_l2 0.145 against its Q4_K values on 320 experts, Q2_K 0.286).
+constexpr uint32_t routed_source[3]={10,10,12}, routed_row_bytes[3]={672,672,288}, routed_down=11;
+uint32_t down_base(qxp_variant variant) { return variant==qxp_variant::dense ? routed_down : routed_source[2]; }
+// The record of a down projection of GGUF type down (10, 11 or 12). The table entries of the routed tensors hold
+// their tiled types, so open takes the record geometry from the pack.
+qx_pack_record routed_record(uint32_t down) {
+    require(down>=10 && down<=12,"unsupported routed down type");
     qx_pack_record r{};
     for (unsigned i=0;i<3;++i) {
-        uint32_t cols=i==2?512:2048, rows=i==2?2048:512, bytes=routed_row_bytes[i]*rows;
-        r.projection[i]={uint32_t(r.bytes),bytes,routed_type[i],rows,cols,routed_row_bytes[i]};
-        r.bytes+=bytes;
+        uint32_t cols=i==2?512:2048, rows=i==2?2048:512, base=i==2?down:routed_source[i], row=cols/256*qx_k_block_bytes(base);
+        r.projection[i]={uint32_t(r.bytes),row*rows,qx_k_tile_type(base),rows,cols,row};
+        r.bytes+=row*rows;
     }
-    return r; // 1277952 bytes, a multiple of 4096, so records are adjacent.
+    // 1277952 bytes (lossless) or 1138688 (Q3_K down): a multiple of 4096, so records are adjacent.
+    require(r.bytes%qxp_alignment==0,"routed record is not page aligned");
+    return r;
 }
 const qx_tensor *routed_tensor(const qx_weights *set,unsigned layer,unsigned i) {
     const char *names[]={"gate","up","down"};
@@ -82,7 +90,7 @@ const qx_tensor *routed_tensor(const qx_weights *set,unsigned layer,unsigned i) 
     auto *t=qx_weights_find(set,name);
     uint32_t cols=i==2?512:2048, rows=i==2?2048:512;
     require(t && t->rank==3 && t->dims[0]==cols && t->dims[1]==rows && t->dims[2]==qxp_experts &&
-            t->type==qx_k_tile_base(routed_type[i]) && t->row_bytes==routed_row_bytes[i],"unexpected routed expert format");
+            t->type==routed_source[i] && t->row_bytes==routed_row_bytes[i],"unexpected routed expert format");
     return t;
 }
 std::string class_name(const char *name) {
@@ -100,6 +108,25 @@ bool kernel_matrix(const qx_tensor *t) {
            (!starts(base.c_str(),"ffn_") || base.find("_shexp.")!=std::string::npos);
 }
 uint64_t rows_of(const qx_tensor *t) { return t->dims[1]*t->dims[2]*t->dims[3]; }
+// Dense classes of the attention and GDN projections take Q3_K tiles. Their rel_l2 against the Q8_0 source is
+// 0.157 to 0.183 (Q4_K 0.078 to 0.094). The other Q8_0 matrices (hyperconnection up, PLE, MTP) take Q4_K.
+bool q3_class(const std::string &base) {
+    for (const char *name : {"attn_qkv_gate.weight","attn_q.weight","attn_k.weight","attn_v.weight","attn_output.weight","ssm_out.weight"})
+        if (base==name) return true;
+    return false;
+}
+void quantize_block(unsigned base,const float *x,unsigned char *out) {
+    if (base==10) qx_k_quant::q2_k(x,out);
+    else if (base==11) qx_k_quant::q3_k(x,out);
+    else if (base==12) qx_k_quant::q4_k(x,out);
+    else qx_k_quant::q5_k(x,out);
+}
+void decode_blocks(unsigned base,const unsigned char *in,float *out,int64_t count) {
+    if (base==10) qz_decode_q2_k(in,out,count);
+    else if (base==11) qx_q3_k_decode(in,out,count);
+    else if (base==12) qz_decode_q4_k(in,out,count);
+    else qz_decode_q5_k(in,out,count);
+}
 
 // Run f(first, count) over n rows on the hardware threads, in parts that are multiples of 32 rows.
 template<class F> void parallel_rows(uint64_t n,F f) {
@@ -119,7 +146,6 @@ template<class F> void parallel_rows(uint64_t n,F f) {
 }
 }
 
-qx_pack::qx_pack() { first=routed_record(); }
 qx_pack::~qx_pack() {
     if (fd>=0) close(fd);
     if (direct>=0) close(direct);
@@ -136,7 +162,8 @@ qxp_plan qxp_layout(const qx_weights *set,qxp_variant variant) {
     plan.variant=variant;
     require(qx_weights_count(set)==qxp_tensors,"unexpected tensor count in the model set");
     for (unsigned l=0;l<qxp_layers;++l) for (unsigned i=0;i<3;++i) routed_tensor(set,l,i);
-    const uint64_t record_bytes=routed_record().bytes;
+    const qx_pack_record record=routed_record(down_base(variant));
+    const uint64_t record_bytes=record.bytes;
     uint64_t offset=align(qxp_alignment+uint64_t(qxp_layers)*qxp_experts*record_bytes);
     for (size_t i=0;i<qxp_tensors;++i) {
         const qx_tensor *t=qx_weights_at(set,i);
@@ -153,7 +180,7 @@ qxp_plan qxp_layout(const qx_weights *set,qxp_variant variant) {
                     strstr(t->name,"_exps.weight");
         if (routed) {
             item.kind=qxp_kind::routed;
-            stored=qx_k_tile_type(t->type);
+            stored=record.projection[strstr(t->name,"ffn_gate_")?0:strstr(t->name,"ffn_up_")?1:2].type;
             bytes=0;
         } else if (kernel_matrix(t)) {
             bool shared=strstr(t->name,"_shexp.")!=nullptr, head=!strcmp(t->name,"output.weight");
@@ -161,12 +188,16 @@ qxp_plan qxp_layout(const qx_weights *set,qxp_variant variant) {
             stored=QX_TYPE_Q8_0_TILED;
             // The 4.5-bit pack requantizes Q8_0 sources. The shared expert, Q4_0 sources and matrices with a
             // partial final panel keep their values.
-            if (variant==qxp_variant::dense_q4k && head) item.kind=qxp_kind::head, stored=QX_TYPE_Q5_K_HEAD;
-            else if (variant==qxp_variant::dense_q4k && !shared && stored==QX_TYPE_Q8_0_TILED &&
-                     t->dims[1]%32==0 && bytes==t->bytes)
-                item.kind=qxp_kind::q4k, stored=QX_TYPE_Q4_K_TILED;
+            if (variant==qxp_variant::dense && head) item.kind=qxp_kind::head, stored=QX_TYPE_Q5_K_HEAD;
+            else if (variant==qxp_variant::dense && !shared && stored==QX_TYPE_Q8_0_TILED &&
+                     t->dims[1]%32==0 && bytes==t->bytes) {
+                // Q3_K tiles stay 128-byte aligned for an even block count.
+                bool q3=q3_class(class_name(t->name)) && t->dims[0]%512==0;
+                item.kind=q3?qxp_kind::q3k:qxp_kind::q4k;
+                stored=q3?QX_TYPE_Q3_K_TILED:QX_TYPE_Q4_K_TILED;
+            }
             uint64_t blocks=rows_of(t)*(t->dims[0]/(stored==QX_TYPE_Q8_0_TILED?32:256));
-            bytes=blocks*(stored==QX_TYPE_Q8_0_TILED?34:stored==QX_TYPE_Q4_K_TILED?144:176);
+            bytes=blocks*(stored==QX_TYPE_Q8_0_TILED?34:stored==QX_TYPE_Q5_K_HEAD?176:qx_k_block_bytes(qx_k_tile_base(stored)));
         }
         item.entry.type=stored;
         item.entry.bytes=bytes;
@@ -182,7 +213,7 @@ qxp_plan qxp_layout(const qx_weights *set,qxp_variant variant) {
     h.routed_stride=record_bytes;
     h.table_offset=offset;
     h.file_bytes=offset+qxp_tensors*sizeof(qx_pack_entry);
-    snprintf(h.variant,sizeof(h.variant),"%s",variant==qxp_variant::lossless?"lossless":"dense-q4k");
+    snprintf(h.variant,sizeof(h.variant),"%s",variant==qxp_variant::lossless?"lossless":"dense-q3k");
     std::vector<unsigned char> data(sizeof(h)+qxp_tensors*sizeof(qx_pack_entry));
     memcpy(data.data(),&h,sizeof(h));
     for (size_t i=0;i<qxp_tensors;++i) memcpy(data.data()+sizeof(h)+i*sizeof(qx_pack_entry),&plan.items[i].entry,sizeof(qx_pack_entry));
@@ -190,15 +221,47 @@ qxp_plan qxp_layout(const qx_weights *set,qxp_variant variant) {
     return plan;
 }
 
-std::vector<unsigned char> qxp_encode_routed(const qx_weights *set,unsigned layer,unsigned expert) {
-    qx_pack_record r=routed_record();
+// Decode rows [first, first + count) of expert expert of t, quantize each 256-value block to GGUF type base
+// on the hardware threads, and add the error to errors. Returns the GGUF rows.
+static std::vector<unsigned char> requantize(const qx_weights *set,const qx_tensor *t,uint64_t expert,uint64_t first,
+                                             uint64_t count,unsigned base,qxp_error *errors) {
+    const uint64_t k=t->dims[0];
+    const unsigned block=base==13?176:qx_k_block_bytes(base);
+    std::vector<unsigned char> gguf(count*k/256*block);
+    double error=0,signal=0;
+    std::mutex lock;
+    parallel_rows(count,[&](uint64_t a,uint64_t n) {
+        std::vector<float> x(k),y(k);
+        double e=0,s=0;
+        for (uint64_t r=a;r<a+n;++r) {
+            require(!qx_weights_f32(set,t,expert,first+r,1,x.data(),k),"cannot decode a source row");
+            unsigned char *dst=gguf.data()+r*(k/256)*block;
+            for (uint64_t b=0;b<k/256;++b) quantize_block(base,&x[256*b],dst+b*block);
+            if (!errors) continue;
+            decode_blocks(base,dst,y.data(),k);
+            for (uint64_t i=0;i<k;++i) e+=double(y[i]-x[i])*(y[i]-x[i]), s+=double(x[i])*x[i];
+        }
+        std::lock_guard<std::mutex> g(lock);
+        error+=e; signal+=s;
+    });
+    if (errors) { errors->error+=error; errors->signal+=signal; }
+    return gguf;
+}
+
+std::vector<unsigned char> qxp_encode_routed(const qx_weights *set,qxp_variant variant,unsigned layer,unsigned expert,
+                                             qxp_error *errors) {
+    qx_pack_record r=routed_record(down_base(variant));
     std::vector<unsigned char> data(r.bytes);
     for (unsigned i=0;i<3;++i) {
         const auto &p=r.projection[i];
-        std::vector<unsigned char> rows(p.bytes);
-        require(!qx_weights_raw(set,routed_tensor(set,layer,i),uint64_t(expert)*p.bytes,rows.data(),p.bytes),
-                "cannot read expert source");
-        qx_k_tile_rows(qx_k_tile_base(p.type),p.rows,p.cols,data.data()+p.offset,rows.data(),1);
+        const qx_tensor *t=routed_tensor(set,layer,i);
+        const unsigned base=qx_k_tile_base(p.type);
+        std::vector<unsigned char> rows;
+        if (base==routed_source[i]) {
+            rows.resize(p.bytes);
+            require(!qx_weights_raw(set,t,uint64_t(expert)*p.bytes,rows.data(),p.bytes),"cannot read expert source");
+        } else rows=requantize(set,t,expert,0,p.rows,base,i==2?errors:nullptr);
+        qx_k_tile_rows(base,p.rows,p.cols,data.data()+p.offset,rows.data(),1);
     }
     return data;
 }
@@ -221,45 +284,10 @@ std::vector<unsigned char> qxp_encode(const qx_weights *set,const qxp_item &item
         return out;
     }
     // Lossy kinds: decode the Q8_0 values, quantize each row, then lay the rows out for the kernel.
-    const bool q4=item.kind==qxp_kind::q4k;
-    const unsigned block=q4?144:176;
-    std::vector<unsigned char> gguf(count*k/256*block);
-    double error=0,signal=0;
-    std::mutex lock;
-    parallel_rows(count,[&](uint64_t a,uint64_t n) {
-        std::vector<float> x(k),y(k);
-        double e=0,s=0;
-        for (uint64_t r=a;r<a+n;++r) {
-            require(!qx_weights_f32(set,t,0,first+r,1,x.data(),k),"cannot decode a source row");
-            unsigned char *dst=gguf.data()+r*(k/256)*block;
-            for (uint64_t b=0;b<k/256;++b) {
-                if (q4) qx_k_quant::q4_k(&x[256*b],dst+b*block);
-                else qx_k_quant::q5_k(&x[256*b],dst+b*block);
-            }
-            if (errors) {
-                for (uint64_t b=0;b<k/256;++b) {
-                    const unsigned char *q=dst+b*block;
-                    float d=qx_k_quant::half_float(uint16_t(q[0]|q[1]<<8)),m=qx_k_quant::half_float(uint16_t(q[2]|q[3]<<8));
-                    for (unsigned g=0;g<8;++g) {
-                        const unsigned char *sc=q+4;
-                        int sv=g<4?sc[g]&63:(sc[g+4]&15)|((sc[g-4]>>6)<<4), mv=g<4?sc[g+4]&63:(sc[g+4]>>4)|((sc[g]>>6)<<4);
-                        for (unsigned i=0;i<32;++i) {
-                            unsigned at=32*g+i, byte=at/64*32+at%32, shift=at%64>=32?4:0;
-                            int code=q4?(q[16+byte]>>shift)&15
-                                       :((q[48+byte]>>shift)&15)|(((q[16+at%32]>>(2*(at/64)+(at%64>=32)))&1)<<4);
-                            float v=d*sv*code-m*mv, w=x[256*b+at];
-                            e+=double(v-w)*(v-w); s+=double(w)*w;
-                        }
-                    }
-                }
-            }
-        }
-        std::lock_guard<std::mutex> g(lock);
-        error+=e; signal+=s;
-    });
-    if (errors) { errors->error+=error; errors->signal+=signal; }
-    if (q4) {
-        qx_k_tile_rows(12,count,k,out.data(),gguf.data(),1);
+    const unsigned base=item.kind==qxp_kind::q3k?11:item.kind==qxp_kind::q4k?12:13;
+    auto gguf=requantize(set,t,0,first,count,base,errors);
+    if (base!=13) {
+        qx_k_tile_rows(base,count,k,out.data(),gguf.data(),1);
         return out;
     }
     // The head: whole 1024-row windows from a window start.
@@ -283,7 +311,7 @@ template<class F> void each_step(const qxp_item &item,F f) {
     for (uint64_t first=0;first<rows;first+=step) f(first,std::min(step,rows-first));
 }
 qxp_error *class_error(qxp_plan &plan,const qxp_item &item) {
-    if (item.kind!=qxp_kind::q4k && item.kind!=qxp_kind::head) return nullptr;
+    if (item.kind!=qxp_kind::q3k && item.kind!=qxp_kind::q4k && item.kind!=qxp_kind::head) return nullptr;
     std::string name=class_name(item.source->name);
     for (auto &e:plan.errors) if (e.name==name) { ++e.tensors; return &e; }
     plan.errors.push_back({name,1,0,0});
@@ -295,7 +323,7 @@ void qxp_check(const qx_weights *set,const qx_pack *pack,const qxp_plan &plan) {
     require(!memcmp(&pack->header,&plan.header,sizeof(plan.header)),"pack header differs from the sources");
     std::vector<unsigned char> data;
     for (unsigned l=0;l<qxp_layers;++l) for (unsigned e=0;e<qxp_experts;++e) {
-        auto expected=qxp_encode_routed(set,l,e);
+        auto expected=qxp_encode_routed(set,plan.variant,l,e,nullptr);
         data.resize(expected.size());
         if (qx_pack_read(pack,l,e,data.data(),data.size()) || data!=expected) {
             char why[96];
@@ -328,8 +356,9 @@ void qxp_write(const qx_weights *set,qxp_variant variant,const char *path) {
     Temporary output(path);
     require(!ftruncate(output.fd,plan.header.file_bytes),"cannot size pack");
     write_all(output.fd,0,&plan.header,sizeof(plan.header));
+    qxp_error routed{"ffn_down_exps.weight",qxp_layers*qxp_experts,0,0};
     for (unsigned l=0;l<qxp_layers;++l) for (unsigned e=0;e<qxp_experts;++e) {
-        auto data=qxp_encode_routed(set,l,e);
+        auto data=qxp_encode_routed(set,variant,l,e,&routed);
         write_all(output.fd,plan.header.routed_offset+(uint64_t(l)*qxp_experts+e)*plan.header.routed_stride,data.data(),data.size());
     }
     for (auto &item:plan.items) {
@@ -344,6 +373,7 @@ void qxp_write(const qx_weights *set,qxp_variant variant,const char *path) {
     for (size_t i=0;i<qxp_tensors;++i)
         write_all(output.fd,plan.header.table_offset+i*sizeof(qx_pack_entry),&plan.items[i].entry,sizeof(qx_pack_entry));
     require(!fsync(output.fd),"cannot sync pack");
+    if (routed.signal) plan.errors.push_back(routed);
     for (auto &e:plan.errors)
         printf("quant_error class=%s tensors=%u rel_l2=%.6f\n",e.name.c_str(),e.tensors,std::sqrt(e.error/e.signal));
     // Verify at build: open the written file as the runtime does, then compare it with the sources.
@@ -383,16 +413,25 @@ int qx_pack_open(const char *path,qx_pack **out,char *error,size_t capacity) {
         uint8_t record[32];
         picosha2::hash256(data.begin(),data.end(),record,record+32);
         require(!memcmp(record,h.record,sizeof(record)),"pack integrity record mismatch");
+        const auto *entries=reinterpret_cast<const qx_pack_entry *>(data.data()+sizeof(h));
+        uint32_t down=0;
+        for (size_t i=0;i<h.tensors;++i)
+            if (!strncmp(entries[i].name,"blk.0.ffn_down_exps.weight",sizeof(entries[i].name))) down=qx_k_tile_base(entries[i].type);
+        pack->first=routed_record(down);
         pack->routed_offset=h.routed_offset;
         require(h.routed_stride==pack->first.bytes && h.routed_offset%qxp_alignment==0 &&
                 h.routed_offset>=sizeof(h) && h.routed_offset+uint64_t(qxp_layers)*qxp_experts*h.routed_stride<=h.table_offset,
                 "invalid routed records");
         std::vector<qx_tensor> table(h.tensors);
-        const auto *entries=reinterpret_cast<const qx_pack_entry *>(data.data()+sizeof(h));
         for (size_t i=0;i<h.tensors;++i) {
             const auto &e=entries[i];
             require(memchr(e.name,0,sizeof(e.name)) && (!e.bytes || (e.offset>=h.routed_offset+uint64_t(qxp_layers)*qxp_experts*h.routed_stride &&
                     e.offset<=h.table_offset && e.bytes<=h.table_offset-e.offset)),"invalid pack tensor extent");
+            // Every routed tensor has the tiled type of its record projection.
+            unsigned layer=0;
+            bool routed=e.rank==3 && sscanf(e.name,"blk.%u.",&layer)==1 && layer<qxp_layers && strstr(e.name,"_exps.weight");
+            require(!routed || e.type==pack->first.projection[strstr(e.name,"ffn_gate_")?0:strstr(e.name,"ffn_up_")?1:2].type,
+                    "invalid routed records");
             table[i]=qx_tensor{e.name,e.type,e.rank,{e.dims[0],e.dims[1],e.dims[2],e.dims[3]},e.offset,e.bytes,0,i};
         }
         if (qx_weights_open_table(path,table.data(),table.size(),&pack->weights,error,capacity)) return -1;

@@ -63,23 +63,97 @@ static inline __attribute__((always_inline)) void k_tile_block(HVX_Vector d, HVX
     }
 }
 
-/* Project m rows (1 to QX_INT_MAX_ROWS) through n tiled rows (a multiple of 32) of Q2_K (base 10) or Q4_K (base 12).
+/* Q3_K: the signed scales of the two 16-value halves of group G as halfwords (half 0 low), from the three
+   scale vectors (the 12 packed bytes of each row). Scale i takes its low nibble from byte i%8 (high nibble for
+   i >= 8) and its top bits from byte 8+i%4, bits 2(i/4). minimum gets -4 times each scale. */
+static inline __attribute__((always_inline)) HVX_Vector k_tile_q3_scales(HVX_Vector w0, HVX_Vector w1, HVX_Vector w2,
+                                                                         unsigned G, HVX_Vector *minimum) {
+    HVX_Vector t = Q6_Vuw_vlsr_VuwR((G/2)%2 ? w1 : w0, 16*(G%2) + 4*(G/4)), u = Q6_Vuw_vlsr_VuwR(w2, 16*(G%2) + 2*(G/2));
+    HVX_Vector low = Q6_V_vor_VV(Q6_V_vand_VV(t, Q6_V_vsplat_R(0x0000000f)), Q6_V_vand_VV(Q6_Vw_vasl_VwR(t, 8), Q6_V_vsplat_R(0x000f0000)));
+    HVX_Vector high = Q6_V_vor_VV(Q6_V_vand_VV(Q6_Vw_vasl_VwR(u, 4), Q6_V_vsplat_R(0x00000030)),
+                                  Q6_V_vand_VV(Q6_Vw_vasl_VwR(u, 12), Q6_V_vsplat_R(0x00300000)));
+    HVX_Vector stored = Q6_V_vor_VV(low, high);
+    *minimum = Q6_Vh_vsub_VhVh(Q6_V_vsplat_R(0x00800080), Q6_Vh_vasl_VhR(stored, 2));
+    return Q6_Vh_vsub_VhVh(stored, Q6_V_vsplat_R(0x00200020));
+}
+
+/* Q3_K group G for m rows: acc gets unit * (s0*dot0 + s1*dot1 - 4*(s0*sum0 + s1*sum1)) for the 32 tile rows,
+   with codes 0 to 7 (code - 4 is the value). int32 bound for one block: 8 groups of
+   (2*16*7*127*32 + 2*4*32*16*127) * QX_INT_UNIT < 2^27. */
+static inline __attribute__((always_inline)) void k_tile_q3_group(const HVX_Vector *codes, HVX_Vector scale, HVX_Vector minimum,
+                                                                  const qx_int_row *rows, unsigned m, unsigned G, HVX_Vector *acc) {
+#pragma clang loop unroll(full)
+    for (unsigned j = 0; j < m; ++j) {
+        const qx_int_row *row = rows + j;
+        const int32_t *pair = (const int32_t *)__builtin_assume_aligned(row->uhalf[G], 8);
+        HVX_Vector a = Q6_Vw_vrmpy_VubRb(codes[0], qx_int_word(row, G, 0, 0)), b = Q6_Vw_vrmpy_VubRb(codes[4], qx_int_word(row, G, 4, 0));
+#pragma clang loop unroll(full)
+        for (unsigned v = 1; v < 4; ++v) {
+            a = Q6_Vw_vrmpyacc_VwVubRb(a, codes[v], qx_int_word(row, G, v, 0));
+            b = Q6_Vw_vrmpyacc_VwVubRb(b, codes[4+v], qx_int_word(row, G, 4+v, 0));
+        }
+        HVX_Vector part = Q6_Vw_vmpyieacc_VwVwVh(Q6_Vw_vmpyio_VwVh(b, scale), a, scale);
+        acc[j] = Q6_Vw_vdmpyacc_VwVhRh_sat(Q6_Vw_vmpyiacc_VwVwRb(acc[j], part, pair[0]), minimum, pair[1]);
+        if (j%2 && j+1 < m) __asm__ volatile("" ::: "memory");
+    }
+}
+
+/* Project m rows (1 to QX_INT_MAX_ROWS) through n tiled rows (a multiple of 32) of Q2_K (base 10), Q3_K (11) or Q4_K (12).
    Row j writes out[j*stride] to out[j*stride+n-1]. Each code vector is decoded once for all rows.
    Each block takes d*acc - dmin*low in float, times the activation scale of the block. */
 static inline __attribute__((always_inline)) void k_tile_matmul_rows(unsigned base, int aligned, unsigned n, unsigned k,
                                 const uint8_t *tile, const qx_int_row *rows, unsigned m, float *out, size_t stride) {
-    const int q2 = base == 10;
-    const size_t tile_bytes = q2 ? QX_Q2_K_TILE_BYTES : QX_Q4_K_TILE_BYTES, panel_bytes = k/256*tile_bytes;
+    const int q2 = base == 10, q3 = base == 11;
+    const size_t tile_bytes = q2 ? QX_Q2_K_TILE_BYTES : q3 ? QX_Q3_K_TILE_BYTES : QX_Q4_K_TILE_BYTES;
+    const size_t d_bytes = q3 ? k/256*64 : 0, panel_bytes = k/256*tile_bytes + d_bytes;
     const HVX_Vector two_bits = Q6_V_vsplat_R(0x03030303), nibble = Q6_V_vsplat_R(0x0f0f0f0f);
     const HVX_Vector high = Q6_V_vsplat_R(0x000f0000);
     for (unsigned first = 0; first < n; first += 32) {
         if (first+32 < n) qx_int_fetch(tile + panel_bytes, panel_bytes);
         HVX_Vector total[QX_INT_MAX_ROWS], acc[QX_INT_MAX_ROWS], low[QX_INT_MAX_ROWS], codes[8];
         for (unsigned j = 0; j < m; ++j) total[j] = Q6_V_vzero();
+        /* Q3_K: the d values of the panel come first. */
+        const uint8_t *d_values = tile;
+        tile += d_bytes;
         for (unsigned b = 0; b < k/256; ++b, tile += tile_bytes) {
             for (unsigned j = 0; j < m; ++j) acc[j] = low[j] = Q6_V_vzero();
             /* Rolled loops over the code vectors, each loaded once: the unrolled block spilled vectors at one row.
                The shifts are by register. */
+            if (q3) {
+                const uint8_t *scales = tile, *low_bits = tile + QX_Q3_K_TILE_LOW, *high_bits = tile + QX_Q3_K_TILE_HIGH;
+                HVX_Vector w0 = qx_int_load_at(scales, aligned), w1 = qx_int_load_at(scales + 128, aligned);
+                HVX_Vector w2 = qx_int_load_at(scales + 256, aligned);
+                /* Low-bit vector v of groups 4c to 4c+3 holds four 2-bit codes in each byte. Bit G of a high-bit byte
+                   goes to bit 2 of the code of group G. */
+                /* The scales of all groups first, so that their constants leave the registers before the codes. */
+                HVX_Vector scale[8], minimum[8];
+#pragma clang loop unroll(full)
+                for (unsigned G = 0; G < 8; ++G) scale[G] = k_tile_q3_scales(w0, w1, w2, G, minimum + G);
+#pragma clang loop unroll(disable) pipeline(disable)
+                for (unsigned c = 0; c < 2; ++c) {
+#pragma clang loop unroll(full)
+                    for (unsigned i = 0; i < 4; ++i) {
+                        const unsigned G = 4*c+i;
+#pragma clang loop unroll(full)
+                        for (unsigned v = 0; v < 8; ++v) {
+                            HVX_Vector bytes = qx_int_load_at(low_bits + 128*(8*c+v), aligned);
+                            /* A byte predicate on bit G adds 4 without a second shift. */
+                            codes[v] = Q6_V_vandor_VQR(Q6_V_vand_VV(i ? Q6_Vuw_vlsr_VuwR(bytes, 2*i) : bytes, two_bits),
+                                                       Q6_Q_vand_VR(qx_int_load_at(high_bits + 128*v, aligned), 0x01010101u << G),
+                                                       0x04040404);
+                        }
+                        k_tile_q3_group(codes, scale[G], minimum[G], rows, m, 8*b+G, acc);
+                    }
+                }
+                HVX_Vector halves;
+                memcpy(&halves, d_values + 64*b, sizeof(halves));
+                HVX_Vector d = Q6_V_lo_W(Q6_Wsf_vcvt_Vhf(Q6_Vh_vshuff_Vh(halves)));
+#pragma clang loop unroll(full)
+                for (unsigned j = 0; j < m; ++j)
+                    total[j] = Q6_Vsf_vadd_VsfVsf(total[j], Q6_Vsf_vmpy_VsfVsf(Q6_Vsf_vmpy_VsfVsf(d, Q6_Vsf_equals_Vw(acc[j])),
+                                                                               qx_int_splat(rows[j].scale[b])));
+                continue;
+            }
             if (q2) {
                 /* Code vector v of groups 4c to 4c+3 holds the four 2-bit codes of each byte. */
                 const uint8_t *scales = tile + QX_Q2_K_TILE_SCALES, *code = tile + QX_Q2_K_TILE_CODES;
@@ -141,13 +215,19 @@ static inline __attribute__((always_inline)) void k_tile_matmul_rows(unsigned ba
    The pack aligns each tile to 128 bytes, and a copy to VTCM keeps that alignment. Other tiles take unaligned loads. */
 static inline void k_tile_matmul(unsigned base, unsigned n, unsigned k, const uint8_t *tile,
                                  const qx_int_row *rows, unsigned m, float *out, size_t stride) {
-    int aligned = !((uintptr_t)tile & 127);
+    /* Q3_K tiles follow the d values of the panel. A panel of an odd block count leaves every second panel unaligned. */
+    const size_t d_bytes = base == 11 ? k/256*64 : 0;
+    int aligned = !((uintptr_t)(tile + d_bytes) & 127) && (n <= 32 || !(d_bytes%128));
 #define K_TILE_Q2(M) (aligned ? k_tile_matmul_rows(10, 1, n, k, tile, rows, M, out, stride) \
                               : k_tile_matmul_rows(10, 0, n, k, tile, rows, M, out, stride))
 #define K_TILE_Q4(M) (aligned ? k_tile_matmul_rows(12, 1, n, k, tile, rows, M, out, stride) \
                               : k_tile_matmul_rows(12, 0, n, k, tile, rows, M, out, stride))
+#define K_TILE_Q3(M) (aligned ? k_tile_matmul_rows(11, 1, n, k, tile, rows, M, out, stride) \
+                              : k_tile_matmul_rows(11, 0, n, k, tile, rows, M, out, stride))
     if (base == 10) QX_INT_ROWS(m, K_TILE_Q2);
+    else if (base == 11) QX_INT_ROWS(m, K_TILE_Q3);
     else QX_INT_ROWS(m, K_TILE_Q4);
+#undef K_TILE_Q3
 #undef K_TILE_Q2
 #undef K_TILE_Q4
 }

@@ -12,7 +12,7 @@ int main(int argc,char **argv) {
     bool build=!strcmp(verb,"build"), check=!strcmp(verb,"check");
     if (!build && !check) {
         fputs("Usage: qx-pack build|check SHARD1 SHARD2 SHARD3 MTP PACK\n"
-              "  build      device pack: Q8_0 matrices as Q4_K tiles and a Q5_K head\n"
+              "  build      device pack: Q8_0 matrices as Q3_K and Q4_K tiles, routed down as Q3_K tiles, a Q5_K head\n"
               "  check      compare a pack with a fresh conversion of the sources\n",stderr);
         return 2;
     }
@@ -33,10 +33,10 @@ int main(int argc,char **argv) {
             qx_pack *opened=nullptr;
             if (qx_pack_open(path,&opened,error,sizeof(error))) throw std::runtime_error(error);
             std::unique_ptr<qx_pack,decltype(&qx_pack_close)> pack(opened,qx_pack_close);
-            auto variant=!strcmp(qx_pack_variant(opened),"dense-q4k")?qxp_variant::dense_q4k:qxp_variant::lossless;
+            auto variant=!strcmp(qx_pack_variant(opened),"lossless")?qxp_variant::lossless:qxp_variant::dense;
             qxp_check(raw,opened,qxp_layout(raw,variant));
             puts("PASS every pack byte matches a fresh conversion of the verified sources");
-        } else qxp_write(raw,qxp_variant::dense_q4k,path);
+        } else qxp_write(raw,qxp_variant::dense,path);
     } catch (const std::exception &e) {
         fprintf(stderr,"%s\n",e.what());
         return 1;

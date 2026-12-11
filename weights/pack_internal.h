@@ -14,15 +14,15 @@ struct qx_pack {
     int direct = -1; // O_DIRECT descriptor for aligned routed reads, or -1.
     qx_weights *weights = nullptr;
     qx_pack_header header{};
-    qx_pack();
+    qx_pack() = default;
     qx_pack(const qx_pack &) = delete;
     ~qx_pack();
     qx_pack_record record(unsigned layer, unsigned expert) const;
 };
 
 /* How the converter stores one tensor. */
-enum class qxp_kind { routed, raw, panel, q4k, head };
-enum class qxp_variant { lossless, dense_q4k };
+enum class qxp_kind { routed, raw, panel, q3k, q4k, head };
+enum class qxp_variant { lossless, dense };
 struct qxp_item {
     const qx_tensor *source;
     qxp_kind kind;
@@ -46,8 +46,9 @@ qxp_plan qxp_layout(const qx_weights *set, qxp_variant variant);
 /* The stored bytes of rows [first, first + count) of an item (rows count dims[0] values). Lossy kinds add to errors. */
 std::vector<unsigned char> qxp_encode(const qx_weights *set, const qxp_item &item, uint64_t first, uint64_t count,
                                       qxp_error *errors);
-/* Routed record (layer, expert) as tiles. */
-std::vector<unsigned char> qxp_encode_routed(const qx_weights *set, unsigned layer, unsigned expert);
+/* Routed record (layer, expert) as tiles. The dense variant requantizes the down projection and adds its error to errors. */
+std::vector<unsigned char> qxp_encode_routed(const qx_weights *set, qxp_variant variant, unsigned layer, unsigned expert,
+                                             qxp_error *errors);
 /* Write the pack without source verification, then compare it with the sources. Throws on failure and
    publishes nothing. */
 void qxp_write(const qx_weights *set, qxp_variant variant, const char *path);

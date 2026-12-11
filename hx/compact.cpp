@@ -162,7 +162,7 @@ extern "C" void qx_int_rows_matmul(unsigned type,unsigned n,unsigned k,const uin
 }
 #endif
 
-/* One to QX_INT_MAX_ROWS rows of Q2_K, Q4_K, Q5_K, Q6_K, IQ2_XXS or IQ2_S, or of tiled Q2_K or Q4_K, take the integer
+/* One to QX_INT_MAX_ROWS rows of Q2_K, Q4_K, Q5_K, Q6_K, IQ2_XXS or IQ2_S, or of tiled Q2_K, Q3_K or Q4_K, take the integer
    HVX path, and F32 or BF16 rows take float32 HVX dot products. The output is not bit-equal to the HMX path.
    A non-finite row (integer path only) or a failed allocation leaves all rows to the HMX path.
    Only the integer path reads tiled types. Returns nonzero when it wrote y or set *rc. */

@@ -102,7 +102,7 @@ adb -t "$ANDROID_TRANSPORT_ID" push build/android-full/qx-run build/android-full
     tokenizer/assets/tiktoken.model "$adir/"
 adb -t "$ANDROID_TRANSPORT_ID" shell 'cd /data/local/tmp/qwen4-hexagon-runtime && chmod 700 qx-run qx-pack &&
     w=/data/local/tmp/qwen4-hexagon-weights && s="$w/Qwen4-35B-A3B-Q2_K" &&
-    pack="$w/Qwen4-35B-A3B-device-v4.qxpack" &&
+    pack="$w/Qwen4-35B-A3B-device-v5-q3k.qxpack" &&
     ./qx-pack build $s-00001-of-00003.gguf $s-00002-of-00003.gguf $s-00003-of-00003.gguf $w/mtp-Qwen4-35B-A3B-Q4_0.gguf $pack &&
     ADSP_LIBRARY_PATH=$PWD ./qx-run generate $pack tiktoken.model 4096 32 8 "The capital of France is"'
 ```
