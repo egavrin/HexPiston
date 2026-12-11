@@ -22,7 +22,7 @@ enum { N=48, K=512, INPUTS=INT_INPUTS, XXS_BYTES=N*(K/256)*66, S_BYTES=N*(K/256)
 typedef struct {
     uint8_t xxs[XXS_BYTES], s[S_BYTES];
     uint16_t input[INPUTS*K];
-    float expected[2][INPUTS*N];
+    float expected[2][INPUTS*N],quantized[2][INPUTS*N];
 } fixture;
 
 static fixture f;
@@ -47,6 +47,7 @@ static void generate(void) {
             else qz_decode_iq2_xxs(block,weights+r*K+256*b,256);
         }
         int_reference(weights,N,K,f.input,f.expected[t]);
+        int_quantized_reference(weights,N,K,f.input,f.quantized[t]);
     }
 }
 #endif
@@ -76,7 +77,10 @@ int main(int argc,char **argv) {
     for (unsigned t=0;t<2;++t) {
         memset(actual,0,sizeof(actual));
         iq2_int_matmul(types[t],N,K,t?f.s:f.xxs,rows,INPUTS,actual,N);
-        for (unsigned n=0;n<INPUTS;++n) failures+=int_failed("iq2_int",types[t],n,actual+n*N,f.expected[t]+n*N,N);
+        for (unsigned n=0;n<INPUTS;++n) {
+            failures+=int_failed("iq2_int",types[t],n,actual+n*N,f.expected[t]+n*N,N);
+            failures+=int_exact_failed("iq2_int",types[t],n,actual+n*N,f.quantized[t]+n*N,N);
+        }
     }
     hexagon_sim_init_timer();
     for (unsigned t=0;t<2;++t) {

@@ -19,7 +19,7 @@ enum { N=64, TAIL=4, Q8_N=N+TAIL, K=512, INPUTS=INT_INPUTS, Q8_BYTES=Q8_N*(K/32)
 typedef struct {
     uint8_t q8[Q8_BYTES], iq4[IQ4_BYTES];
     uint16_t input[INPUTS*K];
-    float expected_q8[INPUTS*Q8_N], expected_iq4[INPUTS*N];
+    float expected_q8[INPUTS*Q8_N], expected_iq4[INPUTS*N], quantized_q8[INPUTS*Q8_N], quantized_iq4[INPUTS*N];
 } fixture;
 
 static fixture f;
@@ -49,6 +49,7 @@ static void generate(void) {
     for (unsigned p=0;p<Q8_N;p+=32)
         qx_dense_reorder_panel(8,Q8_N-p<32?Q8_N-p:32,K,raw+p*(K/32)*34,f.q8+p*(K/32)*34,0);
     int_reference(weights,Q8_N,K,f.input,f.expected_q8);
+    int_quantized_reference(weights,Q8_N,K,f.input,f.quantized_q8);
     /* IQ4_XS: scale, eight 6-bit group multipliers and 256 table codes for each block. */
     for (unsigned r=0;r<N;++r) for (unsigned b=0;b<K/256;++b) {
         uint8_t *block=raw+(r*(K/256)+b)*136;
@@ -60,6 +61,7 @@ static void generate(void) {
     for (unsigned p=0;p<N;p+=32)
         qx_dense_reorder_panel(23,32,K,raw+p*(K/256)*136,f.iq4+p*(K/256)*136,0);
     int_reference(weights,N,K,f.input,f.expected_iq4);
+    int_quantized_reference(weights,N,K,f.input,f.quantized_iq4);
 }
 #endif
 
@@ -84,8 +86,24 @@ int main(int argc,char **argv) {
         unsigned n_out=t?N:Q8_N;
         dense_int_matmul(types[t],N,K,t?f.iq4:f.q8,rows,INPUTS,actual,n_out);
         if (!t) dense_int_tail(TAIL,K,f.q8+N*(K/32)*34,f.input,INPUTS,actual+N,Q8_N);
-        for (unsigned n=0;n<INPUTS;++n)
+        /* The tail rows take the FP16 input, so the quantized check covers the first N rows. */
+        for (unsigned n=0;n<INPUTS;++n) {
             failures+=int_failed("dense_int",types[t],n,actual+n*n_out,(t?f.expected_iq4:f.expected_q8)+n*n_out,n_out);
+            failures+=int_exact_failed("dense_int",types[t],n,actual+n*n_out,(t?f.quantized_iq4:f.quantized_q8)+n*n_out,N);
+        }
+    }
+    /* Each row count gives the values of its rows in the six-row call. Q8_0 groups alternate in alignment, so
+       the kernel takes unaligned loads. */
+    for (unsigned t=0;t<2;++t) {
+        unsigned n_out=t?N:Q8_N,same=1;
+        static float six[INPUTS*Q8_N],part[INPUTS*Q8_N];
+        dense_int_matmul(types[t],N,K,t?f.iq4:f.q8,rows,INPUTS,six,n_out);
+        for (unsigned m=1;m<INPUTS;++m) {
+            dense_int_matmul(types[t],N,K,t?f.iq4:f.q8,rows,m,part,n_out);
+            for (unsigned j=0;j<m;++j) same&=!memcmp(part+j*n_out,six+j*n_out,N*sizeof(float));
+        }
+        printf("dense_int type=%u rows_1_to_5_equal_six=%u\n",types[t],same);
+        failures+=!same;
     }
     /* Counts cover one weight pass for m rows. */
     hexagon_sim_init_timer();

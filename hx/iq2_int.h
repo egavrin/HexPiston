@@ -2,18 +2,16 @@
 #define QX_IQ2_INT_H
 #include "int_row.h"
 
-/* One activation row in natural order. Lane w of vector v carries the pass scales of group 4v+w/8. */
+/* One activation row in natural order. Lane w of vector v carries the step of group 4v+w/8. */
 typedef struct {
-    int8_t q[QX_INT_ROW_K/128][2][128];
-    float scale[QX_INT_ROW_K/128][2][32];
+    int8_t q[QX_INT_ROW_K/128][128];
+    float scale[QX_INT_ROW_K/128][32];
 } __attribute__((aligned(128))) qx_iq2_int_row;
 
 static inline void qx_iq2_int_prepare(const qx_int_row *row, unsigned k, qx_iq2_int_row *out) {
     for (unsigned v = 0; v < k/128; ++v) {
-        for (unsigned pass = 0; pass < 2; ++pass) {
-            memcpy(out->q[v][pass], row->q[pass] + 32*v, 128);
-            for (unsigned w = 0; w < 32; ++w) out->scale[v][pass][w] = row->scale[pass][4*v + w/8];
-        }
+        memcpy(out->q[v], row->q + 32*v, 128);
+        for (unsigned w = 0; w < 32; ++w) out->scale[v][w] = row->scale[v/2]*(float)qx_int_unit(row, 4*v + w/8);
     }
 }
 
@@ -89,11 +87,8 @@ static inline __attribute__((always_inline)) void iq2_int_matmul_rows(unsigned t
                 HVX_Vector sum = total[j];
                 for (unsigned h = 0; h < 2; ++h) {
                     unsigned v = 2*b + h;
-                    HVX_Vector dot = Q6_Vw_vrmpy_VbVb(weights[h], *(const HVX_Vector *)row->q[v][0]);
-                    HVX_Vector fine = Q6_Vw_vrmpy_VbVb(weights[h], *(const HVX_Vector *)row->q[v][1]);
-                    HVX_Vector value = Q6_Vsf_vadd_VsfVsf(
-                        Q6_Vsf_vmpy_VsfVsf(Q6_Vsf_equals_Vw(dot), *(const HVX_Vector *)row->scale[v][0]),
-                        Q6_Vsf_vmpy_VsfVsf(Q6_Vsf_equals_Vw(fine), *(const HVX_Vector *)row->scale[v][1]));
+                    HVX_Vector dot = Q6_Vw_vrmpy_VbVb(weights[h], *(const HVX_Vector *)row->q[v]);
+                    HVX_Vector value = Q6_Vsf_vmpy_VsfVsf(Q6_Vsf_equals_Vw(dot), *(const HVX_Vector *)row->scale[v]);
                     sum = Q6_Vsf_vadd_VsfVsf(sum, Q6_Vsf_vmpy_VsfVsf(factor[h], value));
                 }
                 total[j] = sum;

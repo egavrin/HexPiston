@@ -9,9 +9,10 @@ enum { QX_K_INT_BLOCKS = QX_INT_ROW_K/256 };
    For Q6_K, half 0 holds groups 0, 1, 4 and 5 (the low nibbles) and half 1 holds groups 2, 3, 6 and 7.
    For Q2_K, half 0 holds groups 0, 4, 1 and 5 (code bit pairs 0 and 1) and half 1 holds groups 2, 6, 3 and 7. */
 typedef struct {
-    int8_t q[QX_K_INT_BLOCKS][2][2][128];
-    float scale[QX_K_INT_BLOCKS][2][2][32];
-    /* Lanes 0 to 7 hold the group sums. The other lanes are zero.
+    int8_t q[QX_K_INT_BLOCKS][2][128];
+    /* The step of each lane: the block scale times the unit of its group. */
+    float scale[QX_K_INT_BLOCKS][2][32];
+    /* Lanes 0 to 7 hold the group sums of the quantized values. The other lanes are zero.
        For Q2_K, lanes 0 to 15 hold the sums of the 16-value groups. */
     float sum[QX_K_INT_BLOCKS][32];
 } __attribute__((aligned(128))) qx_k_int_row;
@@ -20,16 +21,15 @@ static inline void qx_k_int_prepare(unsigned type, const qx_int_row *row, unsign
     memset(out->sum, 0, sizeof(out->sum));
     for (unsigned b = 0; b < k/256; ++b) {
         for (unsigned g = 0; g < 8; ++g) {
-            unsigned h = type == 14 || type == 10 ? g/2%2 : g&1;
+            unsigned G = 8*b+g, h = type == 14 || type == 10 ? g/2%2 : g&1;
             unsigned slot = type == 14 ? 2*(g/4)+g%2 : type == 10 ? 2*(g%2)+g/4 : g/2;
-            if (type != 10) out->sum[b][g] = row->sum[8*b+g];
-            for (unsigned pass = 0; pass < 2; ++pass) {
-                const int8_t *q = (const int8_t *)(row->q[pass] + 8*(8*b+g));
-                for (unsigned i = 0; type == 10 && i < 32; ++i)
-                    out->sum[b][2*g+i/16] += row->scale[pass][8*b+g]*(float)q[i];
-                memcpy(out->q[b][h][pass] + 32*slot, row->q[pass] + 8*(8*b+g), 32);
-                for (unsigned w = 0; w < 8; ++w) out->scale[b][h][pass][8*slot+w] = row->scale[pass][8*b+g];
-            }
+            /* usum and uhalf hold u times the code sums as halfwords. */
+            if (type == 10) {
+                out->sum[b][2*g] = row->scale[b]*(float)(int16_t)row->uhalf[G][1];
+                out->sum[b][2*g+1] = row->scale[b]*(float)(int16_t)(row->uhalf[G][1] >> 16);
+            } else out->sum[b][g] = row->scale[b]*(float)(int16_t)row->usum[G][1];
+            memcpy(out->q[b][h] + 32*slot, row->q + 8*G, 32);
+            for (unsigned w = 0; w < 8; ++w) out->scale[b][h][8*slot+w] = row->scale[b]*(float)qx_int_unit(row, G);
         }
     }
 }
@@ -153,13 +153,10 @@ static inline __attribute__((always_inline)) void k_int_matmul_rows(unsigned typ
                 HVX_Vector sum = Q6_Vsf_vmpy_VsfVsf(minimum, *(const HVX_Vector *)row->sum[b]);
                 sum = Q6_Vsf_vsub_VsfVsf(Q6_V_vzero(), sum);
                 for (unsigned h = 0; h < 2; ++h) {
-                    HVX_Vector q0 = *(const HVX_Vector *)row->q[b][h][0], q1 = *(const HVX_Vector *)row->q[b][h][1];
+                    HVX_Vector q = *(const HVX_Vector *)row->q[b][h];
                     /* Q6_K codes are signed. */
-                    HVX_Vector dot = type == 14 ? Q6_Vw_vrmpy_VbVb(codes[h], q0) : Q6_Vw_vrmpy_VubVb(codes[h], q0);
-                    HVX_Vector fine = type == 14 ? Q6_Vw_vrmpy_VbVb(codes[h], q1) : Q6_Vw_vrmpy_VubVb(codes[h], q1);
-                    HVX_Vector value = Q6_Vsf_vadd_VsfVsf(
-                        Q6_Vsf_vmpy_VsfVsf(Q6_Vsf_equals_Vw(dot), *(const HVX_Vector *)row->scale[b][h][0]),
-                        Q6_Vsf_vmpy_VsfVsf(Q6_Vsf_equals_Vw(fine), *(const HVX_Vector *)row->scale[b][h][1]));
+                    HVX_Vector dot = type == 14 ? Q6_Vw_vrmpy_VbVb(codes[h], q) : Q6_Vw_vrmpy_VubVb(codes[h], q);
+                    HVX_Vector value = Q6_Vsf_vmpy_VsfVsf(Q6_Vsf_equals_Vw(dot), *(const HVX_Vector *)row->scale[b][h]);
                     sum = Q6_Vsf_vadd_VsfVsf(sum, Q6_Vsf_vmpy_VsfVsf(factor[h], value));
                 }
                 total[j] = Q6_Vsf_vadd_VsfVsf(total[j], sum);

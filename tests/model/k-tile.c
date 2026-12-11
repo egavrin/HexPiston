@@ -19,7 +19,7 @@ enum { N=64, K=512, INPUTS=INT_INPUTS, TYPES=2, Q2_BYTES=N*(K/256)*84, Q4_BYTES=
 typedef struct {
     uint8_t q2[Q2_BYTES], q4[Q4_BYTES], tiled2[Q2_BYTES], tiled4[Q4_BYTES];
     uint16_t input[INPUTS*K];
-    float expected[TYPES][INPUTS*N];
+    float expected[TYPES][INPUTS*N],quantized[TYPES][INPUTS*N];
 } fixture;
 
 static fixture f;
@@ -48,6 +48,7 @@ static void generate(void) {
         }
         qx_k_tile_rows(types[t],N,K,t?f.tiled4:f.tiled2,raw,1);
         int_reference(weights,N,K,f.input,f.expected[t]);
+        int_quantized_reference(weights,N,K,f.input,f.quantized[t]);
     }
 }
 #endif
@@ -75,12 +76,27 @@ int main(int argc,char **argv) {
     for (unsigned t=0;t<TYPES;++t) {
         memset(actual,0,sizeof(actual));
         k_tile_matmul(types[t],N,K,t?f.tiled4:f.tiled2,rows,INPUTS,actual,N);
-        for (unsigned n=0;n<INPUTS;++n) failures+=int_failed("k_tile",types[t],n,actual+n*N,f.expected[t]+n*N,N);
-        /* One row alone gives the same values as row 0 of the six-row call. */
-        static float single_row[N];
-        k_tile_matmul(types[t],N,K,t?f.tiled4:f.tiled2,rows,1,single_row,N);
-        unsigned same=!memcmp(single_row,actual,sizeof(single_row));
-        printf("k_tile type=%u one_row_equals_row0_of_six=%u\n",types[t],same);
+        for (unsigned n=0;n<INPUTS;++n) {
+            failures+=int_failed("k_tile",types[t],n,actual+n*N,f.expected[t]+n*N,N);
+            failures+=int_exact_failed("k_tile",types[t],n,actual+n*N,f.quantized[t]+n*N,N);
+        }
+        /* Each row count, on a 128-byte aligned copy and on a copy one byte past alignment, gives the values
+           of its rows in the six-row call. The pack aligns tiles, so the device takes the aligned path. */
+        size_t bytes=t?Q4_BYTES:Q2_BYTES;
+        uint8_t *copy=memalign(128,bytes+128);
+        static float part[INPUTS*N];
+        unsigned same=1;
+        if (!copy) return 1;
+        for (unsigned skew=0;skew<2;++skew) {
+            memcpy(copy+skew,t?f.tiled4:f.tiled2,bytes);
+            for (unsigned m=1;m<=INPUTS;++m) {
+                k_tile_matmul(types[t],N,K,copy+skew,rows,m,part,N);
+                same&=!memcmp(part,actual,m*N*sizeof(float));
+            }
+        }
+        free(copy);
+        printf("k_tile type=%u fixture_skew=%u rows_1_to_6_aligned_and_skewed_equal_six=%u\n",types[t],
+               (unsigned)((uintptr_t)(t?f.tiled4:f.tiled2)&127),same);
         failures+=!same;
     }
     hexagon_sim_init_timer();

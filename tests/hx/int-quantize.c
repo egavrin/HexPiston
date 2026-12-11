@@ -25,13 +25,12 @@ static void check(const uint16_t *in, unsigned k, const char *name) {
     int a = qx_int_quantize(in, k, &actual), e = qx_int_quantize_scalar(in, k, &expected);
     int same = a == e;
     if (same && !e) {
-        for (unsigned p = 0; p < 2; ++p) {
-            same &= !memcmp(actual.q[p], expected.q[p], k);
-            same &= !memcmp(actual.scale[p], expected.scale[p], k/32*4);
-            same &= !memcmp(actual.bias[p], expected.bias[p], k/32*4);
-        }
-        same &= !memcmp(actual.sum, expected.sum, k/32*4);
-        same &= !memcmp(actual.half_sum, expected.half_sum, k/16*4);
+        same &= !memcmp(actual.q, expected.q, k);
+        same &= !memcmp(actual.qp, expected.qp, k);
+        same &= !memcmp(actual.scale, expected.scale, (k+255)/256*4);
+        same &= !memcmp(actual.usum, expected.usum, k/32*8);
+        same &= !memcmp(actual.uhalf, expected.uhalf, k/32*8);
+        same &= !memcmp(actual.bias, expected.bias, k/32*8);
     }
     if (!same) {
         ++failures;
