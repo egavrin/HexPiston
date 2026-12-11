@@ -29,8 +29,20 @@ enum { ROUTED_REPLAY_VALID=2 };
 #endif
 
 /* A cache slot is DMA-BUF memory, where an O_DIRECT read fails with EFAULT. A read for a slot lands in
-   the aligned bounce buffer of its thread, then a CPU copy puts it in the slot. The DSP sees these CPU
-   writes without a DMA-BUF sync (measured on CPH2765). */
+   the aligned bounce buffer of its thread, then a CPU copy puts it in the slot. The DSP reads the slot by
+   cache-bypass DMA, and no source states that the engine snoops the CPU caches (no DMA-BUF sync either).
+   So the copy cleans its lines to the point of coherency: one dc cvac for each line, then dsb sy. */
+static void clean_slot(const uint8_t *p,unsigned bytes) {
+#if defined(__aarch64__) && defined(__ANDROID__)
+    uint64_t ctr;
+    __asm__ volatile("mrs %0, ctr_el0" : "=r"(ctr));
+    uintptr_t line=4u<<((ctr>>16)&15),at=(uintptr_t)p&~(line-1);
+    for (;at<(uintptr_t)p+bytes;at+=line) __asm__ volatile("dc cvac, %0" : : "r"(at) : "memory");
+    __asm__ volatile("dsb sy" ::: "memory");
+#else
+    (void)p; (void)bytes;
+#endif
+}
 static uint8_t *bounce_buffer(uint8_t **bounce,size_t *capacity,unsigned bytes) {
     if (*capacity<bytes) {
         free(*bounce); *bounce=NULL; *capacity=0;
@@ -45,6 +57,7 @@ static int read_slot(const qx_pack *pack,unsigned layer,unsigned expert,unsigned
     if (!dst) return -2;
     TRY(qx_pack_read_range(pack,layer,expert,offset,dst,bytes));
     memcpy(slot+offset,dst,bytes);
+    clean_slot(slot+offset,bytes);
     return 0;
 }
 /* Read bytes from offset of a job. A hit copies from its cache slot to the job data, if any.

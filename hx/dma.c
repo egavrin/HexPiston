@@ -2,6 +2,8 @@
 #include <AEEStdErr.h>
 #include <HAP_perf.h>
 #include <hexagon_protos.h>
+#include <qurt_memory.h>
+#pragma weak qurt_mem_cache_clean
 
 enum { DMA_IDLE=0, DMA_RUNNING=1, DMA_STATUS_MASK=3 };
 _Static_assert(offsetof(qx_dma,source)==8 && offsetof(qx_dma,destination)==12 && offsetof(qx_dma,offset)==28,
@@ -73,4 +75,9 @@ int qx_dma_wait(qx_dma *dma,unsigned timeout_us) {
         if (status!=DMA_IDLE && status!=DMA_RUNNING) return AEE_EFAILED;
     } while (HAP_perf_get_time_us()-start<timeout_us);
     return AEE_EEXPIRED;
+}
+int qx_dma_publish(const void *data,size_t bytes) {
+    uintptr_t begin=(uintptr_t)data&~(uintptr_t)127,end=((uintptr_t)data+bytes+127)&~(uintptr_t)127;
+    if (!qurt_mem_cache_clean) return AEE_EUNSUPPORTED;
+    return qurt_mem_cache_clean((qurt_addr_t)begin,end-begin,QURT_MEM_CACHE_FLUSH,QURT_MEM_DCACHE);
 }

@@ -246,6 +246,12 @@ static int queue_close(qx_hmx *s) {
     return 0;
 }
 
+int qx_hmx_stop(qx_hmx *s) {
+    if (!s) return EINVAL;
+    s->client.poisoned=1;
+    return queue_close(s);
+}
+
 int qx_hmx_close(qx_hmx **session) {
     if (!session) return EINVAL;
     qx_hmx *s=*session;
@@ -345,6 +351,7 @@ static int run(qx_hmx *s,uint32_t op,size_t ni,size_t no) {
 #include "bench/wire.h"
 int qb_mapped_slots(qx_hmx *s, uint8_t **in, uint8_t **out) {
     if (!s || s->closing || !in || !out) return EINVAL;
+    if (qx_queue_closed(&s->client)) return EPIPE;
     *in=s->input.base;
     *out=s->output.base;
     return 0;
@@ -361,11 +368,12 @@ int qx_hmx_command(qx_hmx *s,uint32_t op,const void *in,size_t ni,void *out,size
 #ifdef QX_PREFILL_PROFILE
     uint64_t start=s->profile?host_ns():0;
 #endif
-    if (ni) memcpy(s->input.base,in,ni);
+    int rc=qx_queue_fill(&s->client,s->input.base,in,ni);
+    if (rc) return rc;
 #ifdef QX_PREFILL_PROFILE
     if (s->profile) s->profile->slot_copy_ns+=host_ns()-start;
 #endif
-    int rc=run(s,op,ni,no);
+    rc=run(s,op,ni,no);
     if (!rc && no) {
 #ifdef QX_PREFILL_PROFILE
         if (s->profile) start=host_ns();
@@ -385,6 +393,7 @@ int qx_hmx_matmul(qx_hmx *s,uint32_t m,uint32_t n,uint32_t k,const uint16_t *a,
         (uint64_t)m*n > SIZE_MAX/4) return EOVERFLOW;
     size_t row=(size_t)k*2, available=QX_HMX_SLOT_BYTES-sizeof(qx_dims);
     if (row>available/2) return E2BIG;
+    if (qx_queue_closed(&s->client)) return EPIPE;
     uint32_t max_m=available/row-1;
     if (max_m>32) max_m=32;
     for (uint32_t i=0; i<m;) {
@@ -417,6 +426,7 @@ int qx_hmx_expert(qx_hmx *s,uint32_t m,uint32_t h,uint32_t f,const uint16_t *x,
     size_t xi=qx_bytes(m,h,2), wi=qx_bytes(f,h,2), yo=qx_bytes(m,h,4);
     qx_dims d={m,f,h};
     if (!xi || !wi || !yo || sizeof(d)+xi+3*wi>QX_HMX_SLOT_BYTES) return E2BIG;
+    if (qx_queue_closed(&s->client)) return EPIPE;
     uint8_t *in=s->input.base;
     memcpy(in,&d,sizeof(d)); in+=sizeof(d);
     memcpy(in,x,xi); in+=xi;

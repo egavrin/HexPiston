@@ -100,10 +100,15 @@ size_t qx_dsp_expert_heap_bytes(const qx_dsp_context *ctx) { return ctx->expert_
 
 unsigned qx_dsp_workspace_bytes(const qx_dsp_context *ctx) { return ctx->vtcm_bytes; }
 
+/* After a failed drain the engine can still read the source and write VTCM. */
+static int dma_busy(const qx_dsp_context *ctx) {
+    return (ctx->expert_dma && ctx->expert_dma->active) ||
+           (ctx->stream_dma && qx_dma_any_active(ctx->stream_dma,QX_WORKER_MAX));
+}
+
 int qx_dsp_release(qx_dsp_context *ctx) {
-    /* The engine can still access VTCM after a failed drain. The PD owns the resource until teardown. */
-    if ((ctx->expert_dma && ctx->expert_dma->active) ||
-        (ctx->stream_dma && qx_dma_any_active(ctx->stream_dma,QX_WORKER_MAX))) return AEE_EBADSTATE;
+    /* The PD owns the resource until teardown. */
+    if (dma_busy(ctx)) return AEE_EBADSTATE;
     if (!ctx->resource) return 0;
     QX_PROFILE_START(ctx,start);
     int rc = 0;
@@ -450,6 +455,8 @@ static int run_int_panels(qx_dsp_context *ctx,int_panels *job) {
         rows[0]+=(uint64_t)job->streamed*job->unit_rows;
         rows[1]+=(uint64_t)job->direct*job->unit_rows;
     }
+    /* An undrained transfer fails the call, so that the caller keeps its weight source and its VTCM slot. */
+    if (job->dma && qx_dma_any_active(job->dma,QX_WORKER_MAX)) return AEE_EBADSTATE;
     return job->failed ? AEE_EFAILED : 0;
 }
 
@@ -876,19 +883,27 @@ static int tiled_expert_types(const uint32_t types[3],uint32_t base[3]) {
     return qx_k_tile_base(types[0]) || qx_k_tile_base(types[1]) || qx_k_tile_base(types[2]);
 }
 
-/* The GGUF rows of a tiled expert in a new heap buffer, or NULL.
+/* The GGUF rows of a tiled expert in a new heap buffer. The staged paths read it by DMA, so it is published.
    shortcut: a call that the integer path declines converts the whole expert again, cache it if prefill shows it. */
-static uint8_t *untiled_expert(const uint8_t *weights,const uint32_t types[3]) {
+static int untiled_expert(const uint8_t *weights,const uint32_t types[3],uint8_t **out) {
     static const unsigned rows[3]={512,512,2048},cols[3]={2048,2048,512};
     size_t bytes[3],total=0;
     for (unsigned i=0;i<3;++i) total+=bytes[i]=(size_t)rows[i]*qx_dsp_row_bytes(types[i],cols[i]);
     uint8_t *gguf=malloc(total);
-    for (size_t i=0,at=0;gguf && i<3;at+=bytes[i++]) {
+    if (!gguf) return AEE_ENOMEMORY;
+    for (size_t i=0,at=0;i<3;at+=bytes[i++]) {
         if (qx_k_tile_base(types[i]))
             qx_k_tile_rows(qx_k_tile_base(types[i]),rows[i],cols[i],(uint8_t *)weights+at,gguf+at,0);
         else memcpy(gguf+at,weights+at,bytes[i]);
     }
-    return gguf;
+    int rc=qx_dma_publish(gguf,total);
+    if (rc) free(gguf);
+    else *out=gguf;
+    return rc;
+}
+/* shortcut: an undrained transfer can still read the buffer, so it leaks; the session refuses later commands until teardown. */
+static void free_untiled(const qx_dsp_context *ctx,uint8_t *gguf) {
+    if (!dma_busy(ctx)) free(gguf);
 }
 
 int qx_dsp_compact_expert(qx_dsp_context *ctx,unsigned m,const uint16_t *x,
@@ -900,9 +915,10 @@ int qx_dsp_compact_expert(qx_dsp_context *ctx,unsigned m,const uint16_t *x,
                    (const uint16_t *)(weights+512*(qx_dsp_row_bytes(types[0],2048)+qx_dsp_row_bytes(types[1],2048))),
                    y,types) : QX_TILE_FALLBACK;
         if (rc!=QX_TILE_FALLBACK) return rc;
-        uint8_t *gguf=untiled_expert(weights,types);
-        rc=gguf ? qx_dsp_compact_expert(ctx,m,x,gguf,base,y) : AEE_ENOMEMORY;
-        free(gguf);
+        uint8_t *gguf=NULL;
+        rc=untiled_expert(weights,types,&gguf);
+        if (!rc) rc=qx_dsp_compact_expert(ctx,m,x,gguf,base,y);
+        free_untiled(ctx,gguf);
         return rc;
     }
     size_t gate_bytes=512*qx_dsp_row_bytes(types[0],2048);
@@ -1119,9 +1135,10 @@ int qx_dsp_slab_expert(qx_dsp_context *ctx,unsigned m,int shared,const uint16_t 
             if (counts) *counts=(qx_expert_dma_counts){0};
             return qx_dsp_compact_expert(ctx,m,x,weights,types,y);
         }
-        uint8_t *gguf=untiled_expert(weights,types);
-        int rc=gguf ? qx_dsp_slab_expert(ctx,m,shared,x,gguf,base,y,counts,wide_tiles) : AEE_ENOMEMORY;
-        free(gguf);
+        uint8_t *gguf=NULL;
+        int rc=untiled_expert(weights,types,&gguf);
+        if (!rc) rc=qx_dsp_slab_expert(ctx,m,shared,x,gguf,base,y,counts,wide_tiles);
+        free_untiled(ctx,gguf);
         return rc;
     }
     if (m>WIDTH) return wide_expert(ctx,m,shared,x,weights,types,y,1,wide_tiles,counts);

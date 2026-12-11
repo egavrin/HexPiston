@@ -46,9 +46,10 @@ static int resident_plan(qx_model *m,unsigned start,const uint32_t *ids,unsigned
     for (;;) {
         qg_reply reply;
         int rc=rpc(m,op,p,bytes,&reply,sizeof(reply));
-        /* After any reply but a yield, the DSP no longer reads the slots of the last resume.
-           A yield can stop between the experts of one layer, so its pins stay to the next reply. */
-        int pins=!rc && reply.kind==QG_YIELD ? 0 : release_pins(m);
+        /* After any successful reply but a yield, the DSP no longer reads the slots of the last resume.
+           A yield can stop between the experts of one layer, so its pins stay to the next reply.
+           After a failed call a DMA transfer can still read a slot, so the pins stay; the model has failed. */
+        int pins=rc || reply.kind==QG_YIELD ? 0 : release_pins(m);
         if (!rc) rc=pins;
         if (rc) {
             fprintf(stderr,"resident_failure pos=%u last_reply_pc=%u last_reply_kind=%u ticket=%u plan_ops=%u\n",

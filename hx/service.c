@@ -109,8 +109,9 @@ static int close_session(remote_handle64 handle,int close) {
     session *s=(session *)(uintptr_t)handle;
     if (!s) return AEE_EBADPARM;
     if (close) {
+        /* Without a queue thread, reset_session below checks again what failed the stop. */
         int rc=stop_queue(s);
-        if (rc) return rc;
+        if (rc && s->queue) return rc;
     }
     if (atomic_exchange_explicit(&s->busy,1,memory_order_acquire)) return AEE_EBADSTATE;
     int rc=reset_session(s);
@@ -150,6 +151,7 @@ static int report_counters(const session *s,size_t ni,uint8_t *out,size_t no) {
     memcpy(out,&c,sizeof(c));
     return 0;
 }
+enum { QUEUE_DRAIN_US=100000 };
 static int run(remote_handle64 handle, unsigned int op, const unsigned char *in,int ni,
                unsigned char *out,int no,uint64 *tiles,uint64 *dsp_time_us,uint64_t *profile) {
     session *s=(session *)(uintptr_t)handle;
@@ -186,7 +188,15 @@ static int run(remote_handle64 handle, unsigned int op, const unsigned char *in,
 #endif
     else if (op>=QX_HMX_GRAPH_BASE)
         rc=qx_dsp_graph_command(ctx,&s->graph,op,in,(size_t)ni,out,(size_t)no);
+    /* The host releases its slot pins and lease sources at the reply. Drain each transfer of this command first;
+       one that stays active fails the release below and the reply. */
+    if (s->expert_dma.active) qx_dma_wait(&s->expert_dma,QUEUE_DRAIN_US);
+    for (unsigned i=0;i<QX_WORKER_MAX;++i) if (s->stream_dma[i].active) qx_dma_wait(&s->stream_dma[i],QUEUE_DRAIN_US);
     int release=qx_dsp_finish(ctx,rc);
+#ifdef QX_PREFILL_PROFILE
+    /* The profile is in the reply on the stack of serve_one. A later release must not write it. */
+    ctx->profile=NULL;
+#endif
     *dsp_time_us=HAP_perf_get_time_us()-start;
     *tiles=ctx->tiles;
     atomic_store_explicit(&s->busy,0,memory_order_release);
@@ -239,13 +249,16 @@ static void serve(void *arg) {
     qurt_thread_exit(0);
 }
 
-/* A command in flight keeps the thread: the call fails and the host keeps its slots. */
+/* A command in flight keeps the thread: the call fails and the host keeps its slots.
+   A failed release of the stopped thread stays the result of later stops, so a retry cannot report idle. */
 static int stop_queue(session *s) {
-    if (!s->queue) return 0;
+    if (!s->queue) return s->stop_rc;
     if (atomic_load_explicit(&s->busy,memory_order_acquire)) return AEE_EBADSTATE;
     atomic_store(&s->stop,1);
     int status=0;
-    qurt_thread_join(s->thread,&status);
+    /* As in compact_workers_close: a thread that can still run keeps its queue and its stack. */
+    int join=qurt_thread_join(s->thread,&status);
+    if (join!=QURT_EOK && join!=QURT_ENOTHREAD) return join;
     int rc=dspqueue_close(s->queue);
     s->queue=NULL;
     free(s->stack);

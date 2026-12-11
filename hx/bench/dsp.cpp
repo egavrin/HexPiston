@@ -331,9 +331,60 @@ int memory(unsigned op,qb_memory q,qb_result *r) {
 }
 }
 
+/* The DSP writes a new random expert for each iteration, so a stale DDR copy differs from the current one.
+   Candidate: the tiled expert, which qx_dsp_slab_expert converts into its own heap buffer and stages by DMA.
+   Reference: the same staged path on a GGUF copy that this probe converts and publishes. */
+static int converted_expert(qx_dsp_context *ctx,const void *in,size_t ni,void *out,size_t no) {
+    enum { H=2048, F=512 };
+    qb_converted_request q;
+    if (ni!=sizeof(q) || no!=sizeof(qb_converted_result)) return AEE_EBADPARM;
+    memcpy(&q,in,sizeof(q));
+    if (q.m<=QX_INT_MAX_ROWS || q.m>32 || !q.iterations) return AEE_EBADPARM;
+    static const uint32_t tiled[3]={QX_TYPE_Q2_K_TILED,QX_TYPE_Q2_K_TILED,QX_TYPE_Q4_K_TILED},base[3]={10,10,12};
+    static const unsigned rows[3]={F,F,H},cols[3]={H,H,F};
+    size_t bytes[3],total=0;
+    for (unsigned i=0;i<3;++i) total+=bytes[i]=(size_t)rows[i]*qx_dsp_row_bytes(base[i],cols[i]);
+    qb_converted_result r={};
+    auto *record=(uint8_t *)memalign(128,total),*gguf=(uint8_t *)memalign(128,total);
+    auto *x=(uint16_t *)memalign(128,q.m*H*2);
+    auto *y=(float *)memalign(128,q.m*H*4),*expected=(float *)memalign(128,q.m*H*4);
+    uint32_t state=q.seed;
+    auto next=[&]() { return state=state*1664525u+1013904223u; };
+    if (!record || !gguf || !x || !y || !expected) r.status=AEE_ENOMEMORY;
+    for (unsigned i=0;i<q.m*H && !r.status;++i) {
+        __fp16 h=(__fp16)(((int)(next()>>16)-32768)/131072.0f);
+        memcpy(x+i,&h,2);
+    }
+    for (;r.done<q.iterations && !r.status;++r.done) {
+        for (size_t i=0;i<total;++i) gguf[i]=(uint8_t)(next()>>24);
+        /* Small finite binary16 d and dmin: Q2_K keeps them at byte 80 of its 84-byte block, Q4_K at byte 0. */
+        for (size_t at=0,p=0;p<3;at+=bytes[p++]) {
+            unsigned block=base[p]==10?84:144,offset=base[p]==10?80:0;
+            for (size_t b=at;b<at+bytes[p];b+=block) { gguf[b+offset]=gguf[b+offset+2]=0; gguf[b+offset+1]=gguf[b+offset+3]=0x20; }
+        }
+        for (size_t at=0,p=0;p<3;at+=bytes[p++]) qx_k_tile_rows(base[p],rows[p],cols[p],record+at,gguf+at,1);
+        if ((r.status=qx_dma_publish(gguf,total))) break;
+        qx_expert_dma_counts counts={},reference={};
+        uint32_t wide=0;
+        r.status=qx_dsp_slab_expert(ctx,q.m,0,x,gguf,base,expected,&reference,&wide);
+        if (!r.status) r.status=qx_dsp_slab_expert(ctx,q.m,0,x,record,tiled,y,&counts,&wide);
+        if (r.status) break;
+        r.panels+=counts.panels;
+        if (!reference.panels || !counts.panels) { r.status=AEE_EUNSUPPORTED; break; }
+        if (memcmp(expected,y,q.m*H*4)) {
+            if (!r.mismatches) r.first_bad=r.done;
+            ++r.mismatches;
+        }
+    }
+    free(record); free(gguf); free(x); free(y); free(expected);
+    memcpy(out,&r,sizeof(r));
+    return 0;
+}
+
 extern "C" int qb_dma_probe(const void *,size_t,void *,size_t);
 extern "C" int qb_dma64_probe(qx_dsp_context *,const void *,size_t,void *,size_t);
 extern "C" int qb_dsp(qx_dsp_context *ctx,uint32_t op,const void *in,size_t ni,void *out,size_t no) {
+    if (op==QB_CONVERTED_EXPERT) return converted_expert(ctx,in,ni,out,no);
     if (op==QB_MAP_OWNED && ni==sizeof(qb_pool_request)) return pool_read(in,ni,out,no);
     if ((op==QB_DDR || op==QB_PACKED) && ni>=sizeof(qb_parallel_request)) {
         uint32_t tag;

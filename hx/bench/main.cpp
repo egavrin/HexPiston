@@ -91,6 +91,19 @@ static int dma_sweep(qx_hmx *session) {
     return 0;
 }
 
+/* 1,000 random tiled experts through the staged DMA path of a DSP-converted copy. Each must equal a published copy. */
+static int converted_expert(qx_hmx *session) {
+    for (unsigned m:{8u,32u}) {
+        qb_converted_request q={m,500,m};
+        qb_converted_result r={};
+        int rc=qx_hmx_command(session,QB_CONVERTED_EXPERT,&q,sizeof(q),&r,sizeof(r));
+        std::printf("converted_expert m=%u iterations=%u rc=0x%x status=0x%x done=%u mismatches=%u first_bad=%u panels=%u\n",
+                    m,q.iterations,rc,r.status,r.done,r.mismatches,r.first_bad,r.panels);
+        if (rc || r.status || r.done!=q.iterations || r.mismatches) return 1;
+    }
+    return 0;
+}
+
 static int echo(qx_hmx *session) {
     bool passed=true;
     for (unsigned bytes:{0u,4096u,1u<<20}) {
@@ -547,6 +560,7 @@ int main(int argc,char **argv) {
     }
     bool dma=argc==2 && !strcmp(argv[1],"dma");
     bool dma64=argc==3 && !strcmp(argv[1],"dma64");
+    bool converted=argc==2 && !strcmp(argv[1],"converted-expert");
     bool calibrate=argc==2 && !strcmp(argv[1],"calibrate");
     bool owned=argc==2 && !strcmp(argv[1],"map-owned");
     bool map=owned || (argc==2 && !strcmp(argv[1],"map"));
@@ -555,8 +569,8 @@ int main(int argc,char **argv) {
     bool memory=calibrate || (argc==2 && !strcmp(argv[1],"memory"));
     bool panel=(argc==3 || argc==4) && !strcmp(argv[1],"quant");
     bool head=(argc==3 || argc==4) && !strcmp(argv[1],"head");
-    if (!expert_pipeline && !expert_wide && !dense && !production_workers && !parallel_ddr && !rate && !parallel_expert && !pool && !dma && !dma64 && !map && !diagnosis && !rpc && !memory && !panel && !head) {
-        std::fprintf(stderr,"Usage: qx-bench expert-pipeline TRUNK [CAPTURE] | expert-wide TRUNK CAPTURE [EXPERT M [OFFSET]] | dense-hvx TRUNK TENSOR 1 N | dense TRUNK TENSOR M N | dense64 TRUNK TENSOR {M|sweep} N | production-workers TRUNK | hvx-ddr | kernel-rate | hvx-expert TRUNK | dma | dma64 PACK | calibrate | rpc | rpc-diagnose | memory | map | map-owned | map-pool BANK_MIB [TARGET_MIB] | storage TRUNK PLE | quant TRUNK [REPEATS] | head TRUNK [REPEATS]\n");
+    if (!expert_pipeline && !expert_wide && !dense && !production_workers && !parallel_ddr && !rate && !parallel_expert && !pool && !dma && !dma64 && !converted && !map && !diagnosis && !rpc && !memory && !panel && !head) {
+        std::fprintf(stderr,"Usage: qx-bench expert-pipeline TRUNK [CAPTURE] | expert-wide TRUNK CAPTURE [EXPERT M [OFFSET]] | dense-hvx TRUNK TENSOR 1 N | dense TRUNK TENSOR M N | dense64 TRUNK TENSOR {M|sweep} N | production-workers TRUNK | hvx-ddr | kernel-rate | hvx-expert TRUNK | dma | dma64 PACK | converted-expert | calibrate | rpc | rpc-diagnose | memory | map | map-owned | map-pool BANK_MIB [TARGET_MIB] | storage TRUNK PLE | quant TRUNK [REPEATS] | head TRUNK [REPEATS]\n");
         return 2;
     }
     unsigned repeats=panel?5:1;
@@ -576,6 +590,7 @@ int main(int argc,char **argv) {
     if (!rc && pool) rc=qb_pool(session,bank_mib,target_mib);
     if (!rc && dma) rc=dma_sweep(session);
     if (!rc && dma64) rc=qb_dma64(session,argv[2]);
+    if (!rc && converted) rc=converted_expert(session);
     if (!rc && map) rc=qb_map(session,owned);
     if (!rc && diagnosis) rc=diagnose_echo(session);
     if (!rc && (rpc || memory)) {

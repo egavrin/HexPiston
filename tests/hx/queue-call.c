@@ -93,6 +93,27 @@ int main(void) {
     f.ready=f.now;
     assert(qx_queue_call(c,&q,&r)==EPIPE && f.writes==writes);
 
+    /* A reply past the deadline poisons the session. The DSP can still read the input slot, so the next call
+       must fail before it writes the slot. */
+    c=fresh();
+    uint8_t slot[8],request[8]={1,2,3,4,5,6,7,8};
+    memset(slot,0xa5,sizeof(slot));
+    assert(!qx_queue_fill(c,slot,request,sizeof(request)) && !memcmp(slot,request,sizeof(slot)));
+    f.ready=QX_QUEUE_TIMEOUT_US+QX_QUEUE_SLICE_US*4;
+    assert(qx_queue_call(c,&q,&r)==ETIMEDOUT && c->poisoned);
+    memset(slot,0xa5,sizeof(slot));
+    writes=f.writes;
+    assert(qx_queue_fill(c,slot,request,sizeof(request))==EPIPE);
+    for (unsigned i=0;i<sizeof(slot);++i) assert(slot[i]==0xa5);
+    assert(qx_queue_call(c,&q,&r)==EPIPE && f.writes==writes);
+    /* The queue error callback alone also stops the write. */
+    c=fresh();
+    atomic_store(&c->failed,1);
+    assert(qx_queue_fill(c,slot,request,sizeof(request))==EPIPE && slot[0]==0xa5);
+    /* An empty request writes nothing. */
+    c=fresh();
+    assert(!qx_queue_fill(c,slot,NULL,0));
+
     /* The queue error callback ends a blocked wait at the next slice. */
     c=fresh();
     f.set_failed_at_block=2;

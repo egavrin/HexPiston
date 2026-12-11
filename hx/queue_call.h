@@ -4,6 +4,7 @@
 #include <errno.h>
 #include <stdatomic.h>
 #include <stdint.h>
+#include <string.h>
 
 /* One synchronous command on the DSP packet queue, one in flight per session.
    The host blocks in the queue until QX_QUEUE_GUARD_US before the last DSP time of the opcode.
@@ -39,9 +40,20 @@ static inline int qx_queue_wait(qx_queue_client *c, uint32_t expect_us, qx_queue
     return rc;
 }
 
+/* After a transport fault the DSP can still read the mapped slots. Each entry point that writes a slot
+   calls this before its first write. */
+static inline int qx_queue_closed(qx_queue_client *c) {
+    return c->poisoned || atomic_load(&c->failed) ? EPIPE : 0;
+}
+static inline int qx_queue_fill(qx_queue_client *c, void *slot, const void *in, size_t bytes) {
+    int rc = qx_queue_closed(c);
+    if (!rc && bytes) memcpy(slot, in, bytes);
+    return rc;
+}
+
 /* A transport fault poisons the session: each later call fails without a write. */
 static inline int qx_queue_call(qx_queue_client *c, qx_queue_request *q, qx_queue_reply *r) {
-    if (c->poisoned || atomic_load(&c->failed)) return EPIPE;
+    if (qx_queue_closed(c)) return EPIPE;
     q->seq = ++c->seq;
     uint32_t *expect = q->op < QX_QUEUE_OPS ? &c->expect_us[q->op] : NULL;
     int rc = c->write(c->queue, q);

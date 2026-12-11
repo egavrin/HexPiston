@@ -16,6 +16,7 @@
 typedef struct { unsigned key, bytes, group; } host_bank;
 typedef struct routed_pool routed_pool;
 static void close_routed_pool(qx_model *m);
+static void clean_slot(const uint8_t *p,unsigned bytes);
 typedef struct { const qx_tensor *tensor; uint64_t offset; unsigned bytes; } fixed_source;
 typedef struct {
     qg_bank_spec spec;
@@ -418,7 +419,11 @@ static int ensure_expert(qx_model *m,unsigned expert,unsigned *result) {
             }
             /* O_DIRECT cannot write a DMA-BUF slot, so a miss reaches the slot through the payload. */
             if (!hit) TRY(compact_read(m,NULL,NULL,0,expert,bank_data(m),r.total));
-            if (cached && !hit) { memcpy(routed_cache_data(cached),bank_data(m),r.total); cached->valid=1; }
+            if (cached && !hit) {
+                memcpy(routed_cache_data(cached),bank_data(m),r.total);
+                clean_slot(routed_cache_data(cached),r.total);
+                cached->valid=1;
+            }
             else if (cached) memcpy(bank_data(m),routed_cache_data(cached),r.total);
         } else {
             unsigned offset=0;
@@ -584,9 +589,18 @@ int qx_model_close(qx_model *m) {
     if (!m) return 0;
     m->failed=1;
     close_routed_pool(m);
-    TRY(qx_hmx_reset(m->hmx));
-    TRY(qx_hmx_bank_close(&m->route_stage));
-    for (unsigned i=0;i<QG_WINDOWS;++i) TRY(qx_hmx_bank_close(&m->windows[i]));
+    /* After a failed reset the DSP can still run a command that reads the banks. A queue stop that is not
+       busy confirms that it stopped, and releases its bank leases. Without that confirmation the banks stay mapped. */
+    int rc=qx_hmx_reset(m->hmx);
+    if (rc && qx_hmx_stop(m->hmx) && qx_hmx_stop(m->hmx)) return rc;
+    int closed=qx_hmx_bank_close(&m->route_stage);
+    if (!rc) rc=closed;
+    for (unsigned i=0;i<QG_WINDOWS;++i) {
+        closed=qx_hmx_bank_close(&m->windows[i]);
+        if (!rc) rc=closed;
+    }
+    /* A caller retries a failed close with the same model. */
+    if (rc) return rc;
     /* The reset above closed the DSP graph, which unmapped the extended arenas. */
     TRY(free_cache(m));
     free(m->plan); free(m->packet); free(m); return 0;

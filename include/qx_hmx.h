@@ -67,6 +67,9 @@ int qx_hmx_dsp_counters(qx_hmx *session, qx_dsp_counters *counters);
    A session with pending cleanup accepts only close. */
 int qx_hmx_open(qx_hmx **session);
 int qx_hmx_reset(qx_hmx *session);
+/* Stop the DSP queue thread. 0 confirms that no command runs and that the DSP released its session state.
+   A busy DSP fails the stop and keeps the queue. After a stop, only close succeeds. */
+int qx_hmx_stop(qx_hmx *session);
 int qx_hmx_close(qx_hmx **session);
 int qx_hmx_get_stats(qx_hmx *session, qx_hmx_stats *stats);
 

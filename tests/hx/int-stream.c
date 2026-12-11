@@ -17,11 +17,13 @@
 #include "compact_workers.h"
 #include "../model/int_fixture.h"
 
-static unsigned starts,waits,start_failure,wait_failure,persistent;
+/* Wait wait_failure fails, and the repeat waits after it, or every later wait when persistent. */
+static unsigned starts,waits,start_failure,wait_failure,repeat,persistent;
 static const uint8_t *source_begin,*source_end;
 static const uint8_t *ring_begin,*ring_end;
 
 int qx_dma_open(qx_dma *d) { return d->active ? AEE_EBADPARM : 0; }
+int qx_dma_publish(const void *data,size_t bytes) { (void)data; (void)bytes; return 0; }
 int qx_dma_start(qx_dma *d,const void *source,size_t source_bytes,size_t source_offset,
                  void *vtcm,size_t grant_bytes,size_t vtcm_offset,size_t length) {
     assert(!d->active && length && length%128==0);
@@ -39,7 +41,8 @@ int qx_dma_start(qx_dma *d,const void *source,size_t source_bytes,size_t source_
 }
 int qx_dma_wait(qx_dma *d,unsigned timeout_us) {
     assert(d->active && timeout_us);
-    if (++waits==wait_failure || (persistent && wait_failure && waits>wait_failure)) return AEE_EEXPIRED;
+    ++waits;
+    if (wait_failure && waits>=wait_failure && (persistent || waits<=wait_failure+repeat)) return AEE_EEXPIRED;
     memcpy((void *)(uintptr_t)d->destination,(const void *)(uintptr_t)d->source,d->control);
     d->active=0;
     return 0;
@@ -273,8 +276,11 @@ static int expert(unsigned m,const uint8_t *record,float *y,int stream) {
     memset(&kernels,0,sizeof(kernels));
     starts=waits=0;
     memset(vtcm,0xff,sizeof(vtcm));
-    assert(!qx_dsp_compact_expert(&ctx,m,input,record,types,y));
-    return qx_dsp_release(&ctx);
+    /* The expert itself reports a transfer that is still active, so its caller keeps the source. */
+    int rc=qx_dsp_compact_expert(&ctx,m,input,record,types,y);
+    assert(rc==(qx_dma_any_active(dma,QX_WORKER_MAX)?AEE_EBADSTATE:0));
+    int release=qx_dsp_release(&ctx);
+    return rc?rc:release;
 }
 
 /* One routed record of Q2_K gate and up and Q4_K down. Gate and up take one 1024-row call. */
@@ -339,10 +345,18 @@ static void check_expert(unsigned m,unsigned skew) {
     assert(!expert(m,record,streamed,1));
     assert(!memcmp(reference,streamed,m*2048*sizeof(float)) && counters[2]+counters[3]==3072 && counters[3]);
 
-    /* An undrained descriptor keeps the resource held, and later uses of it read DDR. */
+    /* Two failed waits in a row leave the transfer of worker 0 active. The expert fails at once. */
+    repeat=1;
+    assert(expert(m,record,streamed,1)==AEE_EBADSTATE);
+    assert(dma[0].active && !dma[1].active && waits==3+repeat+4);
+    repeat=0;
+    held=0;
+    dma[0].active=0;
+
+    /* An undrained descriptor keeps the resource held. */
     persistent=1;
     assert(expert(m,record,streamed,1)==AEE_EBADSTATE);
-    assert(!memcmp(reference,streamed,m*2048*sizeof(float)) && dma[0].active && dma[1].active);
+    assert(dma[0].active && dma[1].active);
     wait_failure=persistent=0;
     held=0;
     dma[0].active=dma[1].active=0;

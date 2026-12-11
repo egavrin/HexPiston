@@ -55,6 +55,8 @@ int HAP_power_set(void *context,HAP_power_request_t *request) {
     return 0;
 }
 int qx_dma_open(qx_dma *d) { (void)d; return 0; }
+int qx_dma_publish(const void *data,size_t bytes) { (void)data; (void)bytes; return 0; }
+int qx_dma_start64(qx_dma *d,uint64_t s,void *v,size_t gb,size_t vo,size_t n) { abort(); }
 int qx_dma_start(qx_dma *d,const void *s,size_t sb,size_t so,void *v,size_t gb,size_t vo,size_t n) { abort(); }
 int qx_dma_wait(qx_dma *d,unsigned timeout_us) { abort(); }
 void qx_workers_run(qx_dsp_context *ctx,qx_worker_job job,void *arg) { abort(); }
