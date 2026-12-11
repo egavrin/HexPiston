@@ -3,8 +3,9 @@
 #include "int_row.h"
 #include "qx_dense_layout.h"
 
-/* The rows of a final Q8_0 panel of fewer than 32 rows, in float. Its planes have one byte for each of its rows. */
-static inline void dense_int_tail(unsigned rows,unsigned k,const uint8_t *panel,const uint16_t *input,unsigned m,float *out,unsigned stride) {
+/* The rows of a final Q8_0 panel of fewer than 32 rows, in float. Its planes have one byte for each of its rows.
+   This is the reference of dense_int_tail. */
+static inline void dense_int_tail_scalar(unsigned rows,unsigned k,const uint8_t *panel,const uint16_t *input,unsigned m,float *out,unsigned stride) {
     for (unsigned j=0;j<m;++j) for (unsigned c=0;c<rows;++c) {
         float total=0;
         for (unsigned b=0;b<k/32;++b) {
@@ -21,6 +22,36 @@ static inline void dense_int_tail(unsigned rows,unsigned k,const uint8_t *panel,
         out[(size_t)j*stride+c]=total;
     }
 }
+
+#if defined(__HVX__)
+/* dense_int_tail_scalar in float HVX for 4 rows (the 260-row hyperconnection projections): the 32 code planes of a block
+   are one vector, whose word i holds value i of rows 0 to 3. The sums add in a different order.
+   shortcut: other tail widths stay scalar, add a lane gather if a model has one. */
+static inline void dense_int_tail(unsigned rows,unsigned k,const uint8_t *panel,const uint16_t *input,unsigned m,float *out,unsigned stride) {
+    if (rows!=4) { dense_int_tail_scalar(rows,k,panel,input,m,out,stride); return; }
+    for (unsigned j=0;j<m;++j) {
+        const uint16_t *x=input+(size_t)j*k;
+        HVX_Vector acc[4]={Q6_V_vzero(),Q6_V_vzero(),Q6_V_vzero(),Q6_V_vzero()};
+        for (unsigned b=0;b<k/32;++b) {
+            const uint8_t *block=panel+(size_t)b*136;
+            HVX_Vector halves=Q6_V_vzero();
+            memcpy(&halves,x+32*b,64);
+            HVX_Vector values=Q6_V_lo_W(Q6_Wsf_vcvt_Vhf(Q6_Vh_vshuff_Vh(halves)));
+            HVX_Vector codes=qx_int_load(block+8);
+#pragma clang loop unroll(full)
+            for (unsigned c=0;c<4;++c) {
+                uint16_t bits=(uint16_t)(block[c]|block[4+c]<<8);
+                __fp16 d; memcpy(&d,&bits,2);
+                HVX_Vector code=Q6_Vsf_equals_Vw(Q6_Vw_vasr_VwR(Q6_Vw_vasl_VwR(codes,24-8*c),24));
+                acc[c]=Q6_Vsf_vadd_VsfVsf(acc[c],Q6_Vsf_vmpy_VsfVsf(Q6_Vsf_vmpy_VsfVsf(code,values),qx_int_splat((float)d)));
+            }
+        }
+        for (unsigned c=0;c<4;++c) out[(size_t)j*stride+c]=qx_int_total(acc[c]);
+    }
+}
+#else
+#define dense_int_tail dense_int_tail_scalar
+#endif
 
 #if defined(__HVX__)
 #include "q5_head_tile.h"

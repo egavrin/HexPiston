@@ -82,7 +82,7 @@ static int slab_save(qx_dsp_context *ctx,graph *g) {
             unsigned e=src->experts[k]; if (e>=QG_EXPERTS) return -1;
             r->expert[k]=e; ++s->counts[e];
         }
-        for (unsigned d=0;d<QG_H;++d) r->input[d]=half_bits(src->mixed[d]);
+        qx_half_rows(src->mixed,QG_H,r->input);
         memset(r->result,0,sizeof(r->result));
     }
     QX_PROFILE_END(ctx,start,QX_DSP_ACTIVATION);

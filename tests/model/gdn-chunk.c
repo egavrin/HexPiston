@@ -324,8 +324,8 @@ static graph *qsa_schedule(unsigned base,unsigned rows,int single,float *core) {
     assert(prepare_cache(g,QSA_LAYER)==0);
     attention_cache *cache=g->attn+QSA_LAYER;
     for (unsigned pos=0;pos<base;++pos) for (unsigned h=0;h<2;++h) {
-        cache->kv[pos*1024+h*256]=half_bits((float)(pos%73)*0.01f);
-        cache->kv[pos*1024+512+h*256]=half_bits((float)(pos%31)*0.03f);
+        cache->kv[pos*1024+h*256]=qx_half_bits((float)(pos%73)*0.01f);
+        cache->kv[pos*1024+512+h*256]=qx_half_bits((float)(pos%31)*0.03f);
     }
     for (unsigned i=0;i<base/4;++i) cache->index[i*128]=(float)(i%97)*0.01f;
     cache->tail[0]=0.125f; cache->tail[1]=0.25f;

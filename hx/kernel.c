@@ -353,13 +353,6 @@ void qx_consume_expert_tiles(qx_dsp_context *ctx,const qx_activation_panel *pane
     consume_expert_tiles(ctx,panel,(const uint16_t *)(ctx->vtcm+3*TILE),n,bank,dst,stride);
 }
 
-static uint16_t expert_swiglu(float gate,float up) {
-    __fp16 value=(__fp16)(qx_expert_silu(gate)*up);
-    uint16_t bits;
-    memcpy(&bits,&value,sizeof(bits));
-    return bits;
-}
-
 static void consume_expert_pair(qx_dsp_context *ctx,const qx_activation_panel *panel,const uint16_t *act,
                                 const uint16_t *bank,__fp16 *gate,uint16_t *middle,unsigned stride) {
     for (unsigned j=0;j<QX_WORKER_PANEL;j+=WIDTH) {
@@ -367,7 +360,7 @@ static void consume_expert_pair(qx_dsp_context *ctx,const qx_activation_panel *p
         const __fp16 *out=store_hmx_result(ctx);
         if (middle) {
             for (unsigned r=0;r<panel->rows;++r) for (unsigned c=0;c<WIDTH;++c)
-                middle[r*stride+j+c]=expert_swiglu((float)gate[r*QX_WORKER_PANEL+j+c],(float)out[packed(r,c)]);
+                middle[r*stride+j+c]=qx_half_bits(qx_expert_silu((float)gate[r*QX_WORKER_PANEL+j+c])*(float)out[packed(r,c)]);
         } else {
             for (unsigned r=0;r<panel->rows;++r) for (unsigned c=0;c<WIDTH;++c)
                 gate[r*QX_WORKER_PANEL+j+c]=out[packed(r,c)];
@@ -853,9 +846,10 @@ static int expert_impl(qx_dsp_context *ctx, uint32_t m, uint32_t h, uint32_t f,
         if (!rc) rc=qx_dsp_matmul(ctx,m,f,h,x,up,u);
     }
     if (!rc) {
-        for (size_t i=0; i<count; ++i) {
-            size_t at=fused ? i/f*2*f+i%f : i;
-            middle[i]=expert_swiglu(g[at],fused ? g[at+f] : u[i]);
+        /* A fused row holds its gate values, then its up values. */
+        for (unsigned r=0; r<m; ++r) {
+            const float *gate_row=fused ? g+(size_t)r*2*f : g+(size_t)r*f;
+            qx_swiglu_half(gate_row,fused ? gate_row+f : u+(size_t)r*f,f,middle+(size_t)r*f);
         }
         if (tiled) {
             if (!qx_dsp_int_matmul(ctx,types[2],m,h,f,middle,(const uint8_t *)down,qx_dsp_row_bytes(types[2],f),y,&rc))

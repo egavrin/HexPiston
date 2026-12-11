@@ -4,6 +4,8 @@ typedef struct {
     uint8_t *data;
     routed_slot *cache_slot;
     int cache_hit;
+    unsigned left; /* Units of the job still in flight, under the pool lock. */
+    int failed;
 } routed_read;
 typedef struct {
     qx_model *model;
@@ -28,80 +30,55 @@ enum { ROUTED_REPLAY_VALID=2 };
 static uint8_t *read_destination(const routed_read *job) {
     return job->cache_slot ? routed_cache_data(job->cache_slot) : job->data;
 }
-static void finish_read_job(routed_reader *r,routed_read *job) {
-    r->bytes+=job->record.total;
-    if (job->cache_slot) {
-        if (job->data) memcpy(job->data,routed_cache_data(job->cache_slot),job->record.total);
-        job->cache_slot->valid=1;
-    }
-}
-static int read_job(routed_reader *r,routed_read *job) {
-    unsigned bytes=job->record.total;
+/* Read bytes from offset of a job: a miss reads the pack and copies to the stage, a hit copies from the cache. */
+static int read_unit(routed_reader *r,routed_read *job,unsigned offset,unsigned bytes) {
     if (job->cache_hit) {
-        memcpy(job->data,routed_cache_data(job->cache_slot),bytes);
+        memcpy(job->data+offset,routed_cache_data(job->cache_slot)+offset,bytes);
         return 0;
     }
-    TRY(qx_pack_read(r->model->pack,r->layer,job->expert,read_destination(job),bytes));
+    uint8_t *dst=read_destination(job)+offset;
+    TRY(qx_pack_read_range(r->model->pack,r->layer,job->expert,offset,dst,bytes));
     ++r->ranges;
-    finish_read_job(r,job);
+    r->bytes+=bytes;
+    if (job->cache_slot && job->data) memcpy(job->data+offset,dst,bytes);
     return 0;
 }
-
-static unsigned read_run_count(const routed_read *jobs,unsigned count) {
-    unsigned n=1;
-    while (n<count && n<QX_PACK_RUN_MAX && !jobs->cache_hit && !jobs[n].cache_hit &&
-           jobs[n].expert==jobs[n-1].expert+1) ++n;
-    return n;
-}
-static int read_run(routed_reader *r,routed_read *jobs,unsigned count) {
-    if (count>1) {
-        void *out[QX_PACK_RUN_MAX];
-        for (unsigned i=0;i<count;++i) out[i]=read_destination(jobs+i);
-        int rc=qx_pack_read_adjacent(r->model->pack,r->layer,jobs->expert,count,out,jobs->record.total);
-        if (rc<0) return rc;
-        if (!rc) {
-            ++r->ranges;
-            for (unsigned i=0;i<count;++i) finish_read_job(r,jobs+i);
-            return 0;
-        }
-    }
-    int rc=0;
-    for (unsigned i=0;i<count;++i) {
-        int result=read_job(r,jobs+i);
-        if (!rc) rc=result;
-    }
-    return rc;
+static void finish_job(routed_read *job,int rc) {
+    if (rc) job->failed=1;
+    if (!--job->left && !job->failed && job->cache_slot && !job->cache_hit) job->cache_slot->valid=1;
 }
 
-/* One reader per routed expert of a layer keeps all flash reads of the layer in flight. */
-enum { ROUTED_READERS=QG_TOP };
+/* One reader per routed expert of a layer keeps all flash reads of the layer in flight. A miss splits into
+   ROUTED_CHUNKS aligned ranges, queued before the hit copies, so that idle readers share the slowest flash read. */
+enum { ROUTED_READERS=QG_TOP, ROUTED_CHUNKS=4 };
+typedef struct { routed_read *job; unsigned offset,bytes; } routed_unit;
 struct routed_pool {
     pthread_mutex_t lock;
     pthread_cond_t changed;
     pthread_t threads[ROUTED_READERS];
-    unsigned count,next,pending;
+    unsigned count,next,total,pending;
     int stop;
     routed_reader *demand;
+    routed_unit units[QG_TOP*ROUTED_CHUNKS];
 };
 
 static void *read_worker(void *arg) {
     routed_pool *pool=arg;
     pthread_mutex_lock(&pool->lock);
     while (!pool->stop) {
-        if (pool->pending && pool->next<pool->demand[0].count) {
-            unsigned j=pool->next;
+        if (pool->next<pool->total) {
+            routed_unit *u=pool->units+pool->next++;
             unsigned self=0;
             while (!pthread_equal(pthread_self(),pool->threads[self])) ++self;
             routed_reader *r=pool->demand+self;
-            unsigned n=read_run_count(r->jobs+j,r->count-j);
-            pool->next+=n;
             pthread_mutex_unlock(&pool->lock);
             if (!r->start) r->start=now();
-            int rc=read_run(r,r->jobs+j,n);
+            int rc=read_unit(r,u->job,u->offset,u->bytes);
             if (!r->rc) r->rc=rc;
             r->end=now();
             pthread_mutex_lock(&pool->lock);
-            pool->pending-=n;
+            finish_job(u->job,rc);
+            --pool->pending;
             pthread_cond_broadcast(&pool->changed);
             continue;
         }
@@ -151,7 +128,17 @@ static void queue_reads(routed_pool *pool,routed_reader workers[ROUTED_READERS])
     double start=profile?now():0;
 #endif
     pthread_mutex_lock(&pool->lock);
-    pool->demand=workers;pool->next=0;pool->pending=workers[0].count;
+    unsigned total=0;
+    for (unsigned hit=0;hit<2;++hit) for (unsigned i=0;i<workers[0].count;++i) {
+        routed_read *job=workers[0].jobs+i;
+        if (job->cache_hit!=(int)hit) continue;
+        unsigned bytes=job->record.total,chunk=hit?bytes:
+            (bytes+ROUTED_CHUNKS*ROUTED_SLOT_ALIGN-1)/(ROUTED_CHUNKS*ROUTED_SLOT_ALIGN)*ROUTED_SLOT_ALIGN;
+        job->left=0; job->failed=0;
+        for (unsigned offset=0;offset<bytes;offset+=chunk,++job->left)
+            pool->units[total++]=(routed_unit){job,offset,bytes-offset<chunk?bytes-offset:chunk};
+    }
+    pool->demand=workers;pool->next=0;pool->total=pool->pending=total;
     pthread_cond_broadcast(&pool->changed);
     pthread_mutex_unlock(&pool->lock);
 #ifdef QX_PREFILL_PROFILE
@@ -232,7 +219,11 @@ static int read_layer(qx_model *m,const qg_reply *reply,routed_read jobs[QG_TOP]
     else {
         routed_reader *r=workers;
         r->start=now();
-        for (unsigned j=0;j<reply->count && !r->rc;++j) r->rc=read_job(r,jobs+j);
+        for (unsigned j=0;j<reply->count && !r->rc;++j) {
+            jobs[j].left=1; jobs[j].failed=0;
+            r->rc=read_unit(r,jobs+j,0,jobs[j].record.total);
+            finish_job(jobs+j,r->rc);
+        }
         r->end=now();
     }
     double ready_start=now();int rc=0;uint32_t ready=0;

@@ -193,6 +193,12 @@ int qx_hmx_open(qx_hmx **session) {
     struct remote_rpc_control_unsigned_module request={CDSP_DOMAIN_ID,1};
     int rc=remote_session_control(DSPRPC_CONTROL_UNSIGNED_MODULE,&request,sizeof(request));
     if (!rc) rc=qx_rpc_open(qx_rpc_URI CDSP_DOMAIN,&s->remote);
+    if (!rc) {
+        /* The latency vote keeps the CPU out of deep idle states between calls. A failed vote leaves the session as it was. */
+        struct remote_rpc_control_latency latency={RPC_PM_QOS,100};
+        int vote=remote_handle64_control(s->remote,DSPRPC_CONTROL_LATENCY,&latency,sizeof(latency));
+        fprintf(stderr,"FastRPC latency vote mode=pm_qos us=100 rc=0x%x\n",vote);
+    }
     if (!rc) rc=slot_open(&s->input);
     if (!rc) rc=slot_open(&s->output);
     if (rc) {

@@ -11,7 +11,6 @@
 #include <memory>
 #include <stdexcept>
 #include <sys/stat.h>
-#include <sys/uio.h>
 #include <cstddef>
 #include <mutex>
 #include <thread>
@@ -419,29 +418,10 @@ int qx_pack_read(const qx_pack *pack,unsigned layer,unsigned expert,void *out,si
     if (!out || qx_pack_get(pack,layer,expert,&r) || capacity<r.bytes) return -1;
     return read_all(routed_fd(pack,out,r),r.offset,out,r.bytes)?0:-1;
 }
-int qx_pack_read_adjacent(const qx_pack *pack,unsigned layer,unsigned first,unsigned count,
-                          void *const out[],size_t capacity) {
+int qx_pack_read_range(const qx_pack *pack,unsigned layer,unsigned expert,uint64_t offset,void *out,size_t bytes) {
     qx_pack_record r;
-    if (!out || count<2 || count>QX_PACK_RUN_MAX || first>=qxp_experts || count>qxp_experts-first ||
-        qx_pack_get(pack,layer,first,&r) || capacity<r.bytes) return -1;
-    iovec buffers[QX_PACK_RUN_MAX];
-    int fd=pack->direct;
-    for (unsigned i=0;i<count;++i) {
-        if (!out[i]) return -1;
-        buffers[i]={out[i],size_t(r.bytes)};
-        if (routed_fd(pack,out[i],r)!=pack->direct) fd=pack->fd;
-    }
-    uint64_t offset=r.offset;
-    for (unsigned i=0;i<count;) {
-        ssize_t n=preadv(fd,buffers+i,count-i,offset);
-        if (n<0 && errno==EINTR) continue;
-        if (n<=0) return -1;
-        offset+=n;
-        while (i<count && size_t(n)>=buffers[i].iov_len) n-=buffers[i++].iov_len;
-        if (n) {
-            buffers[i].iov_base=static_cast<unsigned char *>(buffers[i].iov_base)+n;
-            buffers[i].iov_len-=n;
-        }
-    }
-    return 0;
+    if (!out || qx_pack_get(pack,layer,expert,&r) || offset>r.bytes || bytes>r.bytes-offset) return -1;
+    r.offset+=offset;
+    r.bytes=bytes;
+    return read_all(routed_fd(pack,out,r),r.offset,out,bytes)?0:-1;
 }

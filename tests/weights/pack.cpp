@@ -4,6 +4,7 @@
 // ./pack-test PRIVATE_EMPTY_DIRECTORY
 #include "../../weights/pack_internal.h"
 #include "qx_q5_head.h"
+#include <algorithm>
 #include <cassert>
 #include <cmath>
 #include <cstddef>
@@ -153,10 +154,13 @@ int main(int argc, char **argv) {
     std::vector<unsigned char> record(1277952);
     assert(!qx_pack_read(pack, 39, 255, record.data(), record.size()) && record == qxp_encode_routed(set, 39, 255));
     assert(qx_pack_read(pack, 40, 0, record.data(), record.size()) && qx_pack_read(pack, 0, 256, record.data(), record.size()));
-    std::vector<unsigned char> run[4];
-    void *out[4];
-    for (unsigned i = 0; i < 4; ++i) run[i].resize(record.size()), out[i] = run[i].data();
-    assert(!qx_pack_read_adjacent(pack, 0, 0, 2, out, record.size()) && run[1] == qxp_encode_routed(set, 0, 1));
+    // Ranges of a record, in pages and a final remainder, give the record bytes. A range past its end fails.
+    std::vector<unsigned char> ranges(record.size());
+    const size_t page = 4096, split = record.size() / 3 / page * page;
+    for (size_t offset = 0; offset < record.size(); offset += split)
+        assert(!qx_pack_read_range(pack, 0, 1, offset, ranges.data() + offset, std::min(split, record.size() - offset)));
+    assert(ranges == qxp_encode_routed(set, 0, 1));
+    assert(qx_pack_read_range(pack, 0, 1, page, ranges.data(), record.size()));
     qx_pack_close(pack);
 
     // Open rejects a changed table, a changed header, a truncated file and an older version.

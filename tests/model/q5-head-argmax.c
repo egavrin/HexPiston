@@ -69,7 +69,7 @@ int qx_dsp_q5_head_matmul(qx_dsp_context *ctx,const qx_q5_head_window *w,unsigne
                          const uint16_t *input,const void *encoded,size_t bytes,
                          float *logits,size_t count,qx_activation_panel *panel,qx_q5_head_pick *pick) {
     assert(m==expected_rows && bytes==qx_q5_head_bytes(w));
-    assert(input[0]==half_bits(m==1?2:1));
+    assert(input[0]==qx_half_bits(m==1?2:1));
     if (!pick) {
         assert(logits && count==(size_t)m*w->rows);
         ++stored;

@@ -92,6 +92,44 @@ int main(int argc,char **argv) {
             failures+=int_exact_failed("dense_int",types[t],n,actual+n*n_out,(t?f.quantized_iq4:f.quantized_q8)+n*n_out,N);
         }
     }
+    /* The HVX tail against dense_int_tail_scalar on the fixture rows and on edge rows: zeros, +-65504, FP16 subnormals.
+       Limit: error at most 1e-5 of the largest product magnitude sum of the output. */
+    {
+        static uint16_t edge[INPUTS*K];
+        memcpy(edge,f.input,sizeof(edge));
+        static const uint16_t specials[]={0x0000,0x8000,0x7bff,0xfbff,0x0001,0x8001,0x03ff,0x3c00};
+        for (unsigned i=0;i<K;++i) { edge[i]=0; edge[K+i]=specials[i%8]; edge[2*K+i]=i%2?0x7bff:0xfbff; }
+        const uint8_t *panel=f.q8+N*(K/32)*34;
+        double worst=0;
+        for (unsigned v=0;v<2;++v) {
+            const uint16_t *in=v?edge:f.input;
+            float got[INPUTS*TAIL],want[INPUTS*TAIL];
+            dense_int_tail(TAIL,K,panel,in,INPUTS,got,TAIL);
+            dense_int_tail_scalar(TAIL,K,panel,in,INPUTS,want,TAIL);
+            for (unsigned i=0;i<INPUTS*TAIL;++i) {
+                /* The scale of the sum: the sum of the absolute products. */
+                double scale=0;
+                for (unsigned b=0;b<K/32;++b) for (unsigned x=0;x<32;++x) {
+                    const uint8_t *plane=panel+(size_t)b*34*TAIL+i%TAIL;
+                    uint16_t bits=(uint16_t)(plane[0]|plane[TAIL]<<8); __fp16 d,h; memcpy(&d,&bits,2);
+                    memcpy(&h,in+(i/TAIL)*K+32*b+x,2);
+                    scale+=fabs((double)d*(int8_t)plane[(2+x)*TAIL]*(double)h);
+                }
+                double e=scale?fabs((double)got[i]-want[i])/scale:fabs((double)got[i]-want[i]);
+                if (e>worst) worst=e;
+            }
+        }
+        printf("dense_int_tail hvx_vs_scalar max_error_over_abs_sum=%.3g\n",worst);
+        failures+=!(worst<=1e-5);
+        hexagon_sim_init_timer();
+        hexagon_sim_clear_timer(); hexagon_sim_start_timer();
+        float sink[TAIL];
+        dense_int_tail(TAIL,K,panel,f.input,1,sink,TAIL);
+        hexagon_sim_end_timer(); printf("tail_hvx rows=1 k=%u ",K); hexagon_sim_show_timer(stdout);
+        hexagon_sim_clear_timer(); hexagon_sim_start_timer();
+        dense_int_tail_scalar(TAIL,K,panel,f.input,1,sink,TAIL);
+        hexagon_sim_end_timer(); printf("tail_scalar rows=1 k=%u ",K); hexagon_sim_show_timer(stdout);
+    }
     /* Each row count gives the values of its rows in the six-row call. Q8_0 groups alternate in alignment, so
        the kernel takes unaligned loads. */
     for (unsigned t=0;t<2;++t) {

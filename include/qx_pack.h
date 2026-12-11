@@ -10,7 +10,7 @@ extern "C" {
    and its MTP file. It holds every tensor of that set in set order (912 tensors), so tensor ordinals,
    names and shapes stay those of the set:
    - The routed experts of layers 0 to 39 are 32-row tiles (qx_k_panel.h) in routed records. Their table
-     entries have no bytes. Read them with qx_pack_get, qx_pack_read and qx_pack_read_adjacent.
+     entries have no bytes. Read them with qx_pack_get, qx_pack_read and qx_pack_read_range.
    - A matrix of the projection kernels holds a kernel layout (the types below). The lossless pack keeps the
      source values. The 4.5-bit pack holds Q4_K tiles in place of Q8_0 matrices, and a Q5_K head.
    - Each other tensor holds its source bytes. Q4_0 and IQ4_NL serve as Q8_0 rows, as in qx_weights.
@@ -55,10 +55,8 @@ const char *qx_pack_variant(const qx_pack *pack);
 int qx_pack_get(const qx_pack *pack, unsigned layer, unsigned expert, qx_pack_record *out);
 int qx_pack_read(const qx_pack *pack, unsigned layer, unsigned expert, void *out, size_t capacity);
 enum { QX_PACK_RUN_MAX = 4 };
-/* Read consecutive routed records into separate buffers of at least capacity bytes.
-   Return 1 without reading if padding separates the records, or -1 on error. */
-int qx_pack_read_adjacent(const qx_pack *pack, unsigned layer, unsigned first, unsigned count,
-                          void *const out[], size_t capacity);
+/* Read bytes from offset of a routed record. An offset, a length and an out of 4096-byte multiples read directly. */
+int qx_pack_read_range(const qx_pack *pack, unsigned layer, unsigned expert, uint64_t offset, void *out, size_t bytes);
 #ifdef __cplusplus
 }
 #endif

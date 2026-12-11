@@ -3,6 +3,7 @@
 #include "qx_dsp.h"
 #include "bank_dsp.h"
 #include "activation.h"
+#include "hyper_rows.h"
 #include <math.h>
 #include <stdlib.h>
 #include <string.h>
@@ -152,8 +153,6 @@ typedef struct {
     unsigned ple_next;
 
     prefill_slab *slab;
-    float *hc_sigmoid;
-    unsigned hc_sigmoid_attempted;
     token_row *rows;
     delta_cache *delta[40];
     attention_cache attn[41];
@@ -181,14 +180,11 @@ static void *graph_malloc(graph *g,size_t bytes) {
     return allocation;
 }
 
-enum { HC_SIGMOID_VALUES=1u<<16 };
-
 /* Count live allocation requests. Exclude allocator overhead, stack, RPC mappings, and VTCM. */
 static uint64_t retained(const graph *g) {
     uint64_t bytes=(uint64_t)g->plan_count*sizeof(qg_instruction)+g->bank_bytes[0]+g->bank_bytes[1]-g->mapped_bytes+sizeof(*g)+(uint64_t)g->row_capacity*sizeof(token_row);
     if (g->slab) bytes+=g->slab->bytes;
     if (g->batch) bytes+=sizeof(*g->batch);
-    if (g->hc_sigmoid) bytes+=HC_SIGMOID_VALUES*sizeof(*g->hc_sigmoid);
 #ifdef QX_PREFILL_PROFILE
     if (g->capture) bytes+=sizeof(*g->capture);
 #endif
@@ -220,7 +216,6 @@ static float *reg(token_row *t, unsigned id) {
     float *v[] = {t->hyper,t->norm,t->down,t->up,t->mixed,t->qkv,t->ba,t->key,t->value,t->iq,t->ik,t->core,t->result};
     return v[id];
 }
-static uint16_t half_bits(float v) { __fp16 h = v; uint16_t bits; memcpy(&bits,&h,2); return bits; }
 static float from_half(uint16_t bits) { __fp16 h; memcpy(&h,&bits,2); return h; }
 static float dot(const float *a, const float *b, unsigned n) {
     float sum = 0;
@@ -266,7 +261,7 @@ int qx_dsp_graph_close(void *state) {
 #ifdef QX_PREFILL_PROFILE
     free(g->capture);
 #endif
-    free(g->hc_sigmoid); free(g->rows); free(g->ple_history); free(g); return 0;
+    free(g->rows); free(g->ple_history); free(g); return 0;
 }
 
 static int validate_record(const graph *g,qg_bank_spec s,unsigned slot,unsigned bytes,unsigned *allocation) {
@@ -438,10 +433,7 @@ static int begin(graph *g,const qg_request *p,const uint8_t *data,size_t bytes) 
 
 static void matrix_input(qx_dsp_context *ctx,token_row *rows,unsigned src,unsigned m,unsigned k,uint16_t *a) {
     QX_PROFILE_START(ctx,input_start);
-    for (unsigned j=0;j<m;++j) {
-        const float *x=reg(rows+j,src);
-        for (unsigned i=0;i<k;++i) a[j*k+i]=half_bits(x[i]);
-    }
+    for (unsigned j=0;j<m;++j) qx_half_rows(reg(rows+j,src),k,a+j*k);
     QX_PROFILE_END(ctx,input_start,QX_DSP_PROJECTION_IO);
 }
 
@@ -572,64 +564,29 @@ static int matrix(qx_dsp_context *ctx,graph *g,const qg_request *p,const void *w
 }
 
 static void inject(float *hyper,const float *scales,const float *result) {
-    for (unsigned h=0;h<4;++h) for (unsigned i=0;i<QG_H;++i) hyper[h*QG_H+i]+=scales[h]*result[i];
+    for (unsigned h=0;h<4;++h) hyper_inject(hyper+h*QG_H,scales[h],result,QG_H);
 }
 static void inject_norm(graph *g,const float *w) {
     for (unsigned j=0;j<g->count;++j) {
         token_row *r=g->rows+j;
         for (unsigned h=0;h<4;++h) {
             unsigned offset=h*QG_H;
-            float *in=r->hyper+offset;
-            float injection=r->down[256+h],sum=0;
-            for (unsigned i=0;i<QG_H;++i) {
-                float residual=in[i]+injection*r->result[i];
-                in[i]=residual;
-                sum+=residual*residual;
-            }
-            rms_finish(in,r->norm+offset,w+offset,QG_H,sum);
+            float sum=hyper_inject(r->hyper+offset,r->down[256+h],r->result,QG_H);
+            hyper_rms_finish(r->hyper+offset,r->norm+offset,w+offset,QG_H,sum);
         }
     }
-}
-static void init_hc_sigmoid(graph *g) {
-    if (g->hc_sigmoid_attempted) return;
-    g->hc_sigmoid_attempted=1;
-    float *table=malloc(HC_SIGMOID_VALUES*sizeof(*table));
-    if (!table) return;
-    for (unsigned bits=0;bits<HC_SIGMOID_VALUES;++bits)
-        if ((bits&0x7c00)!=0x7c00) table[bits]=qx_sigmoid(from_half(bits));
-    g->hc_sigmoid=table;
-    record_peak(g,0);
-}
-
-/* The sigmoid of x rounded to binary16. HMX outputs are binary16 values, so the prefill result stays exact. */
-static inline float hc_mix_sigmoid(const float *table,float x) {
-    return fabsf(x)<65504.0f ? table[half_bits(x)] : qx_sigmoid(x);
 }
 
 static void hyper(graph *g,unsigned op,const float *w) {
-    const float *sigmoid=NULL;
-    if (op==QG_HC_MIX) {
-        init_hc_sigmoid(g);
-        sigmoid=g->hc_sigmoid;
-    }
     for (unsigned j=0; j<g->count; ++j) {
         token_row *r=g->rows+j;
         if (op==QG_HC_DOWN) {
-            for (unsigned i=0; i<256; ++i) r->down[i]=qx_silu(r->down[i]*0.25f);
+            hyper_silu_quarter(r->down,256);
             for (unsigned i=256; i<260; ++i) r->down[i]=2*qx_sigmoid(r->down[i]*0.25f);
         } else if (op==QG_HC_NORM) {
-            for (unsigned i=0; i<QG_X; i+=QG_H) rms(r->hyper+i,r->norm+i,w+i,QG_H);
-        } else {
-            if (op==QG_INJECT) inject(r->hyper,r->down+256,r->result);
-            else {
-                memset(r->mixed,0,sizeof(r->mixed));
-                for (unsigned h=0;h<4;++h) for (unsigned i=0;i<QG_H;++i) {
-                    unsigned at=h*QG_H+i;
-                    float gate=sigmoid?hc_mix_sigmoid(sigmoid,r->up[at]):qx_sigmoid(r->up[at]);
-                    r->mixed[i]+=0.25f*gate*r->norm[at];
-                }
-            }
-        }
+            for (unsigned i=0; i<QG_X; i+=QG_H) hyper_rms_finish(r->hyper+i,r->norm+i,w+i,QG_H,hyper_squares(r->hyper+i,QG_H));
+        } else if (op==QG_INJECT) inject(r->hyper,r->down+256,r->result);
+        else hyper_mix(r->up,r->norm,r->mixed,QG_H);
     }
 }
 
@@ -883,7 +840,7 @@ static void qsa_write_cache(attention_cache *c,token_row *r,unsigned pos,
     uint16_t *kv=c->kv+pos*1024;
     for (unsigned h=0;h<2;++h) {
         float *k=r->key+h*256; rms(k,k,w+256,256); rotate(k,rotation);
-        for (unsigned i=0;i<256;++i) { kv[h*256+i]=half_bits(k[i]); kv[512+h*256+i]=half_bits(r->value[h*256+i]); }
+        qx_half_rows(k,256,kv+h*256); qx_half_rows(r->value+h*256,256,kv+512+h*256);
     }
     for (unsigned d=0;d<128;++d) c->tail[d]+=r->ik[d]*0.25f;
     if (total%4==0) {
@@ -1125,7 +1082,7 @@ static int expert(qx_dsp_context *ctx,graph *g,unsigned id,const uint8_t *w,cons
     uint16_t *a=graph_malloc(g,2*m*QG_H); float *y=graph_malloc(g,4*m*QG_H);
     int rc=-2;
     if (a && y) {
-        for (unsigned j=0; j<m; ++j) for (unsigned i=0; i<QG_H; ++i) a[j*QG_H+i]=half_bits(g->rows[picked[j]].mixed[i]);
+        for (unsigned j=0; j<m; ++j) qx_half_rows(g->rows[picked[j]].mixed,QG_H,a+j*QG_H);
         rc=qx_dsp_compact_expert(ctx,m,a,w,types,y);
         unsigned workspace=qx_dsp_workspace_bytes(ctx);
         if (workspace>g->peak_vtcm) g->peak_vtcm=workspace;

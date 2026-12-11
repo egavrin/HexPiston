@@ -32,9 +32,9 @@ int qx_pack_read(const qx_pack *pack,unsigned layer,unsigned expert,void *out,si
     memset(out,expert,bytes);
     return 0;
 }
-int qx_pack_read_adjacent(const qx_pack *pack,unsigned layer,unsigned first,unsigned count,void *const out[],size_t capacity) {
-    (void)pack; (void)layer; (void)first; (void)count; (void)out; (void)capacity;
-    return 1;
+int qx_pack_read_range(const qx_pack *pack,unsigned layer,unsigned expert,uint64_t offset,void *out,size_t bytes) {
+    (void)offset;
+    return qx_pack_read(pack,layer,expert,out,bytes);
 }
 
 /* The scripted DSP. */

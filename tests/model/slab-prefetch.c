@@ -5,12 +5,13 @@
 static pthread_mutex_t lock=PTHREAD_MUTEX_INITIALIZER;
 static pthread_cond_t changed=PTHREAD_COND_INITIALIZER;
 static unsigned reading, rpc_entered, finished, reads;
-static int rpc_status,read_status,split_extent;
+static int rpc_status,read_status;
 static uint8_t lease[128];
+static size_t record_size=sizeof(lease);
 
 int qx_pack_get(const qx_pack *pack,unsigned layer,unsigned expert,qx_pack_record *out) {
     (void)pack; (void)layer; (void)expert;
-    *out=(qx_pack_record){.bytes=sizeof(lease)};
+    *out=(qx_pack_record){.bytes=record_size};
     return 0;
 }
 const qx_tensor *qx_weights_find(const qx_weights *weights,const char *name) {
@@ -32,22 +33,16 @@ static int finish_read(void) {
     return read_status;
 }
 int qx_pack_read(const qx_pack *pack,unsigned layer,unsigned expert,void *out,size_t bytes) {
-    (void)pack;
-    assert(layer==2 && (expert==11 || expert==12 || expert==19) && bytes==sizeof(lease) && out!=lease);
-    start_read();
-    memset(out,expert,bytes);
-    return finish_read();
+    (void)pack; (void)layer; (void)expert; (void)out; (void)bytes;
+    abort();
 }
-int qx_pack_read_adjacent(const qx_pack *pack,unsigned layer,unsigned first,unsigned count,
-                          void *const out[],size_t capacity) {
+/* Byte i of a record holds the expert plus its 4 KiB page number. */
+static uint8_t record_byte(unsigned expert,size_t i) { return (uint8_t)(expert+i/4096); }
+int qx_pack_read_range(const qx_pack *pack,unsigned layer,unsigned expert,uint64_t offset,void *out,size_t bytes) {
     (void)pack;
-    assert(layer==2 && first==11 && count==2 && capacity==sizeof(lease));
-    if (split_extent) return 1;
+    assert(layer==2 && (expert==11 || expert==12 || expert==19) && offset%4096==0 && bytes && offset+bytes<=record_size && out!=lease);
     start_read();
-    for (unsigned i=0;i<count;++i) {
-        assert(out[i]!=lease);
-        memset(out[i],first+i,capacity);
-    }
+    for (size_t i=0;i<bytes;++i) ((uint8_t *)out)[i]=record_byte(expert,offset+i);
     return finish_read();
 }
 int qx_hmx_command(qx_hmx *hmx,uint32_t op,const void *in,size_t ni,void *out,size_t no) {
@@ -68,7 +63,7 @@ int main(void) {
     assert(m);
     m->packet=packet;
     m->layer=2;
-    m->cache.budget=40*2*8192;
+    m->cache.budget=40*2*32768;
     m->cache.arena=aligned_alloc(ROUTED_SLOT_ALIGN,m->cache.budget);
     assert(m->cache.arena && open_routed_pool(m));
     m->route_stage_pending=1;
@@ -102,25 +97,40 @@ int main(void) {
     assert(routed_cache_slot(&m->cache,2,11,sizeof(lease),&hit) && !hit);
     for (unsigned i=0;i<sizeof(lease);++i) assert(lease[i]==0xa5);
 
+    /* A record of three pages and 128 bytes splits into ROUTED_CHUNKS ranges: 3 pages and the remainder. */
     const uint32_t adjacent[]={qg_expert_key(2,11),qg_expert_key(2,12)};
-    for (split_extent=0;split_extent<2;++split_extent) {
-        m->cache.record_bytes[2]=0;
-        reading=rpc_entered=reads=finished=0;
-        rpc_status=read_status=0;
-        usage=(routed_io){0};
-        assert(slab_rpc(m,QG_SLAB_RESUME,p,0,&reply,adjacent,2,&usage)==0);
-        assert(reads==1u+(unsigned)split_extent && finished==reads && !m->readers->pending);
-        assert(usage.pack_ranges==reads && usage.pack_bytes==2*sizeof(lease));
-        ++m->cache.batch;
-        for (unsigned expert=11;expert<=12;++expert) {
-            routed_slot *slot=routed_cache_slot(&m->cache,2,expert,sizeof(lease),&hit);
-            assert(slot && hit && routed_cache_data(slot)[sizeof(lease)-1]==expert);
-        }
+    record_size=3*4096+128;
+    m->cache.record_bytes[2]=0;
+    reading=rpc_entered=reads=finished=0;
+    rpc_status=read_status=0;
+    usage=(routed_io){0};
+    assert(slab_rpc(m,QG_SLAB_RESUME,p,0,&reply,adjacent,2,&usage)==0);
+    assert(reads==2*ROUTED_CHUNKS && finished==reads && !m->readers->pending);
+    assert(usage.pack_ranges==reads && usage.pack_bytes==2*record_size);
+    ++m->cache.batch;
+    for (unsigned expert=11;expert<=12;++expert) {
+        routed_slot *slot=routed_cache_slot(&m->cache,2,expert,record_size,&hit);
+        assert(slot && hit);
+        for (size_t i=0;i<record_size;++i) assert(routed_cache_data(slot)[i]==record_byte(expert,i));
+    }
+    /* Four pages and 3 bytes: the aligned chunk rounds up, so a miss still takes at most ROUTED_CHUNKS ranges. */
+    record_size=4*4096+3;
+    m->cache.record_bytes[2]=0;
+    reading=rpc_entered=reads=finished=0;
+    usage=(routed_io){0};
+    ++m->cache.batch;
+    assert(slab_rpc(m,QG_SLAB_RESUME,p,0,&reply,adjacent,2,&usage)==0);
+    assert(reads<=2*ROUTED_CHUNKS && finished==reads && usage.pack_bytes==2*record_size);
+    ++m->cache.batch;
+    for (unsigned expert=11;expert<=12;++expert) {
+        routed_slot *slot=routed_cache_slot(&m->cache,2,expert,record_size,&hit);
+        assert(slot && hit);
+        for (size_t i=0;i<record_size;++i) assert(routed_cache_data(slot)[i]==record_byte(expert,i));
     }
 
     close_routed_pool(m);
     free(m->cache.arena);
     free(m);
-    puts("PASS slab prefetch overlaps RPC, coalesces adjacent reads, preserves lease bytes, and drains on failure");
+    puts("PASS slab prefetch overlaps RPC, splits a record into ranges, preserves lease bytes, and drains on failure");
     return 0;
 }
