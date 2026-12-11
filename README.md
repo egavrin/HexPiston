@@ -6,20 +6,16 @@ The Android arm64 host reads GGUF weights and calls a custom v81 compute DSP mod
 
 ## Weights
 
-Use revision `5ad37d0645bfce69cab202c1077fad1243e25bed` of `ISTA-DASLab/Qwen4-35B-A3B-GSQ-RCO-GGUF`. The PLE sidecar supplies n-gram embeddings. [File manifest](weights/manifest.json)
+Use revision `a13293c9b6e09d4a3d767b3f5cad8e0b8491eb11` of `ggml-org/Qwen4-35B-A3B-GGUF`: the Q2_K split set and the Q4_0 multi-token prediction (MTP) file. [File manifest](weights/manifest.json)
 
 | File in the release | Bytes | SHA-256 |
-|---|---:|---|
-| `Qwen4-35B-A3B-GSQ-RCO-IQ2_S-00001-of-00002.gguf` | 13,386,391,840 | `d7d93422aa6c6dc9b98aec2e641f4d623c01345e51a7252056694c794e09af11` |
-| `ngram/Qwen4-35B-A3B-ngram-Q8_0.gguf` | 21,760,487,616 | `537fac733dd303202d4d13e517fd27eb0726b4e6452a45ae6540fa5db067ba0e` |
-
-The routed experts come from the Q2_K split set of `ggml-org/Qwen4-35B-A3B-GGUF`: Q2_K gate and up, Q4_K down. The trunk supplies all other weights, including the Q8_0 shared expert. Only `qx-pack` reads these shards. The runtime reads the expert pack, which pins all four source files in its header.
-
-| File in the Q2_K release | Bytes | SHA-256 |
 |---|---:|---|
 | `Qwen4-35B-A3B-Q2_K-00001-of-00003.gguf` | 10,948,256 | `6461af7b5ba3b888925e85cfbd15834705e30e69234c528963170b1ee051efd1` |
 | `Qwen4-35B-A3B-Q2_K-00002-of-00003.gguf` | 23,459,811,904 | `71b83f6501e5356adffa7ae5c4dbb485018e2c47b9c1784b44d903cc31af174f` |
 | `Qwen4-35B-A3B-Q2_K-00003-of-00003.gguf` | 4,393,913,760 | `92caba995e51efe9f9ccca4752f14d4cf753d893e7ed57d5d171483f66a86f8f` |
+| `mtp-Qwen4-35B-A3B-Q4_0.gguf` | 1,087,188,640 | `a0ffbc982c16e9a51d47a1cd71259ee1aef68bcf37f1435b1d6df23949e2ae57` |
+
+The shards hold 882 tensors: Q2_K gate and up and Q4_K down routed experts, Q8_0 attention, shared expert, head and token embedding, BF16 and F32 small tensors, and the IQ4_NL n-gram (PLE) table. The MTP file adds the 30 tensors of block 40. The runtime ignores its own head and token embedding. The reader serves the Q4_0 and IQ4_NL tensors as Q8_0 rows with the same values. The runtime reads the routed experts of blocks 0 to 39 from the expert pack, and every other weight from these four files.
 
 ## Build the expert target
 
@@ -93,11 +89,11 @@ tools/build-android.sh full
 
 For an existing Android tokenizer archive, run `tools/build-android.sh full /absolute/path/to/libqx_tokenizer.a`. The full build checks for all three graph sources and the archive before compilation.
 
-The full build uses ARM64 Android API 31 and cDSP v81. It fixes context at 4,096 tokens, prefill panels at 32 rows, and slabs at up to 2,048 tokens. It uses greedy generation with block-40 MTP width two, mapped expert staging, and a 1,024 MiB routed expert cache. It uses packed Q8_0 and IQ4_XS dense weights, a packed Q5_K head, VTCM for single-row expert scratch, and HVX for gated delta recurrence.
+The full build uses ARM64 Android API 31 and cDSP v81. It fixes context at 4,096 tokens, prefill panels at 32 rows, and slabs at up to 2,048 tokens. It uses greedy generation with block-40 MTP width two, mapped expert staging, and a 1,024 MiB routed expert cache. It uses packed Q8_0 dense weights and head, BF16 token embedding rows rounded from the Q8_0 embedding, VTCM for single-row expert scratch, and HVX for gated delta recurrence.
 
-After prefill installs the resident cDSP plan, the plan verifies two or three rows with the full Q5_K head. If verification accepts only a prefix, the plan replays that prefix. If the output or context limit leaves one row, the runtime uses ordinary decode.
+After prefill installs the resident cDSP plan, the plan verifies two or three rows with the full Q8_0 head. If verification accepts only a prefix, the plan replays that prefix. If the output or context limit leaves one row, the runtime uses ordinary decode.
 
-Place both GGUF files and the expert pack in `/data/local/tmp/qwen4-hexagon-weights/`. Use `qx-run` and its DSP module from the same build. Before timing, run `qx-run verify` to check the pinned GGUF hashes. Run `qx-pack check` while the Q2_K shards are present: it compares pack records with the trunk and the shards.
+Place the four files and the expert pack in `/data/local/tmp/qwen4-hexagon-weights/`. Use `qx-run` and its DSP module from the same build. Before timing, run `qx-run verify` to check the pinned hashes. Opening the pack also verifies them.
 
 ```sh
 adir=/data/local/tmp/qwen4-hexagon-runtime
@@ -105,22 +101,25 @@ adb -t "$ANDROID_TRANSPORT_ID" shell mkdir -p "$adir"
 adb -t "$ANDROID_TRANSPORT_ID" push build/android-full/qx-run build/android-full/qx-pack build/android-full/libqx_rpc_skel.so \
     tokenizer/assets/tiktoken.model "$adir/"
 adb -t "$ANDROID_TRANSPORT_ID" shell 'cd /data/local/tmp/qwen4-hexagon-runtime && chmod 700 qx-run qx-pack &&
-    w=/data/local/tmp/qwen4-hexagon-weights &&
-    trunk="$w/Qwen4-35B-A3B-GSQ-RCO-IQ2_S-00001-of-00002.gguf" &&
-    ple="$w/Qwen4-35B-A3B-ngram-Q8_0.gguf" &&
-    pack="$w/Qwen4-35B-A3B-hybrid-experts.qxpack" &&
-    ./qx-run verify "$trunk" "$ple" > verified-shards.log &&
+    w=/data/local/tmp/qwen4-hexagon-weights && s="$w/Qwen4-35B-A3B-Q2_K" &&
+    files="$s-00001-of-00003.gguf $s-00002-of-00003.gguf $s-00003-of-00003.gguf $w/mtp-Qwen4-35B-A3B-Q4_0.gguf" &&
+    pack="$w/Qwen4-35B-A3B-tiled-experts-v3.qxpack" &&
+    ./qx-run verify $files > verified-shards.log &&
     ADSP_LIBRARY_PATH=$PWD QX_EXPERT_PACK="$pack" \
-        ./qx-run generate "$trunk" "$ple" tiktoken.model 4096 32 8 "The capital of France is"'
+        ./qx-run generate $files tiktoken.model 4096 32 8 "The capital of France is"'
 ```
 
 The final arguments specify the required context and panel values, maximum new tokens, and raw prompt text. Normal generation stops at either end-of-sequence (EOS) token. The benchmark reports `mode=fixed-count-benchmark` and `mtp_width=2`. It includes EOS IDs and continues through them. The first prediction follows prefill.
 
 ```text
-QX_EXPERT_PACK=VERIFIED_PACK qx-run benchmark VERIFIED_TRUNK VERIFIED_PLE TIKTOKEN_MODEL 4096 32 33 RAW_TEXT
+QX_EXPERT_PACK=VERIFIED_PACK qx-run benchmark SHARD1 SHARD2 SHARD3 MTP TIKTOKEN_MODEL 4096 32 33 RAW_TEXT
 ```
 
-`qx-pack build TRUNK Q2K_SHARD1 Q2K_SHARD2 Q2K_SHARD3 EXPERT_PACK` verifies all four pins and writes lossless expert records: routed records from the Q2_K shards and shared records from the trunk. Pack format v3 stores the routed Q2_K and Q4_K projections as 32-row tiles (`include/qx_k_panel.h`). A tile holds the same bytes as the 32 GGUF blocks in the order that the integer kernel reads. Open rejects a v2 pack, so build a new pack after an update. `qx-pack check` takes the same arguments. With Q8_0 shared experts, the pack is 13,219,926,016 bytes. After the check, the Q2_K shards are not needed. Both production commands require `QX_EXPERT_PACK` and use the original GGUF trunk and Q8_0 Engram shard.
+`qx-pack build Q2K_SHARD1 Q2K_SHARD2 Q2K_SHARD3 EXPERT_PACK` verifies the three shard pins and writes lossless expert records from them. Pack format v3 stores the routed Q2_K and Q4_K projections as 32-row tiles (`include/qx_k_panel.h`). A tile holds the same bytes as the 32 GGUF blocks in the order that the integer kernel reads. Open rejects a v2 pack, so build a new pack after an update. The pack is 13,219,926,016 bytes. Its header keeps the pin of the trunk that wrote the shared records of the released pack. The runtime does not read the shared records: it reads the shared expert from the shards. `qx-pack check` takes the same arguments and compares the 10,240 routed records with the shards.
+
+### Fixed weight windows
+
+The runtime maps the non-routed weights into the cDSP in windows of at most 64 MiB. A window that the cDSP cannot map stops publication, and the remaining records use heap copies. Up to 64 windows cover the 32-bit cDSP address space. There is no other fixed-weight byte limit. Each window maps 128 bytes after its last record, because the HVX kernels can read up to 127 bytes past a record. Without this tail, the last Q8_0 record of a window gave a cDSP TLB miss in `dense_int_matmul`.
 
 ### Integer decode path
 

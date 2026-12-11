@@ -14,11 +14,11 @@ typedef struct {
     qx_pack_projection projection[3]; /* Gate, up, down. Offsets are relative to the record. */
 } qx_pack_record;
 
-/* Open verifies the pinned trunk, format header and exact pack length.
-   Keep the trunk handle and both immutable files alive until close.
-   The reader takes the shared layout from the verified trunk descriptors and the routed
-   layout from the build-B formats that the header pins. Open does not read build B.
-   The offline check command compares packed contents against the source. */
+/* Open verifies the pinned model set (qx_weights_open_set), the format header and the exact pack length.
+   Keep the set handle and the immutable files alive until close.
+   The reader takes the shared layout from the set's shared expert descriptors and the routed
+   layout from the Q2_K formats that the header pins. Open reads no tensor data.
+   The runtime reads routed records only. The offline check command compares them against the shards. */
 int qx_pack_open(const char *path, const qx_weights *trunk, qx_pack **out, char *error, size_t capacity);
 void qx_pack_close(qx_pack *pack);
 /* Layers 0..39. Experts 0..255 are routed, 256 is shared.

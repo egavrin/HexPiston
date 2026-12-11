@@ -25,10 +25,7 @@ struct qx_pack {
     qx_pack_record record(unsigned layer,unsigned expert) const;
     std::vector<unsigned char> encode(unsigned layer,unsigned expert) const;
 };
-/* Throw unless the three handles match the pinned build-B shard sizes and SHA-256 values. */
-void verify_routed(const qx_weights *const routed[qxp_routed_shards]);
-/* Verify the pinned trunk and build-B shards, then write the pack. */
-int qxp_build(const qx_weights *trunk,const qx_weights *const routed[qxp_routed_shards],const char *path,
-              char *error,size_t capacity);
+/* Verify the pinned shard set (qx_weights_open_set), then write the pack from it. */
+int qxp_build(const qx_weights *set,const char *path,char *error,size_t capacity);
 /* Write without source verification. Throws on failure and publishes nothing. */
 void qxp_write(const qx_weights *trunk,const qx_weights *const routed[],size_t count,const char *path);

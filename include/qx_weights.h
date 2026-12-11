@@ -9,8 +9,9 @@ extern "C" {
 #endif
 
 typedef struct qx_weights qx_weights;
-/* QX_ROUTED_1..3 are the build-B Q2_K shards that supply routed experts to the expert pack. */
-typedef enum { QX_TRUNK = 0, QX_PLE = 1, QX_ROUTED_1 = 2, QX_ROUTED_2 = 3, QX_ROUTED_3 = 4 } qx_weight_role;
+/* QX_SHARD_1..3 are the pinned ggml-org Q2_K split set. QX_MTP is its Q4_0 multi-token prediction file.
+   QX_MODEL is a handle from qx_weights_open_set: each member must match the pin of its position. */
+typedef enum { QX_SHARD_1 = 0, QX_SHARD_2 = 1, QX_SHARD_3 = 2, QX_MTP = 3, QX_MODEL = 4 } qx_weight_role;
 typedef struct {
     uint64_t io_bytes, io_us, decode_us;
 } qx_weight_stats;
@@ -22,11 +23,13 @@ typedef struct {
 } qx_tensor;
 
 /* Open validates little-endian GGUFv3 structure. Verify checks the pinned size and SHA-256.
+   The reader serves each Q4_0 and IQ4_NL tensor as Q8_0 rows: type, row_bytes, bytes, raw reads and decode
+   use the Q8_0 form, which holds the same values. Raw reads of such a tensor must start and end on a block.
    Descriptors and names remain valid until close. Concurrent reads use independent offsets.
    Keep the file immutable for the lifetime of the handle. Status functions return 0 on success. */
 int qx_weights_open(const char *path, qx_weights **out, char *error, size_t error_capacity);
 int qx_weights_verify(const qx_weights *file, qx_weight_role role, char *error, size_t error_capacity);
-/* Apply best-effort random access advice to the Q8_0 PLE inference handle after verification. */
+/* Apply best-effort random access advice to the file that holds the PLE table. */
 void qx_weights_advise_ple_random(const qx_weights *file);
 void qx_weights_close(qx_weights *file);
 /* Row decode calls sample the enable flag at entry. Counters start disabled.
@@ -40,6 +43,10 @@ const qx_tensor *qx_weights_find(const qx_weights *file, const char *name);
 /* Open a GGUF split set in shard order. Each shard must carry split.no, split.count and
    split.tensors.count, and the shards must hold that many distinct tensors in total. */
 int qx_weights_open_split(const char *const paths[], size_t count, qx_weights *out[], char *error, size_t error_capacity);
+/* Open one handle over a split set and optional extra files. The first file sets split.count, and the
+   first split.count files must form that split set as for qx_weights_open_split. Each later file adds only
+   the tensors whose names the earlier files lack. Ordinals follow file order. */
+int qx_weights_open_set(const char *const paths[], size_t count, qx_weights **out, char *error, size_t error_capacity);
 /* Search the shards in order. On success, owner receives the shard that holds the tensor. */
 const qx_tensor *qx_weights_find_split(const qx_weights *const shards[], size_t count, const char *name,
                                        const qx_weights **owner);
@@ -47,7 +54,7 @@ const qx_tensor *qx_weights_find_split(const qx_weights *const shards[], size_t 
 /* Byte ranges are relative to the tensor. Metadata ranges contain the GGUF-encoded value,
    including length fields for strings and element type/count fields for arrays. */
 int qx_weights_raw(const qx_weights *file, const qx_tensor *tensor, uint64_t offset, void *out, size_t bytes);
-/* Read at most 16 Q8_0 rows of width 128. Capacity counts bytes.
+/* Read at most 16 Q8_0 rows of width 128 from the PLE table (Q8_0 or IQ4_NL in the file). Capacity counts bytes.
    Output preserves request order and duplicates. Optional I/O totals count successful
    batch ranges and bytes, including any gaps between rows in the same physical page. */
 typedef struct { uint32_t ranges, bytes; } qx_row_io;

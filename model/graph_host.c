@@ -28,7 +28,7 @@ typedef struct {
 } fixed_catalog;
 static _Atomic unsigned next_epoch=1;
 struct qx_model {
-    qx_weights *trunk, *ple;
+    qx_weights *trunk;
     const qx_tensor *embedding,*ple_table;
     qx_hmx *hmx;
     uint8_t *packet;
@@ -44,7 +44,7 @@ struct qx_model {
     int readers_disabled;
     uint32_t mtp_ids[QG_CONTEXT];
     qg_instruction *plan;
-    unsigned param_ordinals[911][4];
+    unsigned param_ordinals[QG_TENSORS][4];
     uint32_t *next;
     qx_pack *pack;
     routed_cache cache;
@@ -164,8 +164,8 @@ static unsigned pack_router(qg_bank_spec *spec,uint8_t *raw,unsigned bytes) {
 
 static int read_ple(qx_model *m,const qx_tensor *t,const uint32_t *ids,unsigned n,void *out) {
     qx_row_io io; double start=now();
-    int rc=n<=16 ? qx_weights_ple_rows(m->ple,t,ids,n,out,136*n,&io) :
-                   qx_weights_ple_panel(m->ple,t,ids,n,out,136*n,&io);
+    int rc=n<=16 ? qx_weights_ple_rows(m->trunk,t,ids,n,out,136*n,&io) :
+                   qx_weights_ple_panel(m->trunk,t,ids,n,out,136*n,&io);
     double elapsed=now()-start;
     m->stats.compact_read_seconds+=elapsed;m->stats.compact_read_bytes+=io.bytes;
 #ifdef QX_PREFILL_PROFILE
@@ -199,7 +199,7 @@ static int evict(qx_model *m,unsigned scope) {
 }
 static int stage_fits(qx_model *m,unsigned bytes) {
     return !m->route_stage_pending && m->stats.fixed_windows && m->stats.fixed_windows<QG_WINDOWS &&
-        m->stats.fixed_window_extent+4096+QG_ROUTED_STAGE<=UINT64_C(1792)*1024*1024 && bytes<=QG_ROUTED_STAGE;
+        bytes<=QG_ROUTED_STAGE;
 }
 static int begin_stage(qx_model *m,void **base) {
     if (!m->route_stage) {
@@ -251,9 +251,8 @@ static int upload(qx_model *m,qg_bank_spec spec,unsigned raw_bytes,unsigned *slo
     raw_bytes=pack_router(&spec,bank_data(m),raw_bytes);
     unsigned allocation=qg_param_expands(&spec)?spec.rows*4:raw_bytes;
     unsigned first=routed?QG_FIXED_SLOTS:0,end=routed?QG_BANKS:QG_FIXED_SLOTS;
-    unsigned limit=routed?QG_ROUTED_LIMIT:QG_FIXED_LIMIT;
     if (!raw_bytes || raw_bytes>QX_HMX_SLOT_BYTES-sizeof(qg_request)-sizeof(spec)) return -1;
-    while (m->bank_bytes[routed]+allocation>limit) TRY(evict(m,routed));
+    while (routed && m->bank_bytes[1]+allocation>QG_ROUTED_LIMIT) TRY(evict(m,1));
     unsigned i=first;
     while (i<end && m->bank[i].bytes) ++i;
     if (i==end) {
@@ -295,7 +294,7 @@ static int upload(qx_model *m,qg_bank_spec spec,unsigned raw_bytes,unsigned *slo
 
 static int compact_matrix(qx_model *m,const qx_tensor *t,unsigned src,unsigned dst,unsigned rows,unsigned cols,
                           int head,int draft_head) {
-    if (!t->row_bytes || t->ordinal>=911) return -1;
+    if (!t->row_bytes || t->ordinal>=QG_TENSORS) return -1;
     unsigned cap=((QX_HMX_SLOT_BYTES-sizeof(qg_request)-sizeof(qg_bank_spec))/t->row_bytes)/32*32;
     if (head && cap>QG_HEAD_ROWS) cap=QG_HEAD_ROWS;
     if (!cap || (rows-1)/cap>=256) return -1;
@@ -347,7 +346,8 @@ typedef struct {
 static int describe_expert(qx_model *m,unsigned expert,expert_record *r) {
     *r=(expert_record){.spec={.key=qg_expert_key(m->layer,expert),.kind=QG_BANK_EXPERT}};
     const unsigned limit=QX_HMX_SLOT_BYTES-sizeof(qg_request)-sizeof(r->spec);
-    if (m->layer<40) {
+    /* The pack supplies routed experts of layers 0..39. The shared expert and layer 40 come from the set. */
+    if (m->layer<40 && expert!=QG_EXPERTS) {
         qx_pack_record record;
         TRY(qx_pack_get(m->pack,m->layer,expert,&record));
         if (record.bytes>limit) return -1;
@@ -374,7 +374,7 @@ static int ensure_expert(qx_model *m,unsigned expert,unsigned *result) {
     unsigned slot=find_bank(m,qg_expert_key(m->layer,expert));
     if (slot==QG_BANKS) {
         expert_record r;TRY(describe_expert(m,expert,&r));
-        if (m->layer<40) TRY(compact_read(m,NULL,NULL,0,expert,bank_data(m),r.total));
+        if (m->layer<40 && expert!=QG_EXPERTS) TRY(compact_read(m,NULL,NULL,0,expert,bank_data(m),r.total));
         else {
             unsigned offset=0;
             for (unsigned i=0;i<3;++i) {
@@ -405,7 +405,7 @@ typedef struct { const char *name; unsigned rows,cols; } part;
 static int parameter_request(qx_model *m,unsigned op,const part *parts,unsigned count,int global,
                              qg_request p,void *out,size_t no) {
     const qx_tensor *first=tensor(m,parts[0].name,global);
-    if (!first || first->ordinal>=911) return -1;
+    if (!first || first->ordinal>=QG_TENSORS) return -1;
     unsigned key=first->ordinal*256,slot=find_bank(m,key);
     if (slot==QG_BANKS) {
         qg_bank_spec spec={.key=key,.kind=QG_BANK_PARAM,.type={op}};
@@ -416,7 +416,7 @@ static int parameter_request(qx_model *m,unsigned op,const part *parts,unsigned 
             if (!t || t->rank>2 || t->dims[0]!=cols || t->dims[1]!=rows ||
                 (t->type!=0 && !(t->type==30 && i+1==count)) ||
                 t->bytes>QX_HMX_SLOT_BYTES-sizeof(qg_request)-sizeof(spec)-bytes) return -1;
-            if (i>=4 || t->ordinal>=911) return -1;
+            if (i>=4 || t->ordinal>=QG_TENSORS) return -1;
             m->param_ordinals[first->ordinal][i]=t->ordinal+1;
             TRY(compact_read(m,m->trunk,t,0,0,bank_data(m)+bytes,t->bytes));
             bytes+=t->bytes; spec.rows+=rows*cols;
@@ -497,23 +497,24 @@ static int mixture(qx_model *m) {
     return 0;
 }
 
-int qx_model_open(qx_model **out,qx_weights *trunk,qx_weights *ple,qx_hmx *hmx,unsigned context,unsigned first,unsigned last) {
+int qx_model_open(qx_model **out,qx_weights *trunk,qx_hmx *hmx,unsigned context,unsigned first,unsigned last) {
     if (!out) return -1;
     *out=NULL;
-    if (!hmx || !trunk || !ple || context!=QG_CONTEXT || first || last!=39) return -1;
-    if (qx_weights_count(trunk)!=911 || qx_weights_count(ple)!=1) return -1;
-    const qx_tensor *embedding=qx_weights_find(trunk,"token_embd.weight"),*ple_table=qx_weights_at(ple,0);
+    if (!hmx || !trunk || context!=QG_CONTEXT || first || last!=39) return -1;
+    if (qx_weights_count(trunk)!=QG_TENSORS) return -1;
+    const qx_tensor *embedding=qx_weights_find(trunk,"token_embd.weight"),
+                    *ple_table=qx_weights_find(trunk,"per_layer_token_embd.weight");
     const char *path=getenv("QX_EXPERT_PACK");
     if (!path || !*path) { fprintf(stderr,"set QX_EXPERT_PACK to the verified expert pack path\n"); return -1; }
-    if (!embedding || embedding->rank!=2 || embedding->type!=30 || embedding->dims[0]!=QG_H ||
-        embedding->dims[1]!=QG_VOCAB || embedding->row_bytes!=2*QG_H ||
+    if (!embedding || embedding->rank!=2 || embedding->type!=8 || embedding->dims[0]!=QG_H ||
+        embedding->dims[1]!=QG_VOCAB || embedding->row_bytes!=QG_H/32*34 ||
         !ple_table || ple_table->rank!=2 || ple_table->type!=8 || ple_table->dims[0]!=128 ||
         ple_table->dims[1]!=160003584 || ple_table->row_bytes!=136) return -1;
     qx_model *m=calloc(1,sizeof(*m));
     if (!m) return -2;
     m->packet=malloc(QX_HMX_SLOT_BYTES);
     if (!m->packet) { free(m); return -2; }
-    m->trunk=trunk; m->ple=ple; m->hmx=hmx; m->context=context; m->first=first; m->last=last;
+    m->trunk=trunk; m->hmx=hmx; m->context=context; m->first=first; m->last=last;
     m->embedding=embedding; m->ple_table=ple_table;
     char error[256]={0};
     if (qx_pack_open(path,trunk,&m->pack,error,sizeof(error))) {
@@ -530,7 +531,7 @@ int qx_model_open(qx_model **out,qx_weights *trunk,qx_weights *ple,qx_hmx *hmx,u
     int rc=qx_hmx_reset(hmx);
     if (!rc) rc=rpc(m,QG_INIT,(qg_request){.rows=context,.layer=first,.id=last,.flag=1},0,NULL,0);
     if (rc) { free(m->cache.arena); qx_pack_close(m->pack); free(m->packet); free(m); return rc; }
-    qx_weights_advise_ple_random(ple);
+    qx_weights_advise_ple_random(trunk);
     *out=m; return 0;
 }
 int qx_model_close(qx_model *m) {
@@ -571,19 +572,35 @@ static int output_head(qx_model *m) {
 
 #include "fixed_host.inc"
 
-static int compact_embeddings(qx_model *m,const uint32_t *ids,unsigned count) {
+/* The DSP takes BF16 embedding rows. Round each Q8_0 value to nearest even. */
+static int read_embedding(qx_model *m,uint32_t id,uint8_t *out) {
     const qx_tensor *t=m->embedding;
+    uint8_t row[QG_H/32*34];
+    float values[QG_H];
+    if (id>=t->dims[1] || compact_read(m,m->trunk,t,(uint64_t)id*t->row_bytes,0,row,sizeof(row))) return -1;
+    for (unsigned i=0;i<QG_H;++i) {
+        const uint8_t *block=row+i/32*34;
+        __fp16 d; memcpy(&d,block,2);
+        values[i]=(float)d*(float)(int8_t)block[2+i%32];
+    }
+    for (unsigned i=0;i<QG_H;++i) {
+        uint32_t bits; memcpy(&bits,values+i,4);
+        uint16_t bf=(uint16_t)((bits+0x7fffu+((bits>>16)&1u))>>16);
+        memcpy(out+2*i,&bf,2);
+    }
+    return 0;
+}
+static int compact_embeddings(qx_model *m,const uint32_t *ids,unsigned count) {
     uint32_t *words=payload(m); memcpy(words,ids,count*sizeof(*ids));
     uint8_t *inputs=(uint8_t *)(words+count);
-    for (unsigned i=0;i<count;++i)
-        TRY(compact_read(m,m->trunk,t,(uint64_t)ids[i]*t->row_bytes,0,inputs+i*t->row_bytes,t->row_bytes));
+    for (unsigned i=0;i<count;++i) TRY(read_embedding(m,ids[i],inputs+i*QG_EMBED_BYTES));
     return 0;
 }
 static int forward(qx_model *m,const uint32_t *ids) {
     TRY(prepare_fixed(m));
     unsigned count=m->count;
     TRY(compact_embeddings(m,ids,count));
-    TRY(rpc(m,QG_BEGIN,(qg_request){.rows=count,.flag=2},count*(4+m->embedding->row_bytes),NULL,0));
+    TRY(rpc(m,QG_BEGIN,(qg_request){.rows=count,.flag=2},count*(4+QG_EMBED_BYTES),NULL,0));
     for (m->layer=m->first; m->layer<=m->last; ++m->layer) {
         TRY(layer_prefix(m));
         TRY(mixture(m));

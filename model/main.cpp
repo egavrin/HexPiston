@@ -56,31 +56,29 @@ struct Phase {
 #endif
 };
 struct Session {
-    qx_weights *trunk=nullptr,*ple=nullptr;
+    qx_weights *trunk=nullptr;
     qx_hmx *hmx=nullptr;
     qx_model *model=nullptr;
     bool closed=false;
 #ifdef QX_PREFILL_PROFILE
     qx_prefill_profile prefill_profile{};
 #endif
-    void open_weights(const char *trunk_path,const char *ple_path) {
+    /* The three Q2_K shards in split order, then the MTP file. */
+    void open_weights(char **paths) {
         char error[256]={};
-        if (qx_weights_open(trunk_path,&trunk,error,sizeof(error)) || qx_weights_open(ple_path,&ple,error,sizeof(error)))
-            throw std::runtime_error(error);
+        if (qx_weights_open_set(paths,4,&trunk,error,sizeof(error))) throw std::runtime_error(error);
     }
-    void open_transport(const char *trunk_path,const char *ple_path) {
-        open_weights(trunk_path,ple_path);
-        qx_weights_enable_stats(trunk,1); qx_weights_enable_stats(ple,1);
+    void open_transport(char **paths) {
+        open_weights(paths);
+        qx_weights_enable_stats(trunk,1);
         check(qx_hmx_open(&hmx),"cDSP session");
     }
     void open_graph(unsigned context,unsigned first,unsigned last) {
-        check(qx_model_open(&model,trunk,ple,hmx,context,first,last),"model open");
+        check(qx_model_open(&model,trunk,hmx,context,first,last),"model open");
     }
     void snapshot(Phase &p) const {
         p.start=Clock::now();
-        qx_weight_stats other{};
-        qx_weights_stats(trunk,&p.weights); qx_weights_stats(ple,&other);
-        p.weights.io_bytes+=other.io_bytes; p.weights.io_us+=other.io_us; p.weights.decode_us+=other.decode_us;
+        qx_weights_stats(trunk,&p.weights);
         check(qx_hmx_get_stats(hmx,&p.dsp),"cDSP statistics");
         p.model=qx_model_get_stats(model);
         p.weights.io_bytes+=p.model.compact_read_bytes;
@@ -257,17 +255,15 @@ struct Session {
         closed=true;
         int hrc=close_session(&hmx);
         if (trunk) qx_weights_close(trunk);
-        if (ple) qx_weights_close(ple);
         return rc ? rc : hrc;
     }
     ~Session() { if (!closed) close(); }
 };
 void verify(char **a) {
-    Session s; s.open_weights(a[0],a[1]);
+    Session s; s.open_weights(a);
     char error[256]={};
-    if (qx_weights_verify(s.trunk,QX_TRUNK,error,sizeof(error)) || qx_weights_verify(s.ple,QX_PLE,error,sizeof(error)))
-        throw std::runtime_error(error);
-    check(s.close(),"close"); std::puts("Verified pinned sizes and SHA-256 for trunk and PLE");
+    if (qx_weights_verify(s.trunk,QX_MODEL,error,sizeof(error))) throw std::runtime_error(error);
+    check(s.close(),"close"); std::puts("Verified pinned sizes and SHA-256 for the three Q2_K shards and the MTP file");
 }
 
 void emit_token(qx_tokenizer *tok,uint32_t id) {
@@ -325,8 +321,9 @@ void write_prefill_capture(qx_model *model,const char *path,unsigned layer) {
     }
 }
 #endif
-void generate(char **a,bool fixed_count) {
+void generate(char **files,bool fixed_count) {
     auto start=Clock::now();
+    char **a=files+2; /* Arguments after the four weight files start at a[2]. */
     constexpr unsigned context=QG_CONTEXT,panel=QG_CHUNK,draft_width=QX_OPPO_MTP_WIDTH;
     if (integer(a[3],1,QG_CONTEXT)!=context || integer(a[4],1,QG_SLAB_MAX)!=panel)
         throw std::runtime_error("production requires context 4096 and panel 32");
@@ -353,7 +350,7 @@ void generate(char **a,bool fixed_count) {
         try { worker.thread=std::thread([&prepare_prompt] { prepare_prompt(); }); }
         catch (const std::system_error &) { prepare_prompt(); }
         auto transport_start=Clock::now();
-        try { s.open_transport(a[0],a[1]); }
+        try { s.open_transport(files); }
         catch (...) { transport_error=std::current_exception(); }
         transport_s=seconds(transport_start);
     }
@@ -429,12 +426,12 @@ void generate(char **a,bool fixed_count) {
 }
 int main(int argc,char **argv) {
     try {
-        if (argc==4 && !std::strcmp(argv[1],"verify")) verify(argv+2);
-        else if (argc==9 && !std::strcmp(argv[1],"generate")) generate(argv+2,false);
-        else if (argc==9 && !std::strcmp(argv[1],"benchmark")) generate(argv+2,true);
-        else throw std::runtime_error("usage: qx-run verify TRUNK PLE\n"
-                                     "       qx-run generate VERIFIED_TRUNK VERIFIED_PLE TIKTOKEN_MODEL 4096 32 MAX_NEW RAW_TEXT\n"
-                                     "       qx-run benchmark VERIFIED_TRUNK VERIFIED_PLE TIKTOKEN_MODEL 4096 32 FIXED_COUNT RAW_TEXT");
+        if (argc==6 && !std::strcmp(argv[1],"verify")) verify(argv+2);
+        else if (argc==11 && !std::strcmp(argv[1],"generate")) generate(argv+2,false);
+        else if (argc==11 && !std::strcmp(argv[1],"benchmark")) generate(argv+2,true);
+        else throw std::runtime_error("usage: qx-run verify SHARD1 SHARD2 SHARD3 MTP\n"
+                                     "       qx-run generate SHARD1 SHARD2 SHARD3 MTP TIKTOKEN_MODEL 4096 32 MAX_NEW RAW_TEXT\n"
+                                     "       qx-run benchmark SHARD1 SHARD2 SHARD3 MTP TIKTOKEN_MODEL 4096 32 FIXED_COUNT RAW_TEXT");
     } catch (const std::exception &e) { std::fprintf(stderr,"%s\n",e.what()); return 1; }
     return 0;
 }

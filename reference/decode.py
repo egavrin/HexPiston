@@ -35,6 +35,11 @@ def decode(payload, kind):
     d = None if kind in (14, 29) else b[:, :2].view("<f2").astype(np.float32)
     if kind == 8:
         return (d * b[:, 2:].view(np.int8)).ravel()
+    if kind == 2:
+        return (d * (planes(b[:, 2:], 4, 16).astype(np.float32) - 8)).ravel()
+    if kind == 20:
+        values = np.array([-127,-104,-83,-65,-49,-35,-22,-10,1,13,25,38,53,69,89,113], np.float32)
+        return (d * values[planes(b[:, 2:], 4, 16)]).ravel()
     j = np.arange(count)
     if kind in (12, 13):
         g = j // 32

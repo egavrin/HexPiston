@@ -47,9 +47,25 @@ void decode_bf16(const void *src, float *out, int64_t n) {
     }
 }
 
+// The reader serves Q4_0 and IQ4_NL blocks as Q8_0 blocks with the same scale and values.
+void expand_q8_0(uint32_t type, const uint8_t *src, uint8_t *dst, size_t blocks) {
+    for (size_t b = 0; b < blocks; ++b, src += 18, dst += sizeof(qz_blk_q8_0)) {
+        memcpy(dst, src, 2);
+        auto *q = reinterpret_cast<int8_t *>(dst + 2);
+        for (int i = 0; i < 16; ++i) {
+            int lo = src[2 + i] & 15, hi = src[2 + i] >> 4;
+            q[i] = int8_t(type == 2 ? lo - 8 : qz_iq4_values[lo]);
+            q[i + 16] = int8_t(type == 2 ? hi - 8 : qz_iq4_values[hi]);
+        }
+    }
+}
+
+bool served_as_q8_0(uint32_t type) { return type == 2 || type == 20; }
+
 Format format(uint32_t type) {
     switch (type) {
     case 0:  return {1, 4, decode_f32};
+    case 2:  return {32, 18, nullptr};
     case 8:  return {32, sizeof(qz_blk_q8_0), qz_decode_q8_0};
     case 10: return {256, sizeof(qz_blk_q2_k), qz_decode_q2_k};
     case 12: return {256, sizeof(qz_blk_q4_k), qz_decode_q4_k};
@@ -80,11 +96,10 @@ struct Pin {
 };
 
 constexpr Pin pins[] = {
-    {13386391840, "d7d93422aa6c6dc9b98aec2e641f4d623c01345e51a7252056694c794e09af11"},
-    {21760487616, "537fac733dd303202d4d13e517fd27eb0726b4e6452a45ae6540fa5db067ba0e"},
     {10948256, "6461af7b5ba3b888925e85cfbd15834705e30e69234c528963170b1ee051efd1"},
     {23459811904, "71b83f6501e5356adffa7ae5c4dbb485018e2c47b9c1784b44d903cc31af174f"},
-    {4393913760, "92caba995e51efe9f9ccca4752f14d4cf753d893e7ed57d5d171483f66a86f8f"}
+    {4393913760, "92caba995e51efe9f9ccca4752f14d4cf753d893e7ed57d5d171483f66a86f8f"},
+    {1087188640, "a0ffbc982c16e9a51d47a1cd71259ee1aef68bcf37f1435b1d6df23949e2ae57"}
 };
 
 constexpr uint64_t largest_pin() {
@@ -187,6 +202,10 @@ public:
 struct qx_weights {
     int fd = -1;
     uint64_t size = 0;
+    // A set handle owns its member files. Each tensor records its file and its type in that file.
+    std::vector<std::unique_ptr<qx_weights>> members;
+    struct Source { int fd; uint32_t type; };
+    std::vector<Source> sources;
     std::atomic<bool> measure{false};
     mutable std::atomic<int> verified_role{-1};
     mutable std::atomic<uint64_t> io_bytes{0}, io_ns{0}, decode_ns{0};
@@ -242,6 +261,7 @@ void scan(qx_weights &file) {
         t.offset = header.scalar<uint64_t>();
         require(t.offset % alignment == 0, "unaligned tensor offset");
         file.tensors.push_back(t);
+        file.sources.push_back({file.fd, t.type});
     }
     uint64_t base = (header.position() + alignment - 1) & ~(uint64_t(alignment) - 1);
     std::vector<std::pair<uint64_t, uint64_t>> ranges;
@@ -255,6 +275,31 @@ void scan(qx_weights &file) {
     std::sort(ranges.begin(), ranges.end());
     for (size_t i = 1; i < ranges.size(); ++i)
         require(ranges[i - 1].second <= ranges[i].first, "overlapping tensors");
+    for (auto &t : file.tensors) {
+        if (!served_as_q8_0(t.type)) continue;
+        t.row_bytes = t.row_bytes / 18 * sizeof(qz_blk_q8_0);
+        t.bytes = t.bytes / 18 * sizeof(qz_blk_q8_0);
+        t.type = 8;
+    }
+}
+
+const qx_weights::Source &source(const qx_weights *file, const qx_tensor *t) { return file->sources[t->ordinal]; }
+
+// Read bytes at a tensor-relative offset of the served form. Expanded tensors need whole blocks.
+bool read_tensor(const qx_weights *file, const qx_tensor *t, uint64_t pos, void *out, size_t bytes) {
+    const auto &src = source(file, t);
+    if (!served_as_q8_0(src.type)) return read_at(src.fd, t->offset + pos, out, bytes);
+    constexpr size_t q8 = sizeof(qz_blk_q8_0);
+    if (pos % q8 || bytes % q8) return false;
+    uint8_t packed[18 * 256];
+    auto *dst = static_cast<uint8_t *>(out);
+    for (size_t done = 0; done < bytes / q8;) {
+        size_t n = std::min<size_t>(bytes / q8 - done, 256);
+        if (!read_at(src.fd, t->offset + (pos / q8 + done) * 18, packed, n * 18)) return false;
+        expand_q8_0(src.type, packed, dst + done * q8, n);
+        done += n;
+    }
+    return true;
 }
 
 uint64_t file_size(int fd) {
@@ -302,7 +347,7 @@ int decode(const qx_weights *file, const qx_tensor *t, uint64_t expert,
             size_t bytes = n * f.bytes, values = n * f.width;
             Clock::time_point start, read_done;
             if (measure) start = Clock::now();
-            if (!read_at(file->fd, pos, encoded.data(), bytes)) return -1;
+            if (!read_tensor(file, t, pos - t->offset, encoded.data(), bytes)) return -1;
             if (measure) read_done = Clock::now();
             if constexpr (std::is_same_v<T, float>) {
                 f.decode(encoded.data(), out, values);
@@ -349,7 +394,14 @@ int qx_weights_open(const char *path, qx_weights **out, char *error, size_t capa
 
 int qx_weights_verify(const qx_weights *file, qx_weight_role role, char *error, size_t capacity) {
     try {
-        require(file && role >= QX_TRUNK && role <= QX_ROUTED_3, "invalid model role or handle");
+        require(file && role >= QX_SHARD_1 && role <= QX_MODEL, "invalid model role or handle");
+        if (role == QX_MODEL) {
+            require(!file->members.empty() && file->members.size() <= QX_MTP + 1, "pinned model set required");
+            for (size_t i = 0; i < file->members.size(); ++i)
+                if (qx_weights_verify(file->members[i].get(), qx_weight_role(i), error, capacity)) return -1;
+            return 0;
+        }
+        require(file->members.empty(), "a set handle has no single pin");
         const auto &pin = pins[role];
         require(file->size == pin.bytes && file_size(file->fd) == pin.bytes, "pinned size mismatch");
         if (file->verified_role.load() == role) return 0;
@@ -366,9 +418,8 @@ int qx_weights_verify(const qx_weights *file, qx_weight_role role, char *error, 
 
 void qx_weights_advise_ple_random(const qx_weights *file) {
 #ifdef POSIX_FADV_RANDOM
-    const qx_tensor *table = qx_weights_at(file, 0);
-    if (table && is_ple_table(*table))
-        (void)posix_fadvise(file->fd, 0, 0, POSIX_FADV_RANDOM);
+    for (size_t i = 0; i < qx_weights_count(file); ++i)
+        if (is_ple_table(file->tensors[i])) (void)posix_fadvise(file->sources[i].fd, 0, 0, POSIX_FADV_RANDOM);
 #else
     (void)file;
 #endif
@@ -434,6 +485,44 @@ int qx_weights_open_split(const char *const paths[], size_t count, qx_weights *o
     }
 }
 
+int qx_weights_open_set(const char *const paths[], size_t count, qx_weights **out, char *error, size_t capacity) {
+    if (!out) return failure(error, capacity, "missing output handle");
+    *out = nullptr;
+    if (!paths || !count) return failure(error, capacity, "invalid GGUF file set");
+    try {
+        auto set = std::make_unique<qx_weights>();
+        {
+            qx_weights *first = nullptr;
+            if (qx_weights_open(paths[0], &first, error, capacity)) return -1;
+            set->members.emplace_back(first);
+        }
+        uint64_t split = split_value(*set->members[0], "split.count", 2, 2);
+        require(split && split <= count, "GGUF split set incomplete");
+        set->members.clear();
+        std::vector<qx_weights *> shards(split);
+        if (qx_weights_open_split(paths, split, shards.data(), error, capacity)) return -1;
+        for (auto *shard : shards) set->members.emplace_back(shard);
+        for (size_t i = split; i < count; ++i) {
+            qx_weights *extra = nullptr;
+            if (qx_weights_open(paths[i], &extra, error, capacity)) return -1;
+            set->members.emplace_back(extra);
+        }
+        for (const auto &member : set->members)
+            for (const auto &t : member->tensors) {
+                if (set->names.count(t.name)) continue;
+                set->names.emplace(t.name, set->tensors.size());
+                qx_tensor merged = t;
+                merged.ordinal = set->tensors.size();
+                set->tensors.push_back(merged);
+                set->sources.push_back(member->sources[t.ordinal]);
+            }
+        *out = set.release();
+        return 0;
+    } catch (const std::exception &e) {
+        return failure(error, capacity, e.what());
+    }
+}
+
 const qx_tensor *qx_weights_find_split(const qx_weights *const shards[], size_t count, const char *name,
                                        const qx_weights **owner) {
     for (size_t i = 0; shards && i < count; ++i)
@@ -446,16 +535,24 @@ const qx_tensor *qx_weights_find_split(const qx_weights *const shards[], size_t 
 
 int qx_weights_raw(const qx_weights *file, const qx_tensor *t, uint64_t offset, void *out, size_t bytes) {
     if (!owns(file, t) || (!out && bytes) || !within(offset, bytes, t->bytes)) return -1;
-    return read_at(file->fd, t->offset + offset, out, bytes) ? 0 : -1;
+    return read_tensor(file, t, offset, out, bytes) ? 0 : -1;
 }
 
 template<size_t limit, bool merge_page_gaps>
 static int ple_rows(const qx_weights *file, const qx_tensor *t, const uint32_t *rows,
                     size_t count, void *out, size_t capacity, qx_row_io *io) {
-    constexpr size_t stride = ple_row_bytes, page = 4096;
+    constexpr size_t page = 4096;
     if (io) *io = {};
-    if (!owns(file, t) || !is_ple_table(*t) || count > limit || capacity < count * stride ||
+    if (!owns(file, t) || !is_ple_table(*t) || count > limit || capacity < count * ple_row_bytes ||
         (count && (!rows || !out))) return -1;
+    const auto &src = source(file, t);
+    const bool expand = served_as_q8_0(src.type);
+    const size_t stride = expand ? 72 : ple_row_bytes;
+    auto row_out = [&](size_t slot, const uint8_t *row) {
+        uint8_t *dst = static_cast<uint8_t *>(out) + slot * ple_row_bytes;
+        if (expand) expand_q8_0(src.type, row, dst, 4);
+        else memcpy(dst, row, stride);
+    };
 
     struct Request { uint64_t offset; size_t slot; };
     std::array<Request, limit> requests;
@@ -465,8 +562,7 @@ static int ple_rows(const qx_weights *file, const qx_tensor *t, const uint32_t *
     }
     std::sort(requests.begin(), requests.begin() + count,
               [](const Request &a, const Request &b) { return a.offset < b.offset; });
-    uint8_t scratch[page + 2 * stride];
-    auto *dst = static_cast<uint8_t *>(out);
+    uint8_t scratch[page + 2 * ple_row_bytes];
     qx_row_io totals{};
     for (size_t first = 0; first < count;) {
         uint64_t start = requests[first].offset, end = start + stride;
@@ -479,13 +575,8 @@ static int ple_rows(const qx_weights *file, const qx_tensor *t, const uint32_t *
             ++next;
         }
         size_t bytes = end - start;
-        if (next == first + 1) {
-            if (!read_at(file->fd, start, dst + requests[first].slot * stride, stride)) return -1;
-        } else {
-            if (!read_at(file->fd, start, scratch, bytes)) return -1;
-            for (size_t i = first; i < next; ++i)
-                memcpy(dst + requests[i].slot * stride, scratch + (requests[i].offset - start), stride);
-        }
+        if (!read_at(src.fd, start, scratch, bytes)) return -1;
+        for (size_t i = first; i < next; ++i) row_out(requests[i].slot, scratch + (requests[i].offset - start));
         ++totals.ranges;
         totals.bytes += bytes;
         first = next;

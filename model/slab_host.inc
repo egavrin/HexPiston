@@ -94,7 +94,7 @@ static int slab_run(qx_model *m,const uint32_t *ids,unsigned count,unsigned pane
     for (unsigned off=0;off<count;off+=panel) {
         unsigned n=count-off<panel?count-off:panel;
         TRY(compact_embeddings(m,ids+off,n));
-        TRY(rpc(m,QG_SLAB_FILL,(qg_request){.start=off,.rows=n},n*(4+m->embedding->row_bytes),NULL,0));
+        TRY(rpc(m,QG_SLAB_FILL,(qg_request){.start=off,.rows=n},n*(4+QG_EMBED_BYTES),NULL,0));
     }
 
     qg_request p={.layer=m->epoch,.start=m->position,.rows=count,.flag=next!=NULL};

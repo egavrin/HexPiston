@@ -33,7 +33,7 @@ static int fixed_window(qx_dsp_context *ctx,graph *g,qg_request p,const uint8_t 
         if (size!=e->bytes) expanded+=size;
         alloc+=size;end=e->offset+e->bytes;
     }
-    if (end!=span.length || g->window_expanded+expanded>(1u<<20) || g->bank_bytes[0]+alloc>QG_FIXED_LIMIT) return -1;
+    if (end!=span.length || g->window_expanded+expanded>(1u<<20)) return -1;
     *accepted=0;
     qx_bank_lease *lease=g->window+p.id;
     QX_PROFILE_START(ctx,start);

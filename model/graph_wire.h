@@ -27,8 +27,10 @@ enum qg_opcode {
     QG_PREFILL_CAPTURE=318,
 #endif
 };
-enum { QG_HEAD_ROWS=1024, QG_DENSE_KEYS=911*256, QG_FIXED_SLOTS=2048, QG_ROUTED_SLOTS=512,
-       QG_BANKS=QG_FIXED_SLOTS+QG_ROUTED_SLOTS, QG_FIXED_LIMIT=1800u<<20, QG_ROUTED_LIMIT=512u<<20 };
+/* The model set holds 882 shard tensors and 30 MTP layer tensors. Dense keys are ordinal*256+window. */
+enum { QG_TENSORS=912, QG_EMBED_BYTES=2*QG_H };
+enum { QG_HEAD_ROWS=1024, QG_DENSE_KEYS=QG_TENSORS*256, QG_FIXED_SLOTS=2048, QG_ROUTED_SLOTS=512,
+       QG_BANKS=QG_FIXED_SLOTS+QG_ROUTED_SLOTS, QG_ROUTED_LIMIT=512u<<20 };
 enum { QG_BANK_MATRIX, QG_BANK_EXPERT, QG_BANK_PARAM, QG_BANK_HEAD };
 typedef struct {
     uint32_t key,kind,type[3],rows,cols;
@@ -41,7 +43,9 @@ static inline int qg_param_expands(const qg_bank_spec *s) {
     return s->kind==QG_BANK_PARAM && s->cols!=s->rows && !qg_router_bf16(s);
 }
 enum { QG_STAGE_UNAVAILABLE=2 };
-enum { QG_WINDOWS=28, QG_WINDOW_ALIGN=128, QG_ROUTED_STAGE=12u<<20 };
+/* 64 windows of at most 64 MiB span the 32-bit DSP address space. A failed map stops publication. */
+/* Unaligned HVX loads of a record can touch up to 127 bytes after it. The tail keeps them mapped. */
+enum { QG_WINDOWS=64, QG_WINDOW_ALIGN=128, QG_WINDOW_TAIL=128, QG_ROUTED_STAGE=12u<<20 };
 /* The record kind selects its layout descriptor. Version zero preserves raw GGUF bytes. */
 typedef struct { uint32_t version,type,rows; } qg_dense_window;
 typedef struct {

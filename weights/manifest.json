@@ -1,42 +1,30 @@
 {
-  "repository": "ISTA-DASLab/Qwen4-35B-A3B-GSQ-RCO-GGUF",
-  "revision": "5ad37d0645bfce69cab202c1077fad1243e25bed",
+  "repository": "ggml-org/Qwen4-35B-A3B-GGUF",
+  "revision": "a13293c9b6e09d4a3d767b3f5cad8e0b8491eb11",
   "files": [
     {
-      "role": "trunk",
-      "path": "Qwen4-35B-A3B-GSQ-RCO-IQ2_S-00001-of-00002.gguf",
-      "bytes": 13386391840,
-      "sha256": "d7d93422aa6c6dc9b98aec2e641f4d623c01345e51a7252056694c794e09af11"
+      "role": "shard-1",
+      "path": "Qwen4-35B-A3B-Q2_K-00001-of-00003.gguf",
+      "bytes": 10948256,
+      "sha256": "6461af7b5ba3b888925e85cfbd15834705e30e69234c528963170b1ee051efd1"
     },
     {
-      "role": "ple",
-      "path": "ngram/Qwen4-35B-A3B-ngram-Q8_0.gguf",
-      "bytes": 21760487616,
-      "sha256": "537fac733dd303202d4d13e517fd27eb0726b4e6452a45ae6540fa5db067ba0e"
+      "role": "shard-2",
+      "path": "Qwen4-35B-A3B-Q2_K-00002-of-00003.gguf",
+      "bytes": 23459811904,
+      "sha256": "71b83f6501e5356adffa7ae5c4dbb485018e2c47b9c1784b44d903cc31af174f"
+    },
+    {
+      "role": "shard-3",
+      "path": "Qwen4-35B-A3B-Q2_K-00003-of-00003.gguf",
+      "bytes": 4393913760,
+      "sha256": "92caba995e51efe9f9ccca4752f14d4cf753d893e7ed57d5d171483f66a86f8f"
+    },
+    {
+      "role": "mtp",
+      "path": "mtp-Qwen4-35B-A3B-Q4_0.gguf",
+      "bytes": 1087188640,
+      "sha256": "a0ffbc982c16e9a51d47a1cd71259ee1aef68bcf37f1435b1d6df23949e2ae57"
     }
-  ],
-  "routed_experts": {
-    "repository": "ggml-org/Qwen4-35B-A3B-GGUF",
-    "revision": "a13293c9b6e09d4a3d767b3f5cad8e0b8491eb11",
-    "files": [
-      {
-        "role": "routed-1",
-        "path": "Qwen4-35B-A3B-Q2_K-00001-of-00003.gguf",
-        "bytes": 10948256,
-        "sha256": "6461af7b5ba3b888925e85cfbd15834705e30e69234c528963170b1ee051efd1"
-      },
-      {
-        "role": "routed-2",
-        "path": "Qwen4-35B-A3B-Q2_K-00002-of-00003.gguf",
-        "bytes": 23459811904,
-        "sha256": "71b83f6501e5356adffa7ae5c4dbb485018e2c47b9c1784b44d903cc31af174f"
-      },
-      {
-        "role": "routed-3",
-        "path": "Qwen4-35B-A3B-Q2_K-00003-of-00003.gguf",
-        "bytes": 4393913760,
-        "sha256": "92caba995e51efe9f9ccca4752f14d4cf753d893e7ed57d5d171483f66a86f8f"
-      }
-    ]
-  }
+  ]
 }

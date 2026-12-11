@@ -42,9 +42,9 @@ void run_startup(Prompt prompt_input,Open open_result,const char *expected) {
     open_entered=transport_entered=tokenizer_entered=encode_finished=graph_entered=transport_closed=false;
     prompt_case=prompt_input;
     open_case=open_result;
-    char trunk[]="trunk",ple[]="ple",vocab[]="vocab",context[]="4096",chunk[]="32",cap[]="1";
+    char s1[]="s1",s2[]="s2",s3[]="s3",mtp[]="mtp",vocab[]="vocab",context[]="4096",chunk[]="32",cap[]="1";
     char prompt[]={prompt_case==Prompt::malformed ? '\xff' : 'x','\0'};
-    char *args[]={trunk,ple,vocab,context,chunk,cap,prompt};
+    char *args[]={s1,s2,s3,mtp,vocab,context,chunk,cap,prompt};
     try {
         generate(args,false);
         assert(!expected);
@@ -86,7 +86,8 @@ int64_t qx_tokenizer_encode(const qx_tokenizer *,const char *text,size_t bytes,i
 int64_t qx_tokenizer_decode_token(const qx_tokenizer *,uint32_t,char *,size_t) { std::abort(); }
 int qx_tokenizer_is_eos(uint32_t id) { return id==1; }
 
-int qx_weights_open(const char *,qx_weights **out,char *error,size_t capacity) {
+int qx_weights_open_set(const char *const paths[],size_t count,qx_weights **out,char *error,size_t capacity) {
+    assert(count==4 && !std::strcmp(paths[0],"s1") && !std::strcmp(paths[3],"mtp"));
     if (open_case==Open::weight_failure) {
         meet_tokenizer();
         std::snprintf(error,capacity,"cannot open GGUF file");
@@ -119,8 +120,9 @@ int qx_hmx_close(qx_hmx **session) {
     return 0;
 }
 int qx_hmx_get_stats(qx_hmx *,qx_hmx_stats *) { return 0; }
+int qx_hmx_dsp_counters(qx_hmx *,qx_dsp_counters *) { return 0; }
 
-int qx_model_open(qx_model **out,qx_weights *,qx_weights *,qx_hmx *hmx,unsigned context,unsigned first,unsigned last) {
+int qx_model_open(qx_model **out,qx_weights *,qx_hmx *hmx,unsigned context,unsigned first,unsigned last) {
     assert(std::this_thread::get_id()==main_thread && encode_finished);
     assert(hmx==&transport && context==QG_CONTEXT && first==0 && last==39);
     graph_entered=true;

@@ -70,7 +70,7 @@ def check(lib, tmp):
         (13, 256, one + bytes(2) + bytes([1]) * 4 + bytes(4) + bytes([1]) * 4 + bytes([255]) * 32 + bytes([0x33]) * 128, 19),
         (14, 256, bytes(192) + bytes([2]) * 16 + one, -64),
         (10, 256, bytes([0x13]) * 16 + bytes([0xaa]) * 64 + one + one, 5),
-        (20, 32, one + bytes(16), -127),
+        (20, 32, one + bytes(16), -127), (2, 32, one + bytes([0x88]) * 16, 0),
         (16, 256, one + bytes(64), 1), (17, 256, one + bytes(72), 1),
         (18, 256, one + bytes(96), 1), (19, 256, one + bytes(48), -0.875),
         (21, 256, one + bytes(108), 1), (22, 256, one + bytes(80), 1),
@@ -93,7 +93,9 @@ def check(lib, tmp):
     for idx, (kind, width, block, expected) in enumerate(blocks):
         t = find(h, str(kind).encode())
         assert C.addressof(t.contents) == C.addressof(at(h, idx).contents)
-        assert tuple(t.contents.dims) == (width, 1, 1, 1) and t.contents.row_bytes == len(block)
+        # Q4_0 and IQ4_NL blocks read as Q8_0 blocks with the same values.
+        served = (8, 34) if kind in (2, 20) else (kind, len(block))
+        assert tuple(t.contents.dims) == (width, 1, 1, 1) and (t.contents.type, t.contents.row_bytes) == served
         for func, dtype in zip(decode, (C.c_float, C.c_uint16)):
             out = (dtype * width)()
             assert func(h, t, 0, 0, 1, out, width) == 0
@@ -182,7 +184,44 @@ def check_split(lib, tmp):
            good[:2] + [shard(2, 3, 2, [])]]
     for samples in bad:
         assert attempt(samples)[0] != 0
-    return len(bad)
+    return len(bad) + check_set(lib, tmp, shard, attempt)
+
+def check_set(lib, tmp, shard, attempt):
+    """A set handle merges the split set and adds only new names from a later file, in file order."""
+    open_set = bind(lib, "open_set", [C.POINTER(S), N, C.POINTER(P), P, N])
+    find = bind(lib, "find", [P, S], C.POINTER(Tensor))
+    at = bind(lib, "at", [P, N], C.POINTER(Tensor))
+    count = bind(lib, "count", [P], N)
+    raw = bind(lib, "raw", [P, P, U, P, N])
+    decode = bind(lib, "f32", [P, P, U, U, U, P, N])
+    verify = bind(lib, "verify", [P, C.c_int, P, N])
+    close = bind(lib, "close", [P], None)
+    q4 = pack("e", 2.0) + bytes([0x9f] * 16)
+    extra = fixture([(b"c", [1], 0, pack("f", 9)), (b"blk.40.q", [32], 2, q4)])
+    samples = [shard(0, 3, 3, []), shard(1, 3, 3, [(b"a", 1), (b"b", 2)]), shard(2, 3, 3, [(b"c", 3)]), extra]
+    paths = []
+    for i, data in enumerate(samples):
+        path = tmp / f"set-{i}.gguf"
+        path.write_bytes(data)
+        paths.append(os.fsencode(path))
+    h, err = P(), C.create_string_buffer(256)
+    assert open_set((S * 4)(*paths), 4, C.byref(h), err, len(err)) == 0, err.value
+    assert count(h) == 4 and [at(h, i).contents.name for i in range(4)] == [b"a", b"b", b"c", b"blk.40.q"]
+    out = (C.c_float * 32)()
+    assert decode(h, find(h, b"c"), 0, 0, 1, out, 1) == 0 and out[0] == 3
+    t = find(h, b"blk.40.q")
+    assert t.contents.ordinal == 3 and (t.contents.type, t.contents.row_bytes) == (8, 34)
+    assert decode(h, t, 0, 0, 1, out, 32) == 0 and list(out) == [14.0] * 16 + [2.0] * 16
+    block = C.create_string_buffer(34)
+    assert raw(h, t, 0, block, 34) == 0 and block.raw == pack("e", 2.0) + bytes([7]) * 16 + bytes([1]) * 16
+    assert verify(h, 4, err, len(err)) != 0 and verify(h, 0, err, len(err)) != 0
+    close(h)
+    rejected = 0
+    for bad in (paths[1:], paths[:2]):
+        h = P()
+        assert open_set((S * len(bad))(*bad), len(bad), C.byref(h), err, len(err)) != 0 and not h
+        rejected += 1
+    return rejected
 
 def main():
     with tempfile.TemporaryDirectory() as name:

@@ -91,11 +91,10 @@ static int resident_plan(qx_model *m,unsigned start,const uint32_t *ids,unsigned
                 TRY(read_ple(m,m->ple_table,reply.value,reply.count,payload(m)));
                 continue;
             }
-            const qx_tensor *t=m->embedding;
             uint32_t token=ids[0];
             if (!ordinary || reply.count!=1 || reply.value[0]!=token) return -1;
-            bytes=2*QG_H;
-            TRY(compact_read(m,m->trunk,t,(uint64_t)token*bytes,0,payload(m),bytes));
+            bytes=QG_EMBED_BYTES;
+            TRY(read_embedding(m,token,payload(m)));
         } else if (reply.kind==QG_NEED_EXPERTS) {
             qg_request publish={.layer=m->epoch,.start=m->position,.id=ticket};
             TRY(refill_layer(m,&reply,ordinary,publish,NULL,NULL));

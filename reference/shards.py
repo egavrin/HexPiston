@@ -19,7 +19,7 @@ PLE = ("ngram/Qwen4-35B-A3B-ngram-Q8_0.gguf", 21760487616,
        "537fac733dd303202d4d13e517fd27eb0726b4e6452a45ae6540fa5db067ba0e")
 # Type id, name, elements per block, packed bytes.
 FORMATS = {i: (name, elements, size) for i, name, elements, size in [
-    (0, "F32", 1, 4), (30, "BF16", 1, 2), (8, "Q8_0", 32, 34),
+    (0, "F32", 1, 4), (30, "BF16", 1, 2), (8, "Q8_0", 32, 34), (2, "Q4_0", 32, 18), (20, "IQ4_NL", 32, 18),
     (12, "Q4_K", 256, 144), (13, "Q5_K", 256, 176), (14, "Q6_K", 256, 210),
     (16, "IQ2_XXS", 256, 66), (17, "IQ2_XS", 256, 74), (18, "IQ3_XXS", 256, 98),
     (19, "IQ1_S", 256, 50), (21, "IQ3_S", 256, 110), (22, "IQ2_S", 256, 82),

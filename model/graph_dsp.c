@@ -320,7 +320,7 @@ static int upload(graph *g,unsigned slot,const uint8_t *data,size_t bytes,uint32
     unsigned size;
     if (validate_record(g,s,slot,bytes,&size)) return -1;
     int routed=slot>=QG_FIXED_SLOTS;
-    if (g->bank_bytes[routed]+size>(routed?QG_ROUTED_LIMIT:QG_FIXED_LIMIT)) return -1;
+    if (routed && g->bank_bytes[1]+size>QG_ROUTED_LIMIT) return -1;
     *accepted=0;
     unsigned group=qg_copy_group(&s);
     if (g->copy_bytes[group]+size>qg_copy_limit(group)) return -1;

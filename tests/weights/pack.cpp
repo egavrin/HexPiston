@@ -174,8 +174,7 @@ int main(int argc, char **argv) {
     unlink(path.c_str());
 
     // The pinned build refuses synthetic sources, and an interrupted write publishes nothing.
-    const qx_weights *const three[] = {routed[0], routed[1], routed[2]};
-    assert(qxp_build(trunk, three, path.c_str(), error, sizeof(error)) && access(path.c_str(), F_OK) != 0);
+    assert(qxp_build(trunk, path.c_str(), error, sizeof(error)) && access(path.c_str(), F_OK) != 0);
     pid_t pid = fork();
     assert(pid >= 0);
     if (!pid) {

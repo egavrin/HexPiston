@@ -12,7 +12,8 @@
 #include <unistd.h>
 
 // Version 3 has a canonical header. Each layer stores 256 routed records and its shared record.
-// The header pins the trunk, then build-B shards 1 to 3, which supply the routed records.
+// The header pins the trunk that wrote the shared records of the released pack, then the Q2_K shards 1 to 3,
+// which supply the routed records. The runtime reads the shared expert from the shards, not from the pack.
 // Routed projections hold the build-B Q2_K and Q4_K rows as 32-row tiles (qx_k_panel.h), a lossless relayout.
 // Version 2 held the GGUF rows. Its header no longer matches, so open rejects it.
 const std::array<unsigned char, qxp_alignment> qxp_header = [] {
@@ -31,18 +32,10 @@ int fail(char *error,size_t cap,const char *why) {
     if (error && cap) snprintf(error,cap,"%s",why);
     return -1;
 }
-void verify(const qx_weights *trunk) {
+void verify(const qx_weights *set) {
     char error[128];
-    if (qx_weights_verify(trunk,QX_TRUNK,error,sizeof(error))) throw std::runtime_error(error);
+    if (qx_weights_verify(set,QX_MODEL,error,sizeof(error))) throw std::runtime_error(error);
 }
-}
-void verify_routed(const qx_weights *const routed[qxp_routed_shards]) {
-    char error[128];
-    for (unsigned i=0;i<qxp_routed_shards;++i)
-        if (qx_weights_verify(routed[i],qx_weight_role(QX_ROUTED_1+i),error,sizeof(error)))
-            throw std::runtime_error("build-B shard "+std::to_string(i+1)+": "+error);
-}
-namespace {
 bool read_all(int fd,uint64_t offset,void *out,size_t bytes) {
     auto *dst = static_cast<unsigned char *>(out);
     while (bytes) {
@@ -235,15 +228,13 @@ void qxp_write(const qx_weights *trunk,const qx_weights *const routed[],size_t c
     hash.finish();
     printf("bytes=%llu sha256=%s\n",(unsigned long long)layout.size,picosha2::get_hash_hex_string(hash).c_str());
 }
-int qxp_build(const qx_weights *trunk,const qx_weights *const routed[qxp_routed_shards],const char *path,
-              char *error,size_t capacity) {
+int qxp_build(const qx_weights *set,const char *path,char *error,size_t capacity) {
     try {
         require(path,"missing pack path");
         struct stat st;
         require(lstat(path,&st)<0 && errno==ENOENT,"output pack already exists or is inaccessible");
-        verify(trunk);
-        verify_routed(routed);
-        qxp_write(trunk,routed,qxp_routed_shards,path);
+        verify(set);
+        qxp_write(set,&set,1,path);
         return 0;
     } catch (const std::exception &e) { return fail(error,capacity,e.what()); }
 }

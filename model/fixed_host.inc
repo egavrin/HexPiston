@@ -35,7 +35,7 @@ static unsigned pack_windows(fixed_catalog *c,unsigned used[QG_WINDOWS],int rese
         fixed_record *r=c->records+i;r->window=QG_WINDOWS;
         for (unsigned w=0;w<QG_WINDOWS-(unsigned)reserve_stage;++w) {
             unsigned off=(used[w]+QG_WINDOW_ALIGN-1)&~(QG_WINDOW_ALIGN-1);
-            if (r->bytes>QX_HMX_BANK_MAX_PAYLOAD-off) continue;
+            if (r->bytes>QX_HMX_BANK_MAX_PAYLOAD-QG_WINDOW_TAIL-off) continue;
             r->offset=off;r->window=w;used[w]=off+r->bytes;
             if (windows<=w) windows=w+1;
             break;
@@ -112,7 +112,7 @@ static int publish_fixed(qx_model *m,const fixed_catalog *c,unsigned w,unsigned 
     if (!n || records[n-1]->offset+records[n-1]->bytes!=capacity) return -1;
     qx_hmx_bank **bank=m->windows+w;
     ++m->stats.weight_map_attempts;
-    if (qx_hmx_bank_open(m->hmx,capacity,bank)) return fixed_window_stop(m,w);
+    if (qx_hmx_bank_open(m->hmx,capacity+QG_WINDOW_TAIL,bank)) return fixed_window_stop(m,w);
     void *base=NULL;
     if (qx_hmx_bank_begin(*bank,&base)) return fixed_window_stop(m,w);
     uint8_t *cmd=payload(m); qg_fixed_entry *entry=(qg_fixed_entry *)(cmd+sizeof(qx_bank_span));
@@ -161,7 +161,7 @@ static int publish_fixed(qx_model *m,const fixed_catalog *c,unsigned w,unsigned 
         if (e->spec.kind==QG_BANK_HEAD && e->head.version) m->stats.direct_head_bytes+=e->bytes;
     }
     ++m->stats.fixed_windows;m->stats.fixed_records+=n;
-    unsigned extent=4096+((capacity+4095u)&~4095u);
+    unsigned extent=4096+((capacity+QG_WINDOW_TAIL+4095u)&~4095u);
     m->stats.fixed_window_extent+=extent;m->stats.compact_mapped_bytes+=capacity;m->stats.mapped_live_bytes+=extent;
     if (m->stats.mapped_live_bytes>m->stats.mapped_peak_bytes) m->stats.mapped_peak_bytes=m->stats.mapped_live_bytes;
     if (++m->stats.weight_maps_live>m->stats.weight_maps_peak) m->stats.weight_maps_peak=m->stats.weight_maps_live;

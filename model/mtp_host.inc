@@ -5,11 +5,9 @@ int qx_model_mtp_enable(qx_model *m) {
     return rc;
 }
 static int draft_cell(qx_model *m,uint32_t token,unsigned cell,int chain,uint32_t *pick) {
-    const qx_tensor *emb=m->embedding;
-    if (token>=emb->dims[1]) return -1;
-    TRY(compact_read(m,m->trunk,emb,(uint64_t)token*emb->row_bytes,0,payload(m),emb->row_bytes));
+    TRY(read_embedding(m,token,payload(m)));
     m->layer=40;m->count=1;
-    TRY(rpc(m,QG_MTP_CELL,(qg_request){.id=token,.start=cell,.flag=chain},emb->row_bytes,NULL,0));
+    TRY(rpc(m,QG_MTP_CELL,(qg_request){.id=token,.start=cell,.flag=chain},QG_EMBED_BYTES,NULL,0));
     const part norms[]={{"nextn.enorm.weight",1,QG_H},{"nextn.hnorm.weight",1,QG_X}};
     TRY(parameters(m,QG_MTP_NORM,norms,2,0,NULL,0));
     TRY(projection(m,"nextn.eh_proj.weight",0,QKV,RESULT,QG_H,2*QG_H));
