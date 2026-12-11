@@ -228,11 +228,11 @@ static int slab_run(qx_model *m,const uint32_t *ids,unsigned count,unsigned pane
 #ifdef QX_PREFILL_PROFILE
                 if (replay && layer==replay->layer) {
                     double start=now();
-                    TRY(refill_layer(m,step,0,publish,&generation,&target_demand));
+                    TRY(refill_layer(m,step,0,publish,&generation,&target_demand,NULL));
                     replay->demand_refill_s+=now()-start;
                 } else
 #endif
-                    TRY(refill_layer(m,step,0,publish,&generation,demand_io));
+                    TRY(refill_layer(m,step,0,publish,&generation,demand_io,NULL));
                 prefetch_count=reply.prefetch_count;
                 memcpy(prefetch,reply.prefetch,prefetch_count*sizeof(*prefetch));
             } else if (step->kind==QG_NEED_BANK) {

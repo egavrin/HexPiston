@@ -56,10 +56,17 @@ struct qx_dsp_context {
     unsigned workers_used, expert_packed_panels;
     void *heap_owner;
     int (*release_optional_heap)(void *);
+    /* A command sets this to keep the VTCM and HMX resource for the next command of the session. */
+    int keep_workspace;
 };
 static inline int qx_dsp_release_optional_heap(qx_dsp_context *ctx) {
     return ctx->release_optional_heap && ctx->release_optional_heap(ctx->heap_owner);
 }
+/* The session keeps one context for all its commands, because the HAP power vote uses the address of res. */
+/* Clear the fields of one command. A held resource stays. */
+void qx_dsp_begin(qx_dsp_context *ctx);
+/* End one command. The resource stays only if the command succeeded and set keep_workspace. */
+int qx_dsp_finish(qx_dsp_context *ctx,int rc);
 int qx_dsp_release(qx_dsp_context *ctx);
 /* Prepared row formats of the row cache. */
 enum { QX_ROWS_INT=1, QX_ROWS_FLOAT, QX_ROWS_IQ2, QX_ROWS_K45, QX_ROWS_K6, QX_ROWS_K2, QX_ROWS_TILED };

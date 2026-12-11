@@ -116,7 +116,27 @@ int qx_dsp_release(qx_dsp_context *ctx) {
     int r=HAP_compute_res_release(ctx->resource);
     if (!rc) rc=r;
     QX_PROFILE_END(ctx,start,QX_DSP_RELEASE);
+    /* A failed release is not retried. The PD owns the resource until teardown. */
+    ctx->resource=ctx->vtcm_bytes=0;
+    ctx->vtcm=NULL;
+    ctx->powered=ctx->locked=ctx->vtcm_verified=0;
     return rc;
+}
+
+void qx_dsp_begin(qx_dsp_context *ctx) {
+    qx_dsp_context held=*ctx;
+    memset(ctx,0,sizeof(*ctx));
+    ctx->res=held.res;
+    ctx->resource=held.resource;
+    ctx->vtcm_bytes=held.vtcm_bytes;
+    ctx->vtcm=held.vtcm;
+    ctx->powered=held.powered;
+    ctx->locked=held.locked;
+    ctx->vtcm_verified=held.vtcm_verified;
+}
+
+int qx_dsp_finish(qx_dsp_context *ctx,int rc) {
+    return !rc && ctx->keep_workspace ? 0 : qx_dsp_release(ctx);
 }
 
 static inline unsigned packed(unsigned row, unsigned col) {

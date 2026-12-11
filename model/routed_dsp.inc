@@ -143,6 +143,22 @@ static int publish_layer(graph *g,qg_request p,unsigned layer,const uint8_t *dat
     }
     ack->count=p.rows;b->filled+=p.rows;return 0;
 }
+/* Take all records of the expert wait from one shared span. Without a lease, the ack is zero and nothing changes. */
+static int publish_stage(qx_dsp_context *ctx,graph *g,unsigned layer,const uint8_t *data,size_t bytes,qg_layer_ack *ack) {
+    if (bytes!=sizeof(qx_bank_span) || g->batch->filled) return -1;
+    qx_bank_span span;memcpy(&span,data,sizeof(span));
+    int rc=acquire_stage(ctx,g,data,bytes);
+    if (rc) return rc;
+    if (!g->stage_lease.held) { memset(ack,0,sizeof(*ack));return 0; }
+    qg_request p={.rows=g->wait.count,.flag=QG_PUBLISH_SHARED};
+    rc=publish_layer(g,p,layer,g->stage_lease.data,span.length,ack);
+    return rc?finish_stage(ctx,g,rc):0;
+}
+/* A resume publishes its span here. The ack of 4 KiB stays off the stack frame of the decode run. */
+static __attribute__((noinline)) int resume_stage(qx_dsp_context *ctx,graph *g,const uint8_t *data,size_t bytes) {
+    qg_layer_ack ack;
+    return publish_stage(ctx,g,g->plan[g->pc].p.layer,data,bytes,&ack);
+}
 static int routed_command(qx_dsp_context *ctx,graph *g,unsigned op,qg_request p,
                           const uint8_t *data,size_t bytes,void *out,size_t no) {
     if (!g || !g->running || g->wait.kind!=QG_NEED_EXPERTS || !g->batch ||
@@ -160,13 +176,8 @@ static int routed_command(qx_dsp_context *ctx,graph *g,unsigned op,qg_request p,
     }
     if (no!=sizeof(qg_layer_ack) || p.src!=g->batch->filled) return -1;
     if (p.flag==QG_PUBLISH_INLINE) return publish_layer(g,p,layer,data,bytes,out);
-    if (p.flag!=QG_PUBLISH_SHARED || bytes!=sizeof(qx_bank_span) || p.src || p.rows!=g->wait.count) return -1;
-    qx_bank_span span;memcpy(&span,data,sizeof(span));
-    int rc=acquire_stage(ctx,g,data,bytes);
-    if (rc) return rc;
-    if (!g->stage_lease.held) { memset(out,0,no);return 0; }
-    rc=publish_layer(g,p,layer,g->stage_lease.data,span.length,out);
-    return rc?finish_stage(ctx,g,rc):0;
+    if (p.flag!=QG_PUBLISH_SHARED || p.rows!=g->wait.count) return -1;
+    return publish_stage(ctx,g,layer,data,bytes,out);
 }
 
 static routed_stage_record *stage_expert(graph *g,unsigned key) {

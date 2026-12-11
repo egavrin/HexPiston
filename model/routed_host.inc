@@ -292,8 +292,10 @@ static int publish_reads(qx_model *m,const qg_reply *reply,routed_read jobs[QG_T
     }
     return 0;
 }
+/* With resume, a mapped stage goes back in *resume for the caller's resume, and no publish RPC runs.
+   Otherwise *resume keeps zero length. */
 static int refill_layer(qx_model *m,const qg_reply *reply,int run_ready,qg_request publish,
-                        uint64_t *generation,routed_io *usage) {
+                        uint64_t *generation,routed_io *usage,qx_bank_span *resume) {
     if (!reply->count || reply->count>QG_TOP || reply->value[QG_REPLY_READY]>QG_TOP+1-reply->count ||
         m->plan[reply->pc].op!=QG_COMPACT_EXPERT) return -1;
     m->layer=m->plan[reply->pc].p.layer;
@@ -326,11 +328,16 @@ static int refill_layer(qx_model *m,const qg_reply *reply,int run_ready,qg_reque
             TRY(read_layer(m,reply,jobs,run_ready,usage));ran_ready=1;
             qx_bank_span span;
             if (!qx_hmx_bank_publish(m->route_stage,wire) && !qx_hmx_bank_slice(m->route_stage,0,wire,&span)) {
+                /* A failed RPC can leave a live lease until reset. */
+                m->route_stage_pending=1;
+                if (resume) {
+                    *resume=span;
+                    ++m->stats.routed_groups;
+                    return 0;
+                }
                 qg_request p=publish;
                 p.rows=reply->count; p.flag=QG_PUBLISH_SHARED;
                 memcpy(payload(m),&span,sizeof(span));qg_layer_ack ack;
-                /* A failed RPC can leave a live lease until reset. */
-                m->route_stage_pending=1;
                 TRY(rpc(m,QG_ROUTED_PUBLISH,p,sizeof(span),&ack,sizeof(ack)));
                 if (ack.dropped || (ack.count && ack.count!=reply->count)) return -1;
                 if (ack.count) {

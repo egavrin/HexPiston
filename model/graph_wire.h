@@ -83,9 +83,12 @@ typedef struct { uint32_t op; qg_request p; } qg_instruction;
 enum { QG_VERIFY_CAPABILITIES=15, QG_VERIFY_CAN_COMMIT_PREFIX=1 };
 enum { QG_TIME_HEAD,QG_TIME_DENSE,QG_TIME_MOE,QG_TIME_GDN,QG_TIME_QSA,QG_TIME_COUNT };
 enum { QG_DONE, QG_NEED_TOKEN, QG_NEED_PLE, QG_NEED_BANK, QG_YIELD, QG_NEED_EXPERTS };
-/* A reply PC carries this bit while the DSP holds the routed stage lease. */
-enum { QG_REPLY_READY=QG_TOP, QG_REPLY_STAGE_HELD=1u<<15 };
+/* A reply PC carries the held bit while the DSP holds the routed stage lease.
+   It carries the refused bit when a resume could not map its shared span. */
+enum { QG_REPLY_READY=QG_TOP, QG_REPLY_STAGE_REFUSED=1u<<14, QG_REPLY_STAGE_HELD=1u<<15 };
 enum { QG_PUBLISH_INLINE=0, QG_PUBLISH_SHARED=2 };
+/* A decode, verify, or replay resume of an expert wait can carry one qx_bank_span.
+   That resume publishes the whole wait as a shared publish does, then continues. */
 typedef struct {
     uint32_t kind, ticket, count, pc, value[16];
 } qg_reply;

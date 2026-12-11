@@ -1,0 +1,223 @@
+/* Exercise the merged expert publish of a decode resume and the workspace keep decision with the real DSP dispatcher.
+   One layer selects eight routed experts. Expert 7 is a miss, the others and the shared expert are resident.
+   Run: clang -std=gnu11 -O2 -Iinclude -Ihx tests/model/decode-resume.c -lm -o decode-resume && ./decode-resume */
+#define QG_CLOCK_US() UINT64_C(0)
+#include "../../model/graph_dsp.c"
+#include <assert.h>
+#include <stdio.h>
+
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wunused-parameter"
+unsigned qx_dsp_row_bytes(unsigned type,unsigned cols) { return cols/256; }
+size_t qx_dsp_expert_heap_bytes(const qx_dsp_context *c) { return 0; }
+unsigned qx_dsp_workspace_bytes(const qx_dsp_context *c) { return 0; }
+int qx_dsp_decode_f32(unsigned t,const void *in,unsigned n,float *out) { abort(); }
+int qx_dsp_matmul(qx_dsp_context *c,uint32_t m,uint32_t n,uint32_t k,const uint16_t *a,const uint16_t *b,float *o) { abort(); }
+int qx_dsp_compact_matmul(qx_dsp_context *c,unsigned t,unsigned m,unsigned n,unsigned k,const uint16_t *a,const void *w,float *o) { abort(); }
+int qx_dsp_dense_matmul(qx_dsp_context *c,unsigned v,unsigned t,unsigned m,unsigned n,unsigned k,const uint16_t *a,const void *w,size_t z,float *o) { abort(); }
+int qx_dsp_prepare_dense_panel(qx_dsp_context *c,unsigned m,unsigned k,const uint16_t *a,qx_activation_panel *p) { abort(); }
+int qx_dsp_dense_panel_matmul(qx_dsp_context *c,const qx_activation_panel *p,unsigned v,unsigned t,unsigned n,const void *w,size_t z,float *o) { abort(); }
+int qx_dsp_compact_panel_matmul(qx_dsp_context *c,const qx_activation_panel *p,unsigned t,unsigned n,const void *w,float *o) { abort(); }
+int qx_dsp_dense64_workspace(qx_dsp_context *c,unsigned k,int *enabled) { abort(); }
+int qx_dsp_dense_matmul64(qx_dsp_context *c,unsigned v,unsigned t,unsigned m,unsigned n,unsigned k,const uint16_t *a,const void *w,size_t z,float *o,int stage,uint32_t *p) { abort(); }
+int qx_dsp_staged_expert(qx_dsp_context *c,unsigned m,const uint16_t *a,const uint8_t *w,const uint32_t t[3],float *o,qx_expert_dma_counts *p) { abort(); }
+int qx_dsp_slab_expert(qx_dsp_context *c,unsigned m,int shared,const uint16_t *a,const uint8_t *w,const uint32_t t[3],float *o,qx_expert_dma_counts *p,uint32_t *tiles) { abort(); }
+int qx_dsp_q5_head_matmul(qx_dsp_context *c,const qx_q5_head_window *d,unsigned m,const uint16_t *a,const void *w,size_t z,float *o,size_t n,qx_activation_panel *p,qx_q5_head_pick *pick) { abort(); }
+int qx_dsp_expert(qx_dsp_context *c,uint32_t m,uint32_t h,uint32_t z,const uint16_t *a,const uint16_t *g,const uint16_t *u,const uint16_t *d,float *o) { abort(); }
+#pragma clang diagnostic pop
+
+/* Each expert output is its first weight byte times a power of two, so the sum is exact and order-sensitive in the bits. */
+static int fail_expert;
+int qx_dsp_compact_expert(qx_dsp_context *ctx,unsigned rows,const uint16_t *input,const uint8_t *weights,
+                          const uint32_t types[3],float *out) {
+    (void)ctx; (void)input; (void)types;
+    if (fail_expert) return -7;
+    for (unsigned i=0;i<rows*QG_H;++i) out[i]=ldexpf(1.0f+weights[0],weights[0]%7)+i*0x1p-20f;
+    return 0;
+}
+static const uint8_t *acquire_data;
+static unsigned acquires,releases;
+int qx_bank_acquire(const qx_bank_span *span,qx_bank_lease *lease) {
+    (void)span;
+    if (!acquire_data) return -7;
+    ++acquires;
+    lease->data=acquire_data; lease->held=1;
+    return 0;
+}
+int qx_bank_release(qx_bank_lease *lease) { lease->held=0; ++releases; return 0; }
+
+/* Gate and up take 8 bytes per row of 512 rows, down 2 bytes per row of 2048 rows. */
+enum { EPOCH=7, MISS=7, RECORD=2*8*512+2*QG_H };
+static const unsigned selected[QG_TOP]={3,9,17,40,41,99,200,250};
+static uint8_t weights[QG_EXPERTS+1];
+static uint8_t stage[4+sizeof(qg_bank_spec)+RECORD];
+static qg_instruction plan[1];
+
+static unsigned key(unsigned e) { return qg_expert_key(0,e); }
+static qg_bank_spec miss_spec(void) {
+    return (qg_bank_spec){.key=key(selected[MISS]),.kind=QG_BANK_EXPERT};
+}
+static graph *open_graph(void) {
+    graph *g=calloc(1,sizeof(*g));
+    assert(g && !prepare_rows(g,1));
+    memset(g->rows,0,sizeof(*g->rows));
+    g->limit=QG_CONTEXT; g->epoch=EPOCH; g->count=1; g->indexed[0]=1;
+    g->active=1; g->logit_rows=QG_VOCAB; g->next_token=19;
+    plan[0]=(qg_instruction){QG_COMPACT_EXPERT,{.layer=0}};
+    g->plan=plan; g->plan_count=1;
+    g->batch=calloc(1,sizeof(*g->batch));
+    token_row *r=g->rows;
+    for (unsigned k=0;k<QG_TOP;++k) { r->experts[k]=selected[k]; r->route[k]=0.125f*(k+1); }
+    r->shared=0.75f;
+    for (unsigned k=0;k<QG_TOP;++k) {
+        if (k==MISS) continue;
+        unsigned slot=QG_FIXED_SLOTS+k;
+        g->bank[slot]=(compact_bank){.spec={.key=key(selected[k]),.kind=QG_BANK_EXPERT},.data=weights+selected[k]};
+    }
+    g->bank[0]=(compact_bank){.spec={.key=key(QG_EXPERTS),.kind=QG_BANK_EXPERT},.data=weights+QG_EXPERTS};
+    /* The token starts as a resumed yield at the expert instruction. */
+    g->running=QG_DECODE_START;
+    g->wait=(qg_reply){.kind=QG_YIELD,.ticket=1,.pc=0};
+    g->ticket=1;
+    return g;
+}
+static void close_graph(graph *g) {
+    for (unsigned i=0;i<QG_BANKS;++i)
+        if (g->bank[i].data>=weights && g->bank[i].data<weights+sizeof(weights)) g->bank[i].data=NULL;
+    g->plan=NULL;
+    assert(!qx_dsp_graph_close(g));
+}
+static int command(graph *g,unsigned op,qg_request p,const void *data,size_t bytes,void *out,size_t no) {
+    static uint8_t packet[sizeof(qg_request)+4+sizeof(qg_bank_spec)+RECORD];
+    assert(bytes<=sizeof(packet)-sizeof(p));
+    memcpy(packet,&p,sizeof(p));
+    if (bytes) memcpy(packet+sizeof(p),data,bytes);
+    void *state=g;
+    return qx_dsp_graph_command(NULL,&state,op,packet,sizeof(p)+bytes,out,no);
+}
+static qg_request resume(const qg_reply *r) {
+    return (qg_request){.layer=EPOCH,.src=r->kind,.rows=r->count,.id=r->ticket};
+}
+static const qx_bank_span span={.fd=3,.identity=1,.generation=1,.length=sizeof(stage)};
+
+/* Run the token to its expert wait and the READY call. */
+static void reach_wait(graph *g,qg_reply *reply) {
+    qg_reply yielded=g->wait;
+    assert(!command(g,QG_DECODE_RESUME,resume(&yielded),NULL,0,reply,sizeof(*reply)));
+    assert(reply->kind==QG_NEED_EXPERTS && reply->count==1 && reply->value[0]==key(selected[MISS]));
+    assert(reply->value[QG_REPLY_READY]==QG_TOP && !(reply->pc&(QG_REPLY_STAGE_HELD|QG_REPLY_STAGE_REFUSED)));
+    assert(graph_keeps_workspace(g));
+    uint32_t ready=0;
+    qg_request p={.layer=EPOCH,.id=reply->ticket};
+    assert(!command(g,QG_ROUTED_READY,p,NULL,0,&ready,sizeof(ready)) && ready==QG_TOP);
+    assert(graph_keeps_workspace(g));
+}
+static void finish_token(graph *g,const qg_reply *reply,float *result) {
+    assert(reply->kind==QG_DONE && reply->count==1 && reply->value[0]==19);
+    assert(!g->running && !g->stage_lease.held && !graph_keeps_workspace(g));
+    memcpy(result,g->rows->result,sizeof(g->rows->result));
+}
+
+int main(void) {
+    for (unsigned i=0;i<sizeof(weights);++i) weights[i]=(uint8_t)(i*37+5);
+    qg_bank_spec s=miss_spec();
+    uint32_t n=RECORD;
+    memcpy(stage,&n,4);
+    memcpy(stage+4,&s,sizeof(s));
+    memset(stage+4+sizeof(s),weights[selected[MISS]],RECORD);
+    static float before[QG_H],merged[QG_H],refused[QG_H];
+
+    /* Before: a shared PUBLISH, then a resume without bytes. */
+    graph *g=open_graph();
+    qg_reply reply;
+    reach_wait(g,&reply);
+    acquire_data=stage;
+    qg_layer_ack ack;
+    qg_request publish={.layer=EPOCH,.id=reply.ticket,.rows=1,.flag=QG_PUBLISH_SHARED};
+    assert(!command(g,QG_ROUTED_PUBLISH,publish,&span,sizeof(span),&ack,sizeof(ack)) && ack.count==1);
+    assert(graph_keeps_workspace(g));
+    assert(!command(g,QG_DECODE_RESUME,resume(&reply),NULL,0,&reply,sizeof(reply)));
+    finish_token(g,&reply,before);
+    assert(acquires==1 && releases==1);
+    close_graph(g);
+
+    /* After: the resume carries the span. A stale ticket or a bad span changes nothing. */
+    acquires=releases=0;
+    g=open_graph();
+    reach_wait(g,&reply);
+    qg_reply wait=reply;
+    qg_request stale=resume(&wait);
+    --stale.id;
+    assert(command(g,QG_DECODE_RESUME,stale,&span,sizeof(span),&reply,sizeof(reply))==-1);
+    qx_bank_span bad=span;
+    bad.offset=1;
+    assert(command(g,QG_DECODE_RESUME,resume(&wait),&bad,sizeof(bad),&reply,sizeof(reply))==-1);
+    assert(command(g,QG_DECODE_RESUME,resume(&wait),&span,sizeof(span)-1,&reply,sizeof(reply))==-1);
+    assert(!acquires && !g->poisoned && !g->batch->filled && g->wait.kind==QG_NEED_EXPERTS && g->wait.ticket==wait.ticket);
+    /* The graph still waits. qx_dsp_graph_command clears keep_workspace for each failed command, so the service
+       releases the resource after it. */
+    assert(graph_keeps_workspace(g));
+    assert(!command(g,QG_DECODE_RESUME,resume(&wait),&span,sizeof(span),&reply,sizeof(reply)));
+    finish_token(g,&reply,merged);
+    assert(acquires==1 && releases==1);
+    assert(!memcmp(before,merged,sizeof(before)));
+    close_graph(g);
+
+    /* A stage the DSP cannot map repeats the wait with the refused flag. An inline publish completes it. */
+    acquires=releases=0;
+    g=open_graph();
+    reach_wait(g,&reply);
+    wait=reply;
+    acquire_data=NULL;
+    assert(!command(g,QG_DECODE_RESUME,resume(&wait),&span,sizeof(span),&reply,sizeof(reply)));
+    assert(reply.kind==QG_NEED_EXPERTS && (reply.pc&QG_REPLY_STAGE_REFUSED) && !(reply.pc&QG_REPLY_STAGE_HELD));
+    assert(reply.ticket==wait.ticket+1 && reply.count==1 && reply.value[0]==wait.value[0] && !reply.value[QG_REPLY_READY]);
+    assert(!g->stage_lease.held && !g->batch->filled && g->batch->ready_called && graph_keeps_workspace(g));
+    reply.pc&=~QG_REPLY_STAGE_REFUSED;
+    /* The old ticket is stale now. */
+    assert(command(g,QG_DECODE_RESUME,resume(&wait),NULL,0,&reply,sizeof(reply))==-1);
+    qg_request inline_publish={.layer=EPOCH,.id=reply.ticket,.rows=1,.flag=QG_PUBLISH_INLINE};
+    assert(!command(g,QG_ROUTED_PUBLISH,inline_publish,stage,sizeof(stage),&ack,sizeof(ack)));
+    assert(ack.count==1 && ack.slot[0]>=QG_FIXED_SLOTS && !ack.dropped);
+    assert(!command(g,QG_DECODE_RESUME,resume(&reply),NULL,0,&reply,sizeof(reply)));
+    finish_token(g,&reply,refused);
+    assert(!acquires && !releases);
+    assert(!memcmp(before,refused,sizeof(before)));
+    close_graph(g);
+
+    /* A failed expert after the merged publish poisons the graph, and nothing keeps the workspace.
+       The lease stays until the graph closes, as after a separate publish. */
+    acquires=releases=0;
+    g=open_graph();
+    reach_wait(g,&reply);
+    acquire_data=stage;
+    fail_expert=1;
+    assert(command(g,QG_DECODE_RESUME,resume(&reply),&span,sizeof(span),&reply,sizeof(reply))==-7);
+    fail_expert=0;
+    assert(g->poisoned && !graph_keeps_workspace(g) && acquires==1);
+    close_graph(g);
+    assert(releases==1);
+
+    /* A replay resume carries the span too. Only an ordinary decode keeps the workspace. */
+    acquires=releases=0;
+    g=open_graph();
+    g->running=QG_REPLAY_START; g->trunk_count=1;
+    static float replay[QG_H];
+    qg_reply yielded=g->wait;
+    assert(!command(g,QG_REPLAY_RESUME,resume(&yielded),NULL,0,&reply,sizeof(reply)));
+    assert(reply.kind==QG_NEED_EXPERTS && reply.count==1 && reply.value[0]==key(selected[MISS]));
+    assert(!graph_keeps_workspace(g));
+    acquire_data=stage;
+    assert(!command(g,QG_REPLAY_RESUME,resume(&reply),&span,sizeof(span),&reply,sizeof(reply)));
+    assert(reply.kind==QG_DONE && !g->running && !g->stage_lease.held && acquires==1 && releases==1);
+    memcpy(replay,g->rows->result,sizeof(replay));
+    assert(!memcmp(before,replay,sizeof(before)));
+    close_graph(g);
+
+    /* A yield returns the workspace. */
+    g=open_graph();
+    assert(!graph_keeps_workspace(g));
+    close_graph(g);
+    puts("PASS merged resume publish equals publish then resume, refused stage, stale and bad spans, replay, keep decision");
+    return 0;
+}

@@ -38,6 +38,7 @@ static int resident_plan(qx_model *m,unsigned start,const uint32_t *ids,unsigned
     int ordinary=start==QG_DECODE_START;
     qg_request p={.layer=m->epoch,.start=m->position};
     unsigned op=start,bytes=0,ticket=0,last_pc=0;
+    int staged=0;
     if (ordinary) p.id=ids[0];
     else {
         TRY(compact_embeddings(m,ids,count));
@@ -51,10 +52,14 @@ static int resident_plan(qx_model *m,unsigned start,const uint32_t *ids,unsigned
                     m->position,last_pc,p.src,ticket,m->plan_count);
             return rc;
         }
-        int held=!!(reply.pc&QG_REPLY_STAGE_HELD);
-        reply.pc&=~QG_REPLY_STAGE_HELD;
-        if (held && (!m->route_stage_pending || reply.kind==QG_DONE)) return -1;
+        int held=!!(reply.pc&QG_REPLY_STAGE_HELD),refused=!!(reply.pc&QG_REPLY_STAGE_REFUSED);
+        reply.pc&=~(QG_REPLY_STAGE_HELD|QG_REPLY_STAGE_REFUSED);
+        if ((held && (!m->route_stage_pending || reply.kind==QG_DONE)) ||
+            (refused && (held || !staged || reply.kind!=QG_NEED_EXPERTS))) return -1;
         m->route_stage_pending=held;
+        staged=0;
+        /* The DSP could not map the stage. This wait and all later ones publish inline. */
+        if (refused) TRY(disable_stage(m));
         if (reply.kind==QG_DONE) {
             /* Each layer runs at least eight routed experts and one shared expert. */
             enum { MIN_EXPERTS=40*(QG_TOP+1) };
@@ -98,7 +103,12 @@ static int resident_plan(qx_model *m,unsigned start,const uint32_t *ids,unsigned
             TRY(read_embedding(m,token,payload(m)));
         } else if (reply.kind==QG_NEED_EXPERTS) {
             qg_request publish={.layer=m->epoch,.start=m->position,.id=ticket};
-            TRY(refill_layer(m,&reply,ordinary,publish,NULL,NULL));
+            qx_bank_span span={0};
+            TRY(refill_layer(m,&reply,ordinary,publish,NULL,NULL,&span));
+            if (span.length) {
+                memcpy(payload(m),&span,sizeof(span));
+                bytes=sizeof(span);staged=1;
+            }
         } else if (reply.kind==QG_NEED_BANK) {
             unsigned key=reply.value[0];
             if (reply.count!=1 || key>=qg_expert_key(40,0) || find_bank(m,key)!=QG_BANKS) return -1;

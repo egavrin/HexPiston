@@ -24,6 +24,7 @@ typedef struct {
     qx_dma stream_dma[QX_WORKER_MAX];
     qx_dsp_counters counters;
     qx_row_cache rows;
+    qx_dsp_context ctx;
     float head_logits[QX_Q5_HEAD_WINDOW] __attribute__((aligned(128)));
 } session;
 #include "compact_workers.inc"
@@ -81,7 +82,9 @@ static int dma_active(const session *s) {
 }
 static int reset_session(session *s) {
     if (dma_active(s)) return AEE_EBADSTATE;
-    int rc=compact_workers_close(&s->workers);
+    int rc=qx_dsp_release(&s->ctx);
+    if (rc) return rc;
+    rc=compact_workers_close(&s->workers);
     if (rc) return rc;
     s->workers_disabled=0;
     qx_dsp_counters *c=&s->counters;
@@ -146,33 +149,34 @@ static int run(remote_handle64 handle, unsigned int op, const unsigned char *in,
         return AEE_EBADSTATE;
     }
     uint64 start=HAP_perf_get_time_us();
-    qx_dsp_context ctx={0};
+    qx_dsp_context *ctx=&s->ctx;
+    qx_dsp_begin(ctx);
 #ifdef QX_PREFILL_PROFILE
-    ctx.profile=profile;
+    ctx->profile=profile;
 #else
     (void)profile;
 #endif
-    ctx.expert_dma=&s->expert_dma;
-    ctx.stream_dma=s->stream_dma;
-    ctx.stream_rows=s->counters.stream_rows;
-    ctx.counters=&s->counters;
-    ctx.row_cache=&s->rows;
-    ctx.head_logits=s->head_logits;
-    ctx.worker_owner=s;
+    ctx->expert_dma=&s->expert_dma;
+    ctx->stream_dma=s->stream_dma;
+    ctx->stream_rows=s->counters.stream_rows;
+    ctx->counters=&s->counters;
+    ctx->row_cache=&s->rows;
+    ctx->head_logits=s->head_logits;
+    ctx->worker_owner=s;
     int rc=AEE_EUNSUPPORTED;
     if (op==QX_OP_MATMUL || op==QX_OP_EXPERT)
-        rc=matrix_command(&ctx,op,in,(size_t)ni,out,(size_t)no);
+        rc=matrix_command(ctx,op,in,(size_t)ni,out,(size_t)no);
     else if (op==QX_OP_COUNTERS)
         rc=report_counters(s,(size_t)ni,out,(size_t)no);
 #ifdef QX_BUILD_BENCH
     else if (qb_valid_opcode(op))
-        rc=qb_dsp(&ctx,op,in,(size_t)ni,out,(size_t)no);
+        rc=qb_dsp(ctx,op,in,(size_t)ni,out,(size_t)no);
 #endif
     else if (op>=QX_HMX_GRAPH_BASE)
-        rc=qx_dsp_graph_command(&ctx,&s->graph,op,in,(size_t)ni,out,(size_t)no);
-    int release=qx_dsp_release(&ctx);
+        rc=qx_dsp_graph_command(ctx,&s->graph,op,in,(size_t)ni,out,(size_t)no);
+    int release=qx_dsp_finish(ctx,rc);
     *dsp_time_us=HAP_perf_get_time_us()-start;
-    *tiles=ctx.tiles;
+    *tiles=ctx->tiles;
     atomic_store_explicit(&s->busy,0,memory_order_release);
     return rc ? rc : release;
 }

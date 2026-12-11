@@ -288,7 +288,21 @@ static int decode_command(qx_dsp_context *ctx,graph *g,unsigned op,qg_request p,
         } else if (w->kind==QG_NEED_BANK) {
             if (bytes || resident_slot(g,w->value[0],QG_BANKS)==QG_BANKS) return -1;
         } else if (w->kind==QG_NEED_EXPERTS) {
-            if (bytes || !g->batch || g->batch->filled!=w->count || w->pc!=g->pc) return -1;
+            if (!g->batch || w->pc!=g->pc) return -1;
+            /* A resume with a shared span also publishes the experts. Without a lease the wait repeats
+               with a new ticket and the refused flag, and the host publishes inline. */
+            if (bytes) {
+                int rc=resume_stage(ctx,g,data,bytes);
+                if (rc) return rc;
+                if (!g->stage_lease.held) {
+                    uint32_t keys[16];
+                    memcpy(keys,w->value,w->count*sizeof(*keys));
+                    if (suspend_decode(g,QG_NEED_EXPERTS,keys,w->count,reply)) return -1;
+                    reply->pc|=QG_REPLY_STAGE_REFUSED;
+                    return 0;
+                }
+            }
+            if (g->batch->filled!=w->count) return -1;
         } else if (w->kind==QG_YIELD) {
             if (bytes || w->pc!=g->pc) return -1;
         } else return -1;
@@ -313,7 +327,12 @@ static int decode_command(qx_dsp_context *ctx,graph *g,unsigned op,qg_request p,
 }
 #include "slab_graph_dsp.inc"
 
-int qx_dsp_graph_command(qx_dsp_context *ctx,void **state,uint32_t op,const void *input,size_t ni,void *output,size_t no) {
+/* An ordinary decode keeps the VTCM and HMX resource while it waits for routed experts.
+   Each other state, a yield included, returns it to FastRPC. */
+static int graph_keeps_workspace(const graph *g) {
+    return g && !g->poisoned && g->running==QG_DECODE_START && g->wait.kind==QG_NEED_EXPERTS;
+}
+static int graph_command(qx_dsp_context *ctx,void **state,uint32_t op,const void *input,size_t ni,void *output,size_t no) {
     if (!state || !input || ni<sizeof(qg_request) || (no && !output)) return -1;
     graph *g=*state;
     qg_request p; memcpy(&p,input,sizeof(p));
@@ -350,4 +369,14 @@ int qx_dsp_graph_command(qx_dsp_context *ctx,void **state,uint32_t op,const void
         }
     }
     return command_impl(ctx,state,op,input,ni,output,no,NULL);
+}
+int qx_dsp_graph_command(qx_dsp_context *ctx,void **state,uint32_t op,const void *input,size_t ni,void *output,size_t no) {
+    int rc=graph_command(ctx,state,op,input,ni,output,no);
+    int keep=!rc && graph_keeps_workspace(*state);
+#ifdef __hexagon__
+    if (ctx) ctx->keep_workspace=keep;
+#else
+    (void)keep;
+#endif
+    return rc;
 }
