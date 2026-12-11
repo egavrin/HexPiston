@@ -1,22 +1,68 @@
 #ifndef QX_GDN_CONV_H
 #define QX_GDN_CONV_H
-#include "activation.h"
+#include <hexagon_protos.h>
+#include <hexagon_types.h>
+#include <stdint.h>
+#include <string.h>
 
-/* Schedule four independent tap chains before calling expf in the SiLU pass.
-   Convolve channels first to end. Both are multiples of 32. */
+static inline HVX_Vector gdn_word(uint32_t bits) { return Q6_V_vsplat_R((int)bits); }
+static inline HVX_Vector gdn_float(float x) { uint32_t bits; memcpy(&bits,&x,4); return gdn_word(bits); }
+
+/* exp(x) for x <= 0 with HVX IEEE float operations. Round x*log2(e) to n, reduce with a two-part ln(2), use the
+   degree-7 Taylor polynomial on |r| <= 0.35, and add n to the exponent. Below -87 the result is 0.
+   The relative error is a few float ulp (gdn-conv-v81 measures it). */
+static inline HVX_Vector gdn_exp_nonpositive(HVX_Vector x) {
+    const HVX_Vector magic=gdn_float(12582912.0f); /* 1.5*2^23: adding it rounds to an integer. */
+    HVX_VectorPred tiny=Q6_Q_vcmp_gt_VsfVsf(gdn_float(-87.0f),x);
+    x=Q6_Vsf_vmax_VsfVsf(x,gdn_float(-87.0f));
+    HVX_Vector shifted=Q6_Vsf_vadd_VsfVsf(Q6_Vsf_vmpy_VsfVsf(x,gdn_float(1.44269504f)),magic);
+    HVX_Vector n=Q6_Vsf_vsub_VsfVsf(shifted,magic);
+    HVX_Vector r=Q6_Vsf_vsub_VsfVsf(x,Q6_Vsf_vmpy_VsfVsf(n,gdn_float(0.693145751953125f)));
+    r=Q6_Vsf_vsub_VsfVsf(r,Q6_Vsf_vmpy_VsfVsf(n,gdn_float(1.428606765330187e-06f)));
+    static const float c[]={1/5040.0f,1/720.0f,1/120.0f,1/24.0f,1/6.0f,0.5f,1.0f,1.0f};
+    HVX_Vector p=gdn_float(c[0]);
+    for (unsigned i=1;i<8;++i) p=Q6_Vsf_vadd_VsfVsf(Q6_Vsf_vmpy_VsfVsf(p,r),gdn_float(c[i]));
+    HVX_Vector exponent=Q6_Vw_vasl_VwR(Q6_Vw_vsub_VwVw(shifted,magic),23);
+    return Q6_V_vmux_QVV(tiny,Q6_V_vzero(),Q6_Vw_vadd_VwVw(p,exponent));
+}
+
+/* sigmoid(x) from t=exp(-|x|): 1/(1+t) for x >= 0, t/(1+t) otherwise. The reciprocal of 1+t in [1,2] starts
+   from a linear guess (error 1/17) and takes three Newton steps. */
+static inline HVX_Vector gdn_sigmoid(HVX_Vector x) {
+    HVX_Vector t=gdn_exp_nonpositive(Q6_V_vor_VV(x,gdn_word(0x80000000u)));
+    HVX_Vector d=Q6_Vsf_vadd_VsfVsf(t,gdn_float(1.0f)), two=gdn_float(2.0f);
+    HVX_Vector y=Q6_Vsf_vsub_VsfVsf(gdn_float(24.0f/17),Q6_Vsf_vmpy_VsfVsf(d,gdn_float(8.0f/17)));
+    for (unsigned i=0;i<3;++i) y=Q6_Vsf_vmpy_VsfVsf(y,Q6_Vsf_vsub_VsfVsf(two,Q6_Vsf_vmpy_VsfVsf(d,y)));
+    HVX_VectorPred negative=Q6_Q_vcmp_gt_VsfVsf(Q6_V_vzero(),x);
+    return Q6_V_vmux_QVV(negative,Q6_Vsf_vmpy_VsfVsf(t,y),y);
+}
+
+/* out[i] *= sigmoid(z[i]) for n a multiple of 32. */
+static inline void gdn_sigmoid_mul(float *restrict out,const float *restrict z,unsigned n) {
+    HVX_UVector *o=(HVX_UVector *)out;
+    const HVX_UVector *g=(const HVX_UVector *)z;
+    for (unsigned i=0;i<n/32;++i) o[i]=Q6_Vsf_vmpy_VsfVsf(o[i],gdn_sigmoid(g[i]));
+}
+
+/* Convolve channels first to end (multiples of 32) and apply SiLU, 32 channels per vector.
+   The weights hold four taps per channel. Two deal steps split them into one vector per tap. */
 __attribute__((noinline))
 static void gdn_conv_block(float *restrict qkv,float history[4][8192],unsigned p,
                            const float *restrict w,unsigned first,unsigned end) {
     float *restrict next=history[p];
     const float *restrict h0=history[(p+1)%4], *restrict h1=history[(p+2)%4], *restrict h2=history[(p+3)%4];
-    for (unsigned block=first;block<end;block+=32) {
-        #pragma clang loop unroll_count(4)
-        for (unsigned c=block;c<block+32;++c) {
-            float current=qkv[c];
-            qkv[c]=w[c*4]*h0[c]+w[c*4+1]*h1[c]+w[c*4+2]*h2[c]+w[c*4+3]*current;
-            next[c]=current;
-        }
-        for (unsigned c=block;c<block+32;++c) qkv[c]=qx_silu(qkv[c]);
+    for (unsigned c=first;c<end;c+=32) {
+        const HVX_UVector *wv=(const HVX_UVector *)(w+c*4);
+        HVX_VectorPair low=Q6_W_vdeal_VVR(wv[1],wv[0],-4), high=Q6_W_vdeal_VVR(wv[3],wv[2],-4);
+        HVX_VectorPair even=Q6_W_vdeal_VVR(Q6_V_lo_W(high),Q6_V_lo_W(low),-4);
+        HVX_VectorPair odd=Q6_W_vdeal_VVR(Q6_V_hi_W(high),Q6_V_hi_W(low),-4);
+        HVX_Vector current=*(const HVX_UVector *)(qkv+c);
+        HVX_Vector x=Q6_Vsf_vmpy_VsfVsf(Q6_V_lo_W(even),*(const HVX_UVector *)(h0+c));
+        x=Q6_Vsf_vadd_VsfVsf(x,Q6_Vsf_vmpy_VsfVsf(Q6_V_lo_W(odd),*(const HVX_UVector *)(h1+c)));
+        x=Q6_Vsf_vadd_VsfVsf(x,Q6_Vsf_vmpy_VsfVsf(Q6_V_hi_W(even),*(const HVX_UVector *)(h2+c)));
+        x=Q6_Vsf_vadd_VsfVsf(x,Q6_Vsf_vmpy_VsfVsf(Q6_V_hi_W(odd),current));
+        *(HVX_UVector *)(next+c)=current;
+        *(HVX_UVector *)(qkv+c)=Q6_Vsf_vmpy_VsfVsf(x,gdn_sigmoid(x));
     }
 }
 #endif

@@ -1,38 +1,41 @@
-#include <hexagon_protos.h>
-#include <hexagon_types.h>
-#include <string.h>
+#include "gdn_conv.h"
 
-/* Two independent columns reuse four key rows. Each column keeps its original FMA order. */
+/* One delta-rule step on a 128x128 FP32 head state with HVX float multiply and add (no FMA, so rounding differs
+   from the scalar step). Pass 1 predicts k.(decay*S) from the old state. Pass 2 writes the new state and reads it
+   with q while the row is in registers. Two accumulator sets per pass shorten the add chains. */
 static void gdn_recurrence_hvx(float s[restrict 128][128], const float *restrict q,
         const float *restrict k,const float *restrict v,float beta,float decay,float *restrict out) {
-    float delta[128]={0};
-    int bits;
-    memcpy(&bits,&decay,sizeof(bits));
-    HVX_Vector factor=Q6_V_vsplat_R(bits);
-    for (unsigned i=0;i<128;i+=4) {
-        for (unsigned row=i;row<i+4;++row) for (unsigned d=0;d<128;d+=32) {
-            HVX_UVector *p=(HVX_UVector *)(s[row]+d);
-            *p=Q6_Vsf_vmpy_VsfVsf(*p,factor);
-        }
-#pragma clang loop unroll_count(2)
-        for (unsigned d=0;d<128;++d) {
-            float prediction=delta[d];
+    HVX_Vector a[2][4], g=gdn_float(decay);
+    for (unsigned j=0;j<4;++j) a[0][j]=a[1][j]=Q6_V_vzero();
+    for (unsigned i=0;i<128;i+=2) {
 #pragma clang loop unroll(full)
-            for (unsigned row=i;row<i+4;++row) prediction+=k[row]*s[row][d];
-            delta[d]=prediction;
+        for (unsigned u=0;u<2;++u) {
+            HVX_Vector key=gdn_float(k[i+u]);
+            const HVX_UVector *row=(const HVX_UVector *)s[i+u];
+#pragma clang loop unroll(full)
+            for (unsigned j=0;j<4;++j) a[u][j]=Q6_Vsf_vadd_VsfVsf(a[u][j],Q6_Vsf_vmpy_VsfVsf(row[j],key));
         }
     }
-    for (unsigned d=0;d<128;++d) { delta[d]=(v[d]-delta[d])*beta; out[d]=0; }
-    for (unsigned i=0;i<128;i+=4) {
-#pragma clang loop unroll_count(2)
-        for (unsigned d=0;d<128;++d) {
-            float sum=out[d];
+    HVX_Vector delta[4], b=gdn_float(beta);
+    const HVX_UVector *value=(const HVX_UVector *)v;
+    for (unsigned j=0;j<4;++j) {
+        HVX_Vector prediction=Q6_Vsf_vmpy_VsfVsf(Q6_Vsf_vadd_VsfVsf(a[0][j],a[1][j]),g);
+        delta[j]=Q6_Vsf_vmpy_VsfVsf(Q6_Vsf_vsub_VsfVsf(value[j],prediction),b);
+        a[0][j]=a[1][j]=Q6_V_vzero();
+    }
+    for (unsigned i=0;i<128;i+=2) {
 #pragma clang loop unroll(full)
-            for (unsigned row=i;row<i+4;++row) {
-                s[row][d]+=k[row]*delta[d];
-                sum+=q[row]*s[row][d];
+        for (unsigned u=0;u<2;++u) {
+            HVX_Vector key=gdn_float(k[i+u]), query=gdn_float(q[i+u]);
+            HVX_UVector *row=(HVX_UVector *)s[i+u];
+#pragma clang loop unroll(full)
+            for (unsigned j=0;j<4;++j) {
+                HVX_Vector next=Q6_Vsf_vadd_VsfVsf(Q6_Vsf_vmpy_VsfVsf(row[j],g),Q6_Vsf_vmpy_VsfVsf(delta[j],key));
+                row[j]=next;
+                a[u][j]=Q6_Vsf_vadd_VsfVsf(a[u][j],Q6_Vsf_vmpy_VsfVsf(next,query));
             }
-            out[d]=sum;
         }
     }
+    HVX_UVector *result=(HVX_UVector *)out;
+    for (unsigned j=0;j<4;++j) result[j]=Q6_Vsf_vadd_VsfVsf(a[0][j],a[1][j]);
 }

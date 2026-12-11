@@ -631,7 +631,11 @@ static float gdn_decay(float a,float alpha) {
 
 static void gdn_gate(float *out,const float *norm,const float *z) {
     rms(out,out,norm,128);
+#if defined(__HEXAGON_ARCH__) && __HEXAGON_ARCH__ >= 81
+    gdn_sigmoid_mul(out,z,128);
+#else
     for (unsigned d=0;d<128;++d) out[d]*=qx_sigmoid(z[d]);
+#endif
 }
 
 typedef struct { delta_cache *cache; const float *w; unsigned pos,count; token_row *rows; } gdn_job;
