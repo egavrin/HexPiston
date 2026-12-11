@@ -104,7 +104,11 @@ static int resident_plan(qx_model *m,unsigned start,const uint32_t *ids,unsigned
         } else if (reply.kind==QG_NEED_EXPERTS) {
             qg_request publish={.layer=m->epoch,.start=m->position,.id=ticket};
             qx_bank_span span={0};
+            double start=now();
+            settle_ahead(m,&reply);
             TRY(refill_layer(m,&reply,ordinary,publish,NULL,NULL,&span));
+            queue_ahead(m,&reply);
+            m->stats.routed_refill_us+=(uint64_t)((now()-start)*1e6);
             if (span.length) {
                 memcpy(payload(m),&span,sizeof(span));
                 bytes=sizeof(span);staged=1;

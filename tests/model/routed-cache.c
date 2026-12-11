@@ -36,5 +36,32 @@ int main(void) {
     assert(other && other!=a && !hit);
     assert(routed_cache_data(other)+sizeof(expected)<=c.arena+c.budget);
     assert(!routed_cache_slot(&c,1,1,40000,&hit) && !hit);
+
+    /* A slot with a prefetch read in flight is neither a hit nor a victim. */
+    ++c.batch;
+    routed_slot *p=routed_cache_slot(&c,3,20,sizeof(expected),&hit);
+    assert(p && !hit && !routed_cache_find(&c,3,20));
+    p->valid=ROUTED_PREFETCHING;
+    assert(routed_cache_find(&c,3,20)==p);
+    ++c.batch;
+    routed_slot *q=routed_cache_slot(&c,3,20,sizeof(expected),&hit);
+    assert(q && q!=p && !hit);
+    q->valid=1;
+    ++c.batch;
+    assert(routed_cache_slot(&c,3,21,sizeof(expected),&hit)==q && !hit);
+    assert(p->valid==ROUTED_PREFETCHING && p->expert==20);
+    assert(!routed_cache_find(&c,3,99) && !routed_cache_find(&c,4,20));
+
+    /* An unused prefetched record stays valid but becomes the first victim. */
+    ++c.batch;
+    routed_slot *u=routed_cache_slot(&c,5,30,sizeof(expected),&hit);
+    u->valid=1;
+    routed_slot *v=routed_cache_slot(&c,5,31,sizeof(expected),&hit);
+    v->valid=ROUTED_PREFETCHED;
+    ++c.batch;
+    assert(routed_cache_slot(&c,5,30,sizeof(expected),&hit)==u && hit);
+    assert(routed_cache_demote(&c,5)==1 && v->valid==1 && !v->batch && u->valid==1);
+    ++c.batch;
+    assert(routed_cache_slot(&c,5,32,sizeof(expected),&hit)==v && !hit);
     free(c.arena);
 }

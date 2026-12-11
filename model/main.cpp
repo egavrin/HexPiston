@@ -196,6 +196,12 @@ struct Session {
                          a.routed_ready_rpc_us-b.routed_ready_rpc_us,a.routed_overlap_us-b.routed_overlap_us,a.routed_peak_batch,
                          a.routed_staged_bytes-b.routed_staged_bytes,a.routed_rpc_bytes-b.routed_rpc_bytes,
                          a.routed_map_fallbacks-b.routed_map_fallbacks);
+            std::fprintf(stderr,"prefetch_profile step=%u reads=%" PRIu64 " used=%" PRIu64 " wasted=%" PRIu64
+                         " joined=%" PRIu64 " dropped=%" PRIu64 " join_us=%" PRIu64 " refill_us=%" PRIu64 "\n",
+                         step,a.prefetch_reads-b.prefetch_reads,a.prefetch_used-b.prefetch_used,
+                         a.prefetch_wasted-b.prefetch_wasted,a.prefetch_joined-b.prefetch_joined,
+                         a.prefetch_dropped-b.prefetch_dropped,a.prefetch_join_us-b.prefetch_join_us,
+                         a.routed_refill_us-b.routed_refill_us);
         }
     }
     void report() const {

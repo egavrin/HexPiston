@@ -52,6 +52,18 @@ static void finish_job(routed_read *job,int rc) {
    ROUTED_CHUNKS aligned ranges, queued before the hit copies, so that idle readers share the slowest flash read. */
 enum { ROUTED_READERS=QG_TOP, ROUTED_CHUNKS=4 };
 typedef struct { routed_read *job; unsigned offset,bytes; } routed_unit;
+static unsigned miss_chunk(unsigned bytes) {
+    return (bytes+ROUTED_CHUNKS*ROUTED_SLOT_ALIGN-1)/(ROUTED_CHUNKS*ROUTED_SLOT_ALIGN)*ROUTED_SLOT_ALIGN;
+}
+/* A read ahead of the layer that the DSP predicts, split into the same ranges as a miss.
+   Only the main thread changes the cache slot state. Readers fill the slot data and,
+   under the pool lock, count the ranges; the entry is done when the last range ends. */
+enum { AHEAD_FREE, AHEAD_QUEUED, AHEAD_RUNNING, AHEAD_DONE, AHEAD_LIMIT=2*QG_PREDICT_MAX };
+typedef struct {
+    routed_slot *slot;
+    unsigned layer,expert,bytes,state,issued,left;
+    int rc;
+} routed_ahead;
 struct routed_pool {
     pthread_mutex_t lock;
     pthread_cond_t changed;
@@ -60,7 +72,17 @@ struct routed_pool {
     int stop;
     routed_reader *demand;
     routed_unit units[QG_TOP*ROUTED_CHUNKS];
+    qx_model *model;
+    routed_ahead ahead[AHEAD_LIMIT];
 };
+/* The next range of a read ahead, oldest entry first. */
+static routed_ahead *next_ahead(routed_pool *pool) {
+    for (unsigned i=0;i<AHEAD_LIMIT;++i) {
+        routed_ahead *a=pool->ahead+i;
+        if ((a->state==AHEAD_QUEUED || a->state==AHEAD_RUNNING) && a->issued<a->bytes) return a;
+    }
+    return NULL;
+}
 
 static void *read_worker(void *arg) {
     routed_pool *pool=arg;
@@ -82,6 +104,19 @@ static void *read_worker(void *arg) {
             pthread_cond_broadcast(&pool->changed);
             continue;
         }
+        /* Real reads go first. A range of a read ahead starts only while no real range waits. */
+        routed_ahead *a=next_ahead(pool);
+        if (a) {
+            unsigned offset=a->issued,chunk=miss_chunk(a->bytes),bytes=a->bytes-offset<chunk?a->bytes-offset:chunk;
+            a->issued+=bytes;++a->left;a->state=AHEAD_RUNNING;
+            pthread_mutex_unlock(&pool->lock);
+            int rc=qx_pack_read_range(pool->model->pack,a->layer,a->expert,offset,routed_cache_data(a->slot)+offset,bytes);
+            pthread_mutex_lock(&pool->lock);
+            if (rc) a->rc=rc;
+            if (!--a->left && a->issued==a->bytes) a->state=AHEAD_DONE;
+            pthread_cond_broadcast(&pool->changed);
+            continue;
+        }
         pthread_cond_wait(&pool->changed,&pool->lock);
     }
     pthread_mutex_unlock(&pool->lock);
@@ -91,6 +126,7 @@ static routed_pool *open_routed_pool(qx_model *m) {
     if (m->readers || m->readers_disabled) return m->readers;
     routed_pool *pool=calloc(1,sizeof(*pool));
     if (pool) {
+        pool->model=m;
         if (!pthread_mutex_init(&pool->lock,NULL)) {
             if (!pthread_cond_init(&pool->changed,NULL)) {
                 pthread_mutex_lock(&pool->lock);
@@ -114,6 +150,7 @@ static void close_routed_pool(qx_model *m) {
     pthread_cond_broadcast(&pool->changed);
     pthread_mutex_unlock(&pool->lock);
     for (unsigned i=0;i<pool->count;++i) pthread_join(pool->threads[i],NULL);
+    for (unsigned i=0;i<AHEAD_LIMIT;++i) if (pool->ahead[i].state) *pool->ahead[i].slot=(routed_slot){0};
     pthread_cond_destroy(&pool->changed);
     pthread_mutex_destroy(&pool->lock);
     free(pool);m->readers=NULL;
@@ -132,8 +169,7 @@ static void queue_reads(routed_pool *pool,routed_reader workers[ROUTED_READERS])
     for (unsigned hit=0;hit<2;++hit) for (unsigned i=0;i<workers[0].count;++i) {
         routed_read *job=workers[0].jobs+i;
         if (job->cache_hit!=(int)hit) continue;
-        unsigned bytes=job->record.total,chunk=hit?bytes:
-            (bytes+ROUTED_CHUNKS*ROUTED_SLOT_ALIGN-1)/(ROUTED_CHUNKS*ROUTED_SLOT_ALIGN)*ROUTED_SLOT_ALIGN;
+        unsigned bytes=job->record.total,chunk=hit?bytes:miss_chunk(bytes);
         job->left=0; job->failed=0;
         for (unsigned offset=0;offset<bytes;offset+=chunk,++job->left)
             pool->units[total++]=(routed_unit){job,offset,bytes-offset<chunk?bytes-offset:chunk};
@@ -349,4 +385,80 @@ static int refill_layer(qx_model *m,const qg_reply *reply,int run_ready,qg_reque
     int rc=read_layer(m,reply,jobs,run_ready && !ran_ready,usage);
     if (!rc) rc=publish_reads(m,reply,jobs,publish);
     free(buf);return rc;
+}
+
+/* Before an expert wait of a layer is served: drop reads ahead that did not start, join running reads of
+   the requested experts, and publish finished reads. A requested prefetched record counts as used.
+   Unused prefetched records of the layer become the first victims, so a wrong guess costs one slot. */
+static void settle_ahead(qx_model *m,const qg_reply *reply) {
+    if (reply->kind!=QG_NEED_EXPERTS || reply->pc>=m->plan_count || m->plan[reply->pc].op!=QG_COMPACT_EXPERT) return;
+    unsigned layer=m->plan[reply->pc].p.layer,base=qg_expert_key(layer,0);
+    if (layer>=40) return;
+    routed_pool *pool=m->readers;
+    if (pool) {
+        double start=0;
+        pthread_mutex_lock(&pool->lock);
+        for (unsigned i=0;i<AHEAD_LIMIT;++i) {
+            routed_ahead *a=pool->ahead+i;
+            if (a->state==AHEAD_QUEUED) {
+                *a->slot=(routed_slot){0};a->state=AHEAD_FREE;++m->stats.prefetch_dropped;
+            }
+        }
+        for (unsigned i=0;i<AHEAD_LIMIT;++i) {
+            routed_ahead *a=pool->ahead+i;
+            if (a->state==AHEAD_RUNNING && a->layer==layer) {
+                unsigned k=0;
+                while (k<reply->count && reply->value[k]!=base+a->expert) ++k;
+                if (k==reply->count) continue;
+                if (!start) start=now();
+                while (a->state!=AHEAD_DONE) pthread_cond_wait(&pool->changed,&pool->lock);
+                ++m->stats.prefetch_joined;
+            }
+            if (a->state!=AHEAD_DONE) continue;
+            if (a->rc) *a->slot=(routed_slot){0};
+            else {
+                a->slot->valid=ROUTED_PREFETCHED;
+                m->cache.read_bytes+=a->bytes;
+            }
+            a->state=AHEAD_FREE;
+        }
+        pthread_mutex_unlock(&pool->lock);
+        if (start) m->stats.prefetch_join_us+=(uint64_t)((now()-start)*1e6);
+    }
+    for (unsigned i=0;i<reply->count && i<QG_TOP;++i) {
+        if (reply->value[i]<base || reply->value[i]>=base+QG_EXPERTS) continue;
+        routed_slot *s=routed_cache_find(&m->cache,layer,reply->value[i]-base);
+        if (s && s->valid==ROUTED_PREFETCHED) { s->valid=1;++m->stats.prefetch_used; }
+    }
+    m->stats.prefetch_wasted+=routed_cache_demote(&m->cache,layer);
+}
+/* After an expert wait of layer L is served, read the predicted experts of layer L+1 that the cache lacks.
+   Cached predictions are touched first, so a reservation cannot evict them. */
+static void queue_ahead(qx_model *m,const qg_reply *reply) {
+    routed_pool *pool=m->readers;
+    unsigned n=reply->value[QG_REPLY_PREDICT],layer=m->layer+1;
+    if (!pool || !n || n>QG_PREDICT_MAX || layer>=40) return;
+    const uint8_t *ids=(const uint8_t *)(reply->value+QG_REPLY_PREDICT+1);
+    for (unsigned i=0;i<n;++i) {
+        routed_slot *s=routed_cache_find(&m->cache,layer,ids[i]);
+        if (s && s->valid!=ROUTED_PREFETCHING) s->batch=m->cache.batch;
+    }
+    pthread_mutex_lock(&pool->lock);
+    unsigned free_entry=0;
+    for (unsigned i=0;i<n;++i) {
+        if (routed_cache_find(&m->cache,layer,ids[i])) continue;
+        while (free_entry<AHEAD_LIMIT && pool->ahead[free_entry].state) ++free_entry;
+        if (free_entry==AHEAD_LIMIT) break;
+        qx_pack_record record;
+        if (qx_pack_get(m->pack,layer,ids[i],&record) || !record.bytes ||
+            record.bytes>QX_HMX_SLOT_BYTES-sizeof(qg_request)-sizeof(qg_bank_spec)) continue;
+        int hit;
+        routed_slot *slot=routed_cache_slot(&m->cache,layer,ids[i],(unsigned)record.bytes,&hit);
+        if (!slot || hit) continue;
+        slot->valid=ROUTED_PREFETCHING;
+        pool->ahead[free_entry]=(routed_ahead){.slot=slot,.layer=layer,.expert=ids[i],.bytes=(unsigned)record.bytes,.state=AHEAD_QUEUED};
+        ++m->stats.prefetch_reads;
+    }
+    pthread_cond_broadcast(&pool->changed);
+    pthread_mutex_unlock(&pool->lock);
 }

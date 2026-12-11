@@ -12,6 +12,8 @@ typedef struct qx_model qx_model;
 typedef struct {
     uint64_t routed_batches, routed_reads, routed_groups, routed_ready_experts, routed_overlap_us, routed_peak_batch;
     uint64_t routed_read_wall_us, routed_ready_rpc_us, routed_staged_bytes, routed_rpc_bytes, routed_map_fallbacks;
+    /* Reads ahead of the next layer and the host time of each expert wait (refill_us includes the READY RPC). */
+    uint64_t prefetch_reads, prefetch_used, prefetch_wasted, prefetch_joined, prefetch_dropped, prefetch_join_us, routed_refill_us;
     uint64_t resident_head_us,resident_dense_us,resident_moe_us,resident_gdn_us,resident_qsa_us;
     uint64_t fixed_windows, fixed_window_bytes, fixed_window_extent, fixed_records, fixed_head_bytes, direct_head_bytes;
     uint64_t fixed_read_bytes, fixed_upload_bytes, fixed_window_stops;

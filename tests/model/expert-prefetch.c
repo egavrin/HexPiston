@@ -1,0 +1,221 @@
+/* Read routed experts ahead of the layer that asks for them, without a FastRPC device.
+   A scripted DSP asks for experts 10 and 11 in each layer and predicts a set for the next layer.
+   Run: clang -std=gnu11 -O2 -Iinclude -Ihx tests/model/expert-prefetch.c -lm -Wl,-undefined,dynamic_lookup -o expert-prefetch
+   (on Linux, use -Wl,--unresolved-symbols=ignore-all) && ./expert-prefetch */
+#include "../../model/graph_host.c"
+#include <assert.h>
+#include <unistd.h>
+
+enum { LAYERS=40, MISSES=2, READY=QG_TOP+1-MISSES, RECORD=3*ROUTED_SLOT_ALIGN+64, NEXT_TOKEN=19, SLOTS=16 };
+
+struct qx_hmx_bank { uint8_t data[65536]; uint64_t generation; uint32_t used; };
+int qx_hmx_bank_open(qx_hmx *s,uint32_t capacity,qx_hmx_bank **out) {
+    (void)s; (void)capacity;
+    *out=calloc(1,sizeof(**out));
+    return *out?0:-1;
+}
+int qx_hmx_bank_begin(qx_hmx_bank *b,void **payload) { ++b->generation; *payload=b->data; return 0; }
+int qx_hmx_bank_publish(qx_hmx_bank *b,uint32_t used) { assert(used<=sizeof(b->data)); b->used=used; return 0; }
+int qx_hmx_bank_slice(const qx_hmx_bank *b,uint32_t offset,uint32_t length,qx_bank_span *span) {
+    assert(!offset && length==b->used);
+    *span=(qx_bank_span){.fd=3,.identity=1,.generation=b->generation,.length=length};
+    return 0;
+}
+int qx_hmx_bank_close(qx_hmx_bank **b) { free(*b); *b=NULL; return 0; }
+int qx_pack_get(const qx_pack *pack,unsigned layer,unsigned expert,qx_pack_record *out) {
+    (void)pack; (void)layer; (void)expert;
+    *out=(qx_pack_record){.bytes=RECORD};
+    return 0;
+}
+
+/* Reads of one layer can wait at a gate until a helper thread opens it. */
+static pthread_mutex_t lock=PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t changed=PTHREAD_COND_INITIALIZER;
+/* reads counts the first range of each expert read, ranges counts all ranges. A miss reads four ranges. */
+static unsigned reads[LAYERS][256],ranges,gate_layer=UINT32_MAX,gated;
+static int gate_open,fail_layer=-1;
+int qx_pack_read_range(const qx_pack *pack,unsigned layer,unsigned expert,uint64_t offset,void *out,size_t bytes) {
+    (void)pack;
+    assert(layer<LAYERS && expert<256 && offset%ROUTED_SLOT_ALIGN==0 && offset+bytes<=RECORD);
+    assert(bytes==(offset==3*ROUTED_SLOT_ALIGN?64u:(unsigned)ROUTED_SLOT_ALIGN));
+    pthread_mutex_lock(&lock);
+    if (!offset) ++reads[layer][expert];
+    ++ranges;
+    if (layer==gate_layer) {
+        ++gated;
+        pthread_cond_broadcast(&changed);
+        while (!gate_open) pthread_cond_wait(&changed,&lock);
+    }
+    pthread_mutex_unlock(&lock);
+    memset(out,expert,bytes);
+    /* One failed range is enough to fail the record. */
+    return (int)layer==fail_layer && expert>=12 && offset==ROUTED_SLOT_ALIGN?-5:0;
+}
+static void *open_gate(void *arg) {
+    (void)arg;
+    pthread_mutex_lock(&lock);
+    while (!gated) pthread_cond_wait(&changed,&lock);
+    pthread_mutex_unlock(&lock);
+    usleep(100000);
+    pthread_mutex_lock(&lock);
+    gate_open=1;
+    pthread_cond_broadcast(&changed);
+    pthread_mutex_unlock(&lock);
+    return NULL;
+}
+
+/* The scripted DSP. It checks each staged record against the expert that its key names. */
+static unsigned layer,ticket;
+static uint8_t predict[QG_PREDICT_MAX];
+static unsigned predicted;
+static qx_bank_span last_span;
+/* The DSP computes long enough for every read ahead to finish.
+   Before the gated layer it computes only until every reader waits at the gate. */
+static void wait_reads_ahead(qx_model *m) {
+    routed_pool *pool=m->readers;
+    if (!pool) return;
+    if (layer+1==gate_layer) {
+        pthread_mutex_lock(&lock);
+        while (gated<ROUTED_READERS) pthread_cond_wait(&changed,&lock);
+        pthread_mutex_unlock(&lock);
+        return;
+    }
+    pthread_mutex_lock(&pool->lock);
+    for (unsigned i=0;i<AHEAD_LIMIT;++i)
+        while (pool->ahead[i].state==AHEAD_QUEUED || pool->ahead[i].state==AHEAD_RUNNING)
+            pthread_cond_wait(&pool->changed,&pool->lock);
+    pthread_mutex_unlock(&pool->lock);
+}
+static qx_hmx_bank *stage_of(qx_model *m) { return m->route_stage; }
+static qx_model *current;
+static void expert_wait(qg_reply *r) {
+    *r=(qg_reply){.kind=QG_NEED_EXPERTS,.ticket=++ticket,.count=MISSES,.pc=layer};
+    for (unsigned i=0;i<MISSES;++i) r->value[i]=qg_expert_key(layer,10+i);
+    r->value[QG_REPLY_READY]=READY;
+    r->value[QG_REPLY_PREDICT]=predicted;
+    memcpy(r->value+QG_REPLY_PREDICT+1,predict,predicted);
+}
+static void check_stage(const qx_bank_span *span) {
+    const uint8_t *data=stage_of(current)->data;
+    size_t at=0;
+    for (unsigned i=0;i<MISSES;++i) {
+        uint32_t size; qg_bank_spec spec;
+        memcpy(&size,data+at,4); at+=4;
+        memcpy(&spec,data+at,sizeof(spec)); at+=sizeof(spec);
+        assert(size==RECORD && spec.key==qg_expert_key(layer,10+i));
+        for (unsigned b=0;b<RECORD;++b) assert(data[at+b]==10+i);
+        at+=size;
+    }
+    assert(at==span->length);
+}
+int qx_hmx_command(qx_hmx *hmx,uint32_t op,const void *in,size_t ni,void *out,size_t no) {
+    (void)hmx; (void)no;
+    qg_request p; memcpy(&p,in,sizeof(p));
+    const uint8_t *data=(const uint8_t *)in+sizeof(p);
+    if (op==QG_DECODE_START) { expert_wait(out); return 0; }
+    assert(p.id==ticket);
+    if (op==QG_ROUTED_READY) { *(uint32_t *)out=READY; return 0; }
+    assert(op==QG_DECODE_RESUME && ni==sizeof(p)+sizeof(qx_bank_span));
+    memcpy(&last_span,data,sizeof(last_span));
+    wait_reads_ahead(current);
+    check_stage(&last_span);
+    if (++layer==LAYERS) {
+        qg_reply *r=out;
+        *r=(qg_reply){.kind=QG_DONE,.count=1};
+        r->value[0]=NEXT_TOKEN;
+        return 0;
+    }
+    expert_wait(out);
+    return 0;
+}
+
+static qx_model *open_model(void) {
+    qx_model *m=calloc(1,sizeof(*m));
+    assert(m);
+    m->packet=malloc(QX_HMX_SLOT_BYTES);
+    m->plan=calloc(LAYERS,sizeof(*m->plan));
+    assert(m->packet && m->plan);
+    for (unsigned i=0;i<LAYERS;++i) m->plan[i]=(qg_instruction){QG_COMPACT_EXPERT,{.layer=i}};
+    m->plan_count=LAYERS;
+    m->epoch=1;
+    m->stats.fixed_windows=1;
+    m->cache.budget=(size_t)LAYERS*SLOTS*(ROUTED_SLOT_ALIGN+4*ROUTED_SLOT_ALIGN);
+    m->cache.arena=aligned_alloc(ROUTED_SLOT_ALIGN,m->cache.budget);
+    assert(m->cache.arena);
+    memset(reads,0,sizeof(reads)); ranges=0;
+    current=m;
+    return m;
+}
+static void close_model(qx_model *m) {
+    close_routed_pool(m);
+    if (m->route_stage) qx_hmx_bank_close(&m->route_stage);
+    free(m->cache.arena); free(m->plan); free(m->packet); free(m);
+}
+static void token(qx_model *m) {
+    layer=ticket=0;
+    const uint32_t id=7;
+    uint32_t next=0;
+    assert(!resident_plan(m,QG_DECODE_START,&id,1,&next,NULL));
+    assert(next==NEXT_TOKEN && layer==LAYERS);
+}
+static void set_prediction(const uint8_t *ids,unsigned n) { memcpy(predict,ids,n); predicted=n; }
+
+int main(void) {
+    /* A right prediction: only layer 0 reads on demand. Expert 12 is a wrong guess in each later layer. */
+    qx_model *m=open_model();
+    set_prediction((const uint8_t[]){10,11,12},3);
+    token(m);
+    close_routed_pool(m);
+    assert(m->cache.misses==MISSES && m->cache.hits==(LAYERS-1)*MISSES);
+    assert(m->stats.prefetch_reads==(LAYERS-1)*3 && m->stats.prefetch_used==(LAYERS-1)*MISSES);
+    assert(m->stats.prefetch_wasted==LAYERS-1 && !m->stats.prefetch_joined);
+    for (unsigned l=0;l<LAYERS;++l) assert(reads[l][10]==1 && reads[l][11]==1 && reads[l][12]==(l>0));
+    assert(ranges==4*(MISSES+(LAYERS-1)*3));
+    /* The next token hits the cache everywhere and reads nothing. Cached predictions are not read again. */
+    uint64_t misses=m->cache.misses,prefetched=m->stats.prefetch_reads;
+    token(m);
+    close_routed_pool(m);
+    assert(m->cache.misses==misses && m->stats.prefetch_reads==prefetched);
+    close_model(m);
+
+    /* A wrong prediction is harmless: every layer reads on demand and the stage data stays right. */
+    m=open_model();
+    set_prediction((const uint8_t[]){20,21,22},3);
+    token(m);
+    close_routed_pool(m);
+    assert(m->cache.misses==LAYERS*MISSES && !m->stats.prefetch_used);
+    assert(m->stats.prefetch_reads==(LAYERS-1)*3 && m->stats.prefetch_wasted==(LAYERS-1)*3);
+    close_model(m);
+
+    /* A failed prefetch read leaves no record, and its slot is free again. Good reads of the same layer stay. */
+    m=open_model();
+    fail_layer=5;
+    set_prediction((const uint8_t[]){10,11,12,13},4);
+    token(m);
+    close_routed_pool(m);
+    assert(m->cache.misses==MISSES && m->stats.prefetch_used==(LAYERS-1)*MISSES);
+    assert(reads[5][12]==1 && !routed_cache_find(&m->cache,5,12) && !routed_cache_find(&m->cache,5,13));
+    routed_slot *kept=routed_cache_find(&m->cache,6,12);
+    assert(kept && kept->valid==1 && routed_cache_data(kept)[0]==12);
+    fail_layer=-1;
+    close_model(m);
+
+    /* Reads ahead of layer 1 wait at a gate. Layer 1 joins its running reads and does not repeat them.
+       The ranges of experts 10 and 11 keep eight readers busy, and the layer drops the reads that did not start. */
+    m=open_model();
+    set_prediction((const uint8_t[]){10,11,30,31,32,33,34,35,36,37},10);
+    gate_layer=1; gated=0; gate_open=0;
+    pthread_t helper;
+    assert(!pthread_create(&helper,NULL,open_gate,NULL));
+    token(m);
+    pthread_join(helper,NULL);
+    close_routed_pool(m);
+    assert(reads[1][10]==1 && reads[1][11]==1);
+    assert(m->stats.prefetch_joined>=1 && m->stats.prefetch_join_us && m->stats.prefetch_dropped>=2);
+    assert(m->cache.misses==MISSES);
+    gate_layer=UINT32_MAX;
+    close_model(m);
+
+    puts("PASS prefetch reads ahead, joins running reads, drops queued reads, and a wrong or failed guess is harmless");
+    return 0;
+}
