@@ -7,6 +7,15 @@
 #include <cstdint>
 #include <cstring>
 
+// The pack bytes must not depend on the compiler or the CPU: no fused multiply-add in these quantizers.
+// lrintf, sqrtf, fabsf, fminf and fmaxf round exactly as IEEE 754 requires.
+#if defined(__clang__)
+#pragma float_control(push)
+#pragma clang fp contract(off)
+#elif defined(__GNUC__)
+#pragma GCC push_options
+#pragma GCC optimize("fp-contract=off")
+#endif
 namespace qx_k_quant {
 inline int nearest(float x) { return (int)lrintf(x); }
 
@@ -64,8 +73,13 @@ inline float fit(int n, int nmax, const float *x, const float *w, uint8_t *L, fl
     return scale;
 }
 
-inline float half_float(uint16_t bits) { __fp16 h; memcpy(&h, &bits, 2); return (float)h; }
-inline uint16_t half_bits(float f) { __fp16 h = (__fp16)f; uint16_t bits; memcpy(&bits, &h, 2); return bits; }
+#if defined(__aarch64__) || defined(__arm__)
+using half = __fp16;
+#else
+using half = _Float16; // x86-64 hosts: a compiler with _Float16, such as GCC 14.
+#endif
+inline float half_float(uint16_t bits) { half h; memcpy(&h, &bits, 2); return (float)h; }
+inline uint16_t half_bits(float f) { half h = (half)f; uint16_t bits; memcpy(&bits, &h, 2); return bits; }
 
 // 256 values to d, dmin, the 12 packed 6-bit scale bytes and codes L (0..nmax). Returns d and dmin as floats.
 inline void scales(const float *x, int nmax, float rmin, int steps, uint8_t *block, uint8_t L[256]) {
@@ -234,3 +248,8 @@ inline void q5_k(const float *x, uint8_t *block) {
         }
 }
 }
+#if defined(__clang__)
+#pragma float_control(pop)
+#elif defined(__GNUC__)
+#pragma GCC pop_options
+#endif

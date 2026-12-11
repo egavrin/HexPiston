@@ -48,7 +48,7 @@ mkdir -p "$out"
 if [[ "$mode" == pack || "$mode" == full ]]; then
     "$cxx" -std=c++17 -fexceptions -O2 -Iinclude -c weights/qx_pack.cpp -o "$out/pack.o"
     "$cc" -std=c11 -O2 -Iinclude -c weights/q5_head.c -o "$out/q5_head.o"
-    "$cxx" -std=c++17 -O2 -Iinclude -static-libstdc++ weights/pack_cli.cpp "$out/pack.o" "$out/weights.o" "$out/q5_head.o" -o "$out/qx-pack"
+    "$cxx" -std=c++17 -O2 -Iinclude -static-libstdc++ weights/pack_cli.cpp weights/pack_export.cpp "$out/pack.o" "$out/weights.o" "$out/q5_head.o" -o "$out/qx-pack"
     if [[ "$mode" == pack ]]; then exit 0; fi
 fi
 : "${QX_TOOLS_ROOT:?Set QX_TOOLS_ROOT to the Hexagon build inputs directory}"

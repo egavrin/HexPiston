@@ -97,7 +97,11 @@ static inline void qx_q3_k_decode(const void *src, float *out, int64_t count) {
     for (int64_t at = 0; at < count; at += 256, block += 110) {
         uint16_t bits;
         memcpy(&bits, block + 108, 2);
+#if defined(__x86_64__) || defined(__i386__)
+        _Float16 half;
+#else
         __fp16 half;
+#endif
         memcpy(&half, &bits, 2);
         const float d = (float)half;
         for (unsigned i = 0; i < 256; ++i) {

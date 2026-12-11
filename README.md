@@ -126,3 +126,29 @@ A matrix command with one to six activation rows does not use HMX for these weig
 `tests/model/q5-head-int.sh`, `tests/model/dense-int.sh`, `tests/model/k-int.sh`, `tests/model/k-tile.sh`, `tests/model/iq2-int.sh`, and `tests/model/float-dot.sh` check the kernels in the v81 simulator. They need `QX_TOOLS_ROOT` and Docker.
 
 On the OPPO CPH2765, one decode step with one row took 6.70 s with this path and 14.27 s with the HMX path, with equal output text for a five-prediction benchmark. Prefill does not change.
+
+## Export the device weights
+
+`qx-pack export PACK OUT_DIR` writes every tensor of a pack as the values that the device kernels use, for a PyTorch model of the original architecture. It needs only a C++17 compiler with `_Float16` on x86-64 (tested with GCC 14) or Clang on arm64, on Linux or macOS. Build it on a Linux x86-64 host from the repository root:
+
+```bash
+cc -std=c11 -O2 -Iinclude -c weights/q5_head.c -o /tmp/q5_head.o &&
+c++ -std=c++17 -O2 -pthread -Iinclude weights/pack_cli.cpp weights/pack_export.cpp weights/qx_pack.cpp weights/qx_weights.cpp /tmp/q5_head.o -o qx-pack
+s=Qwen4-35B-A3B-Q2_K
+./qx-pack build $s-00001-of-00003.gguf $s-00002-of-00003.gguf $s-00003-of-00003.gguf mtp-Qwen4-35B-A3B-Q4_0.gguf Qwen4-35B-A3B-device-v5-q3k.qxpack
+./qx-pack export Qwen4-35B-A3B-device-v5-q3k.qxpack export
+```
+
+`qx-pack build` writes the same pack bytes on every host and compiler: the quantizers in `weights/k_quant.h` turn off fused multiply-add, and `tests/weights/pack-export.cpp` checks a golden SHA-256 of a synthetic pack. The pack integrity record covers only the header and the table. The manifest also records the SHA-256 of the whole pack file: compare it with `sha256sum` of the pack on the phone.
+
+`OUT_DIR` must not exist. It receives `model-NNNNN-of-NNNNN.safetensors` shards of at most 4 GiB and then `manifest.json`. A tensor larger than 4 GiB (the 41 GB PLE table) gets a shard of its own. The manifest gives the pack version, variant, file SHA-256 and integrity record, and for each tensor its GGUF name, its PyTorch shape (the GGUF dims reversed), its stored kind, its dtype, its shard and the layout that the export undid. Routed experts are whole `[256, rows, columns]` tensors, as in the GGUF set. The pack holds no GGUF metadata. Read the architecture and the block count from the source GGUF set.
+
+| Stored kind | Exported value | dtype |
+| --- | --- | --- |
+| Routed Q2_K and Q3_K tiles, tiled Q8_0, Q3_K and Q4_K tiles | tiles converted back to GGUF rows, then the reference decoder (`qx_q3_k_decode` for Q3_K) | F16 |
+| Q5_K head | `qx_q5_head_decode`, then the reference decoder | F16 |
+| `token_embd.weight` (Q8_0) | Q8_0 values rounded to BF16, as the runtime does before the DSP | BF16 |
+| Other Q8_0, Q4_0 and IQ4_NL | `qx_weights_f32` (Q4_0 and IQ4_NL as the Q8_0 rows that the runtime reads) | F16 |
+| F32 and BF16 | stored values | F32, BF16 |
+
+F16 rounding changes a value by at most 2^-11 of its magnitude. The Q8_0 step is at least 2^-7 of the block maximum, so the rounding error stays at least 8 times below the Q8_0 quantization error, and further below for the K-quants. A value outside the F16 range or a stored kind that the exporter does not know stops the export. The full pack gives 56.4 G values, about 113 GB of output, and the export reads the pack once with bounded memory. With the pack (under 27.5 GB), the host needs about 150 GB of free space. `tests/weights/pack-export.cpp` and `tests/weights/export_check.py` check the export on a synthetic pack.

@@ -1,4 +1,5 @@
 #include "pack_internal.h"
+#include "pack_export.h"
 #include <chrono>
 #include <cstdio>
 #include <cstring>
@@ -8,12 +9,15 @@
 
 // qx-pack is the one offline converter: the pinned Q2_K split set and its MTP file in, one device pack out.
 int main(int argc,char **argv) {
+    if (argc==4 && !strcmp(argv[1],"export")) return qxe_main(argv[2],argv[3]);
     const char *verb=argc==7?argv[1]:"";
     bool build=!strcmp(verb,"build"), check=!strcmp(verb,"check");
     if (!build && !check) {
         fputs("Usage: qx-pack build|check SHARD1 SHARD2 SHARD3 MTP PACK\n"
               "  build      device pack: Q8_0 matrices as Q3_K and Q4_K tiles, routed down as Q3_K tiles, a Q5_K head\n"
-              "  check      compare a pack with a fresh conversion of the sources\n",stderr);
+              "  check      compare a pack with a fresh conversion of the sources\n"
+              "Usage: qx-pack export PACK OUT_DIR\n"
+              "  export     every pack tensor as the device values in safetensors shards and manifest.json\n",stderr);
         return 2;
     }
     auto start=std::chrono::steady_clock::now();
