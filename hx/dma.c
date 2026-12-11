@@ -2,8 +2,6 @@
 #include <AEEStdErr.h>
 #include <HAP_perf.h>
 #include <hexagon_protos.h>
-#include <qurt_user_dma.h>
-#pragma weak qurt_user_dma_dmsyncht
 
 enum { DMA_IDLE=0, DMA_RUNNING=1, DMA_STATUS_MASK=3 };
 _Static_assert(offsetof(qx_dma,source)==8 && offsetof(qx_dma,destination)==12,"v81 1-D descriptor layout");
@@ -11,9 +9,7 @@ _Static_assert(offsetof(qx_dma,source)==8 && offsetof(qx_dma,destination)==12,"v
 int qx_dma_open(qx_dma *dma) {
     if (!dma || ((uintptr_t)dma&127) || dma->active) return AEE_EBADPARM;
     dma->ready=0;
-    if (!qurt_user_dma_dmsyncht) return AEE_EUNSUPPORTED;
-    int rc=qurt_user_dma_dmsyncht();
-    if (rc) return rc;
+    // The unsigned PD exports no qurt_user_dma_dmsyncht (weak NULL, AEE_EUNSUPPORTED); the dm* instructions need no open.
     dma->engine_status=Q6_R_dmpoll();
     if ((dma->engine_status&DMA_STATUS_MASK)!=DMA_IDLE) return AEE_EBADSTATE;
     dma->ready=1;
@@ -50,9 +46,8 @@ int qx_dma_wait(qx_dma *dma,unsigned timeout_us) {
         dma->engine_status=Q6_R_dmpoll();
         unsigned status=dma->engine_status&DMA_STATUS_MASK;
         if (status==DMA_IDLE && (dma->control>>31)) {
-            int rc=qurt_user_dma_dmsyncht();
-            if (!rc) dma->active=0;
-            return rc;
+            dma->active=0;
+            return 0;
         }
         if (status!=DMA_IDLE && status!=DMA_RUNNING) return AEE_EFAILED;
     } while (HAP_perf_get_time_us()-start<timeout_us);
