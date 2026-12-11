@@ -84,8 +84,7 @@ static int rate_probe(qx_dsp_context *ctx,const void *in,size_t ni,void *out,siz
                 uint32_t bits=(i+row_index*k)*2654435761u+1013904223u;
                 input[i]=(uint16_t)((bits>>16&0x8000u)|0x2800u|(bits>>18&0x7ffu));
             }
-            if (!krows && !(r.status=qx_int_quantize(input,k,(qx_int_row *)rows+row_index)))
-                qx_int_half_sums((qx_int_row *)rows+row_index,k);
+            if (!krows) r.status=qx_int_quantize(input,k,(qx_int_row *)rows+row_index);
             else if (!(r.status=qx_int_quantize(input,k,row)))
                 qx_k_int_prepare(q.kernel==QB_RATE_Q2K?10:12,row,k,(qx_k_int_row *)rows+row_index);
         }

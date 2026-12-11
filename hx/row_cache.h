@@ -20,6 +20,26 @@ typedef struct {
     uint64_t clock, hits, misses;
 } qx_row_cache;
 
+#if defined(__HVX__)
+#include <hexagon_types.h>
+#include <hvx_hexagon_protos.h>
+/* memcmp(a, b, bytes) == 0 with 128-byte vectors. A scalar memcmp of a 4 KiB row took about 12 us. */
+static inline int qx_rows_same(const void *a, const void *b, size_t bytes) {
+    HVX_Vector diff = Q6_V_vzero();
+    size_t i = 0;
+    for (; i + 128 <= bytes; i += 128) {
+        HVX_Vector x, y;
+        memcpy(&x, (const uint8_t *)a + i, 128);
+        memcpy(&y, (const uint8_t *)b + i, 128);
+        diff = Q6_V_vor_VV(diff, Q6_V_vxor_VV(x, y));
+    }
+    for (unsigned step = 64; step >= 4; step /= 2) diff = Q6_V_vor_VV(diff, Q6_V_vror_VR(diff, step));
+    return !Q6_R_vextract_VR(diff, 0) && !memcmp((const uint8_t *)a + i, (const uint8_t *)b + i, bytes - i);
+}
+#else
+static inline int qx_rows_same(const void *a, const void *b, size_t bytes) { return !memcmp(a, b, bytes); }
+#endif
+
 static inline void qx_row_entry_clear(qx_row_entry *e) {
     free(e->input);
     free(e->rows);
@@ -41,7 +61,7 @@ static inline void *qx_rows_acquire(qx_row_cache *cache, unsigned format, unsign
     qx_row_entry *victim = cache->entry;
     for (unsigned i = 0; i < QX_ROW_CACHE_ENTRIES; ++i) {
         qx_row_entry *e = cache->entry + i;
-        if (e->ready && e->format == format && e->m == m && e->k == k && !memcmp(e->input, input, input_bytes)) {
+        if (e->ready && e->format == format && e->m == m && e->k == k && qx_rows_same(e->input, input, input_bytes)) {
             e->used = ++cache->clock;
             ++cache->hits;
             *ready = 1;

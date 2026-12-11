@@ -1,0 +1,120 @@
+/* qx_int_quantize (HVX) against qx_int_quantize_scalar, bit for bit, on random, edge and non-finite rows.
+   qx_rows_same against memcmp with one changed byte at each position.
+   Also prints the simulator packets of both for k=512 and k=2048. */
+#include <assert.h>
+#include <stdio.h>
+#include <string.h>
+#include <hexagon_sim_timer.h>
+#include "int_row.h"
+#include "row_cache.h"
+
+static qx_int_row actual, expected;
+static uint16_t input[QX_INT_ROW_K+64];
+static unsigned failures;
+
+/* The simulator without --timing runs one thread and counts three processor cycles per packet. */
+static uint64_t packets(void) { return hexagon_sim_read_pcycles()/3; }
+
+static uint32_t state = 12345;
+static uint32_t next(void) { state = state*1664525u + 1013904223u; return state; }
+
+/* Compare the fields that k values write. */
+static void check(const uint16_t *in, unsigned k, const char *name) {
+    memset(&actual, 0x5a, sizeof(actual));
+    memset(&expected, 0xa5, sizeof(expected));
+    int a = qx_int_quantize(in, k, &actual), e = qx_int_quantize_scalar(in, k, &expected);
+    int same = a == e;
+    if (same && !e) {
+        for (unsigned p = 0; p < 2; ++p) {
+            same &= !memcmp(actual.q[p], expected.q[p], k);
+            same &= !memcmp(actual.scale[p], expected.scale[p], k/32*4);
+            same &= !memcmp(actual.bias[p], expected.bias[p], k/32*4);
+        }
+        same &= !memcmp(actual.sum, expected.sum, k/32*4);
+        same &= !memcmp(actual.half_sum, expected.half_sum, k/16*4);
+    }
+    if (!same) {
+        ++failures;
+        printf("FAIL %s k=%u rc=%d/%d\n", name, k, a, e);
+    }
+}
+
+static uint16_t finite_bits(void) {
+    for (;;) {
+        uint16_t h = next() >> 16;
+        if ((h & 0x7c00) != 0x7c00) return h;
+    }
+}
+
+int main(void) {
+    static const unsigned ks[] = {32, 64, 96, 512, 992, 1024, 1056, 2048, 3072, 4096, 8192};
+    unsigned rows = 0;
+    for (unsigned t = 0; t < sizeof(ks)/sizeof(ks[0]); ++t) {
+        unsigned k = ks[t];
+        for (unsigned r = 0; r < 6; ++r, ++rows) {
+            /* Any finite bits, activations near one, wide ranges by group, and one large value per group. */
+            for (unsigned i = 0; i < k; ++i) {
+                uint16_t h = finite_bits();
+                if (r == 1) h = (h & 0x83ff) | 0x3800;
+                if (r == 2) h = (h & 0x83ff) | ((i/32 % 30 + 1) << 10);
+                if (r == 3) h = i % 32 == 7 ? 0x7bff : (h & 0x83ff) | 0x0400;
+                if (r == 4) h = i % 32 < 31 ? (uint16_t)(h & 0x83ff) : 0x3c00;
+                if (r == 5) h = (h & 0x83ff) | ((next() >> 28) + 8) << 10;
+                input[i] = h;
+            }
+            /* Unaligned input on odd rows. */
+            uint16_t *at = r % 2 ? input + 1 : input;
+            if (r % 2) memmove(at, input, 2*k);
+            check(at, k, "random");
+        }
+    }
+    /* Zero groups, negative zeros, subnormals, the largest values, equal values. */
+    for (unsigned i = 0; i < 2048; ++i) {
+        unsigned g = i/32;
+        input[i] = g % 6 == 0 ? 0 : g % 6 == 1 ? 0x8000 : g % 6 == 2 ? (uint16_t)(i % 3) : g % 6 == 3 ? 0x7bff :
+                   g % 6 == 4 ? 0xfbff : 0x3c00 ^ (i & 0x8000);
+    }
+    check(input, 2048, "edge");
+    /* Every finite binary16 value in some group. */
+    for (unsigned base = 0; base < 65536; base += 8192) {
+        unsigned n = 0;
+        for (unsigned h = base; h < base+8192; ++h)
+            if ((h & 0x7c00) != 0x7c00) input[n++] = (uint16_t)h;
+        while (n % 32) input[n++] = 0;
+        check(input, n, "all");
+    }
+    /* A non-finite value in the first, a middle and the last block. */
+    static const uint16_t bad[] = {0x7c00, 0xfc00, 0x7e00, 0xfd01};
+    for (unsigned b = 0; b < 4; ++b) {
+        for (unsigned at = 0; at < 4096; at += 1365) {
+            for (unsigned i = 0; i < 4096; ++i) input[i] = finite_bits() & 0xbfff;
+            input[at] = bad[b];
+            check(input, 4096, "non-finite");
+        }
+    }
+    for (unsigned t = 0; t < 2; ++t) {
+        unsigned k = t ? 2048 : 512;
+        for (unsigned i = 0; i < k; ++i) input[i] = (finite_bits() & 0x83ff) | 0x3400;
+        uint64_t s0 = packets();
+        qx_int_quantize_scalar(input, k, &expected);
+        uint64_t s1 = packets();
+        qx_int_quantize(input, k, &actual);
+        uint64_t s2 = packets();
+        printf("quantize k=%u scalar_packets=%llu hvx_packets=%llu\n", k, (unsigned long long)(s1-s0),
+               (unsigned long long)(s2-s1));
+    }
+    static uint8_t a[4224], b[4224];
+    for (unsigned i = 0; i < sizeof(a); ++i) a[i] = b[i] = next() >> 24;
+    unsigned compares = 0;
+    for (unsigned size = 1000; size <= 4097; size += 3097)
+        for (unsigned skew = 0; skew < 2; ++skew)
+            for (unsigned at = 0; at < size; ++at, ++compares) {
+                failures += !qx_rows_same(a + skew, b + skew, size);
+                b[skew + at] ^= 0x10;
+                failures += qx_rows_same(a + skew, b + skew, size);
+                b[skew + at] ^= 0x10;
+            }
+    printf("rows_same compares=%u\n", compares);
+    printf("int-quantize rows=%u failures=%u\n", rows, failures);
+    return failures != 0;
+}

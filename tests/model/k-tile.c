@@ -70,7 +70,6 @@ int main(int argc,char **argv) {
     if (!rows || !prepared) return 1;
     for (unsigned n=0;n<INPUTS;++n) {
         if (qx_int_quantize(f.input+n*K,K,rows+n)) return 1;
-        qx_int_half_sums(rows+n,K);
         for (unsigned t=0;t<TYPES;++t) qx_k_int_prepare(types[t],rows+n,K,prepared+t*INPUTS+n);
     }
     for (unsigned t=0;t<TYPES;++t) {
