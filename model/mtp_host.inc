@@ -140,7 +140,10 @@ int qx_model_mtp_step(qx_model *m,uint32_t anchor,unsigned width,unsigned remain
     if (n>remaining) n=remaining;
     if (n>width+1) n=width+1;
     unsigned base=m->position;
-    int target_only=n>1 && m->mtp_target_only_at==base;
+    // shortcut: always one target row. On the OPPO a 3-row verify costs 2.6 single rows and a round
+    // yields 2.1 tokens, so the draft loses (0.46 against 0.65 tok/s). Restore
+    // `&& m->mtp_target_only_at==base` when extra verify rows are nearly free.
+    int target_only=n>1;
     if (n==1 || target_only) {
         TRY(qx_model_predict(m,&anchor,1,NULL,out));
         if (target_only) fprintf(stderr,"mtp_adaptive target_only base=%u\n",base);
