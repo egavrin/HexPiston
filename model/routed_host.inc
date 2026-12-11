@@ -24,13 +24,14 @@ typedef struct {
 enum { ROUTED_REPLAY_VALID=2 };
 #endif
 
+/* A miss lands in its aligned cache slot, which the pack reads directly, and then goes to the stage. */
 static uint8_t *read_destination(const routed_read *job) {
-    return job->data ? job->data : routed_cache_data(job->cache_slot);
+    return job->cache_slot ? routed_cache_data(job->cache_slot) : job->data;
 }
 static void finish_read_job(routed_reader *r,routed_read *job) {
     r->bytes+=job->record.total;
     if (job->cache_slot) {
-        if (job->data) memcpy(routed_cache_data(job->cache_slot),job->data,job->record.total);
+        if (job->data) memcpy(job->data,routed_cache_data(job->cache_slot),job->record.total);
         job->cache_slot->valid=1;
     }
 }
@@ -72,10 +73,12 @@ static int read_run(routed_reader *r,routed_read *jobs,unsigned count) {
     return rc;
 }
 
+/* One reader per routed expert of a layer keeps all flash reads of the layer in flight. */
+enum { ROUTED_READERS=QG_TOP };
 struct routed_pool {
     pthread_mutex_t lock;
     pthread_cond_t changed;
-    pthread_t threads[2];
+    pthread_t threads[ROUTED_READERS];
     unsigned count,next,pending;
     int stop;
     routed_reader *demand;
@@ -87,7 +90,9 @@ static void *read_worker(void *arg) {
     while (!pool->stop) {
         if (pool->pending && pool->next<pool->demand[0].count) {
             unsigned j=pool->next;
-            routed_reader *r=pool->demand+(pthread_equal(pthread_self(),pool->threads[0])?0:1);
+            unsigned self=0;
+            while (!pthread_equal(pthread_self(),pool->threads[self])) ++self;
+            routed_reader *r=pool->demand+self;
             unsigned n=read_run_count(r->jobs+j,r->count-j);
             pool->next+=n;
             pthread_mutex_unlock(&pool->lock);
@@ -112,7 +117,7 @@ static routed_pool *open_routed_pool(qx_model *m) {
         if (!pthread_mutex_init(&pool->lock,NULL)) {
             if (!pthread_cond_init(&pool->changed,NULL)) {
                 pthread_mutex_lock(&pool->lock);
-                while (pool->count<2 && !pthread_create(&pool->threads[pool->count],NULL,read_worker,pool)) ++pool->count;
+                while (pool->count<ROUTED_READERS && !pthread_create(&pool->threads[pool->count],NULL,read_worker,pool)) ++pool->count;
                 pthread_mutex_unlock(&pool->lock);
                 if (pool->count) return m->readers=pool;
                 pthread_cond_destroy(&pool->changed);
@@ -140,7 +145,7 @@ static void close_routed_pool(qx_model *m) {
 static double overlap(double a,double b,double c,double d) {
     double lo=a>c?a:c,hi=b<d?b:d;return hi>lo?hi-lo:0;
 }
-static void queue_reads(routed_pool *pool,routed_reader workers[2]) {
+static void queue_reads(routed_pool *pool,routed_reader workers[ROUTED_READERS]) {
 #ifdef QX_PREFILL_PROFILE
     qx_prefill_profile *profile=workers[0].model->profile;
     double start=profile?now():0;
@@ -153,7 +158,7 @@ static void queue_reads(routed_pool *pool,routed_reader workers[2]) {
     if (profile) profile->reader_dispatch_s+=now()-start;
 #endif
 }
-static int finish_reads(qx_model *m,routed_pool *pool,routed_reader workers[2],
+static int finish_reads(qx_model *m,routed_pool *pool,routed_reader workers[ROUTED_READERS],
                         double compute_start,double compute_end,uint64_t *overlap_us,routed_io *usage) {
     if (pool) {
 #ifdef QX_PREFILL_PROFILE
@@ -171,9 +176,9 @@ static int finish_reads(qx_model *m,routed_pool *pool,routed_reader workers[2],
         }
 #endif
     }
-    double lo=0,hi=0,concurrent=0,io=0;
+    double lo=0,hi=0;
     int rc=0;
-    for (unsigned i=0;i<2;++i) {
+    for (unsigned i=0;i<ROUTED_READERS;++i) {
         routed_reader *r=workers+i;
         if (!r->start) continue;
         if (!lo || r->start<lo) lo=r->start;
@@ -184,18 +189,11 @@ static int finish_reads(qx_model *m,routed_pool *pool,routed_reader workers[2],
             usage->pack_bytes+=r->bytes;
             usage->pack_ranges+=r->ranges;
         }
-        io+=r->end-r->start;
-        concurrent+=overlap(compute_start,compute_end,r->start,r->end);
         if (!rc) rc=r->rc;
     }
-    if (workers[0].start && workers[1].start) {
-        double a=workers[0].start>workers[1].start?workers[0].start:workers[1].start;
-        double b=workers[0].end<workers[1].end?workers[0].end:workers[1].end;
-        concurrent-=overlap(compute_start,compute_end,a,b);
-        if (b>a) io-=b-a;
-    }
+    /* All readers start when the batch is queued, so their busy time is the single span lo..hi. */
     double wall=hi-lo;
-    m->stats.compact_read_seconds+=io;
+    m->stats.compact_read_seconds+=wall;
     m->stats.routed_read_wall_us+=(uint64_t)(wall*1e6);
 #ifdef QX_PREFILL_PROFILE
     if (m->profile) {
@@ -204,7 +202,7 @@ static int finish_reads(qx_model *m,routed_pool *pool,routed_reader workers[2],
         if (usage) usage->reader_wall_us+=(uint64_t)(wall*1e6);
     }
 #endif
-    *overlap_us=(uint64_t)((concurrent>0?concurrent:0)*1e6);
+    *overlap_us=(uint64_t)(overlap(compute_start,compute_end,lo,hi)*1e6);
     return rc;
 }
 static int read_layer(qx_model *m,const qg_reply *reply,routed_read jobs[QG_TOP],int run_ready,routed_io *usage) {
@@ -226,8 +224,8 @@ static int read_layer(qx_model *m,const qg_reply *reply,routed_read jobs[QG_TOP]
             else ++m->cache.misses;
         }
     }
-    routed_reader workers[2]={0};
-    for (unsigned i=0;i<2;++i)
+    routed_reader workers[ROUTED_READERS]={0};
+    for (unsigned i=0;i<ROUTED_READERS;++i)
         workers[i]=(routed_reader){.model=m,.jobs=jobs,.layer=m->layer,.count=reply->count};
     routed_pool *pool=open_routed_pool(m);
     if (pool) queue_reads(pool,workers);

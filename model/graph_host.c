@@ -397,8 +397,23 @@ static int ensure_expert(qx_model *m,unsigned expert,unsigned *result) {
     unsigned slot=find_bank(m,qg_expert_key(m->layer,expert));
     if (slot==QG_BANKS) {
         expert_record r;TRY(describe_expert(m,expert,&r));
-        if (m->layer<40 && expert!=QG_EXPERTS) TRY(compact_read(m,NULL,NULL,0,expert,bank_data(m),r.total));
-        else {
+        if (m->layer<40 && expert!=QG_EXPERTS) {
+            /* Prefill reads seed the routed cache, because decode uses most of the same experts. */
+            int hit=0;
+            routed_slot *cached=NULL;
+            if (!m->catalog) {
+                ++m->cache.batch;
+                cached=routed_cache_slot(&m->cache,m->layer,expert,r.total,&hit);
+            }
+            if (!cached) TRY(compact_read(m,NULL,NULL,0,expert,bank_data(m),r.total));
+            else {
+                if (!hit) {
+                    TRY(compact_read(m,NULL,NULL,0,expert,routed_cache_data(cached),r.total));
+                    cached->valid=1;
+                }
+                memcpy(bank_data(m),routed_cache_data(cached),r.total);
+            }
+        } else {
             unsigned offset=0;
             for (unsigned i=0;i<3;++i) {
                 uint64_t start=expert==QG_EXPERTS?0:(uint64_t)expert*r.bytes[i];
@@ -539,10 +554,10 @@ int qx_model_open(qx_model **out,qx_pack *pack,qx_hmx *hmx,unsigned context,unsi
     m->trunk=trunk; m->hmx=hmx; m->context=context; m->first=first; m->last=last;
     m->embedding=embedding; m->ple_table=ple_table; m->pack=pack;
     fprintf(stderr,"compact_expert_source=pack pack_variant=%s\n",qx_pack_variant(pack));
-    m->cache.budget=(size_t)1024<<20;
-    m->cache.arena=malloc(m->cache.budget);
+    m->cache.budget=(size_t)2048<<20;
+    m->cache.arena=aligned_alloc(ROUTED_SLOT_ALIGN,m->cache.budget);
     if (!m->cache.arena) {
-        fprintf(stderr,"cannot allocate the 1024 MiB expert cache (rc=-2)\n");
+        fprintf(stderr,"cannot allocate the 2048 MiB expert cache (rc=-2)\n");
         free(m->packet);free(m);return -2;
     }
     int rc=qx_hmx_reset(hmx);

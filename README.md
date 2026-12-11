@@ -89,7 +89,7 @@ tools/build-android.sh full
 
 For an existing Android tokenizer archive, run `tools/build-android.sh full /absolute/path/to/libqx_tokenizer.a`. The full build checks for all three graph sources and the archive before compilation.
 
-The full build uses ARM64 Android API 31 and cDSP v81. It fixes context at 4,096 tokens, prefill panels at 32 rows, and slabs at up to 2,048 tokens. It uses greedy generation with block-40 MTP width two, mapped expert staging, and a 1,024 MiB routed expert cache. It uses packed Q8_0 dense weights and head, BF16 token embedding rows rounded from the Q8_0 embedding, VTCM for single-row expert scratch, and HVX for gated delta recurrence.
+The full build uses ARM64 Android API 31 and cDSP v81. It fixes context at 4,096 tokens, prefill panels at 32 rows, and slabs at up to 2,048 tokens. It uses greedy generation with block-40 MTP width two, mapped expert staging, and a 2,048 MiB routed expert cache. Eight reader threads read cache misses from the pack with direct I/O, and prefill expert reads fill the cache. It uses packed Q8_0 dense weights and head, BF16 token embedding rows rounded from the Q8_0 embedding, VTCM for single-row expert scratch, and HVX for gated delta recurrence.
 
 After prefill installs the resident cDSP plan, the plan verifies two or three rows with the full Q8_0 head. If verification accepts only a prefix, the plan replays that prefix. If the output or context limit leaves one row, the runtime uses ordinary decode.
 

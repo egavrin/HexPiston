@@ -11,6 +11,7 @@ struct qx_pack {
     uint64_t routed_offset = 0; // Record (l, e) starts at routed_offset + (256 l + e) * first.bytes.
     uint64_t size = 0;
     int fd = -1;
+    int direct = -1; // O_DIRECT descriptor for aligned routed reads, or -1.
     qx_weights *weights = nullptr;
     qx_pack_header header{};
     qx_pack();

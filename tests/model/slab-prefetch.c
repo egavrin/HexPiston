@@ -68,8 +68,8 @@ int main(void) {
     assert(m);
     m->packet=packet;
     m->layer=2;
-    m->cache.budget=40*2048;
-    m->cache.arena=malloc(m->cache.budget);
+    m->cache.budget=40*2*8192;
+    m->cache.arena=aligned_alloc(ROUTED_SLOT_ALIGN,m->cache.budget);
     assert(m->cache.arena && open_routed_pool(m));
     m->route_stage_pending=1;
     memset(lease,0xa5,sizeof(lease));

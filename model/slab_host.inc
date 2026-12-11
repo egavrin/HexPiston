@@ -1,7 +1,8 @@
 static int slab_read_rpc(qx_model *m,unsigned op,qg_request p,unsigned bytes,qg_slab_reply *reply,
                          routed_pool *pool,routed_reader batch,routed_io *usage) {
     /* Readers write only to reserved host cache slots. The mapped stage stays read-only. */
-    routed_reader workers[2]={batch,batch};
+    routed_reader workers[ROUTED_READERS];
+    for (unsigned i=0;i<ROUTED_READERS;++i) workers[i]=batch;
     queue_reads(pool,workers);
     double start=now();
     int rc=rpc(m,op,p,bytes,reply,sizeof(*reply));

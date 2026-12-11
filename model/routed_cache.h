@@ -17,16 +17,17 @@ typedef struct {
     uint64_t batch,hits,misses,hit_bytes,read_bytes;
 } routed_cache;
 
-static uint8_t *routed_cache_data(routed_slot *s) { return (uint8_t *)(s+1); }
+/* Slot data starts on a 4 KiB boundary of a 4 KiB-aligned arena, so the pack can read it directly. */
+enum { ROUTED_SLOT_ALIGN=4096 };
+static uint8_t *routed_cache_data(routed_slot *s) { return (uint8_t *)s+ROUTED_SLOT_ALIGN; }
 
 /* Reserve once on the host before reader launch. A reader marks its own slot
    valid only after all source bytes arrive. A batch never reuses a reservation. */
 static routed_slot *routed_cache_slot(routed_cache *c,unsigned layer,unsigned expert,unsigned bytes,int *hit) {
     *hit=0;
     if (!c->arena || layer>=40 || expert>=256 || !bytes) return NULL;
-    size_t alignment=_Alignof(routed_slot);
-    size_t share=c->budget/40/alignment*alignment;
-    size_t stride=(sizeof(routed_slot)+(size_t)bytes+alignment-1)/alignment*alignment;
+    size_t share=c->budget/40/ROUTED_SLOT_ALIGN*ROUTED_SLOT_ALIGN;
+    size_t stride=((size_t)ROUTED_SLOT_ALIGN+bytes+ROUTED_SLOT_ALIGN-1)/ROUTED_SLOT_ALIGN*ROUTED_SLOT_ALIGN;
     unsigned slots=(unsigned)(share/stride);
     if (!slots || (c->record_bytes[layer] && c->record_bytes[layer]!=bytes)) return NULL;
     if (slots>256) slots=256;
