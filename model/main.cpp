@@ -185,7 +185,7 @@ struct Session {
             const auto &a=after.model,&b=before.model;
             std::fprintf(stderr,"resident_profile step=%u head_us=%" PRIu64 " dense_us=%" PRIu64
                          " moe_us=%" PRIu64 " gdn_us=%" PRIu64 " qsa_us=%" PRIu64
-                         " routed_requests=%" PRIu64 " loaded_experts=%" PRIu64 " publish_rpcs=%" PRIu64
+                         " routed_requests=%" PRIu64 " loaded_experts=%" PRIu64 " routed_groups=%" PRIu64
                          " ready_experts=%" PRIu64 " reader_wall_us=%" PRIu64 " ready_rpc_us=%" PRIu64
                          " reader_ready_overlap_us=%" PRIu64 " session_peak_batch_bytes=%" PRIu64 " staged_bytes=%" PRIu64
                          " routed_rpc_weight_bytes=%" PRIu64 " map_fallbacks=%" PRIu64 "\n",
@@ -231,9 +231,11 @@ struct Session {
         qx_dsp_counters c{}; check(qx_hmx_dsp_counters(hmx,&c),"cDSP counters");
         std::fprintf(stderr,"dsp_counters power_vote_failures=0x%x workers=%u hvx_units=0x%x vtcm_max_bytes=%u"
                      " stream_rows dense_vtcm=%" PRIu64 " dense_ddr=%" PRIu64 " expert_vtcm=%" PRIu64 " expert_ddr=%" PRIu64
-                     " row_hits=%" PRIu64 " row_misses=%" PRIu64 "\n",
+                     " row_hits=%" PRIu64 " row_misses=%" PRIu64 " workspace_acquires=%" PRIu64
+                     " workspace_releases=%" PRIu64 "\n",
                      c.power_vote_failures,c.workers,c.hvx_units,c.vtcm_max_bytes,
-                     c.stream_rows[0],c.stream_rows[1],c.stream_rows[2],c.stream_rows[3],c.row_hits,c.row_misses);
+                     c.stream_rows[0],c.stream_rows[1],c.stream_rows[2],c.stream_rows[3],c.row_hits,c.row_misses,
+                     c.workspace_acquires,c.workspace_releases);
         static const char *names[QX_KERNEL_CLASSES]={"head","dense","expert"};
         for (unsigned i=0;i<QX_KERNEL_CLASSES;++i) {
             const auto &k=c.kernel[i];

@@ -50,6 +50,7 @@ static int request_workspace(qx_dsp_context *ctx,unsigned bytes,int verify) {
     }
     ctx->vtcm=base;
     ctx->vtcm_bytes=grant;
+    if (ctx->counters) ++ctx->counters->workspace_acquires;
     if (ctx->counters && grant>ctx->counters->vtcm_max_bytes) ctx->counters->vtcm_max_bytes=grant;
     ctx->vtcm_verified=verify;
     return 0;
@@ -115,6 +116,7 @@ int qx_dsp_release(qx_dsp_context *ctx) {
     }
     int r=HAP_compute_res_release(ctx->resource);
     if (!rc) rc=r;
+    if (ctx->counters) ++ctx->counters->workspace_releases;
     QX_PROFILE_END(ctx,start,QX_DSP_RELEASE);
     /* A failed release is not retried. The PD owns the resource until teardown. */
     ctx->resource=ctx->vtcm_bytes=0;

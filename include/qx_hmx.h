@@ -52,6 +52,8 @@ typedef struct {
     qx_kernel_counters kernel[QX_KERNEL_CLASSES];
     /* Matrix calls that reused or prepared their activation rows. */
     uint64_t row_hits, row_misses;
+    /* VTCM and HMX resource grants and returns. A held resource serves later commands without a grant. */
+    uint64_t workspace_acquires, workspace_releases;
 } qx_dsp_counters;
 /* One RPC that does not change qx_hmx_stats. */
 int qx_hmx_dsp_counters(qx_hmx *session, qx_dsp_counters *counters);
