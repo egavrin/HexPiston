@@ -5,6 +5,7 @@
 #include "activation.h"
 #include "hyper_rows.h"
 #include "int_row.h"
+#include "dflash_core.h"
 #include <math.h>
 #include <stdlib.h>
 #include <string.h>
@@ -95,7 +96,7 @@ typedef struct {
     uint16_t *wide; /* Optional input followed by FP32 output for larger groups. */
 } prefill_slab;
 
-enum { QG_MTP_RESIDENT_ROWS=QX_OPPO_MTP_WIDTH+1, MTP_PREFIX_ROWS=QG_MTP_RESIDENT_ROWS-1 };
+enum { QG_MTP_RESIDENT_ROWS=QX_DF_VERIFY, MTP_PREFIX_ROWS=QG_MTP_RESIDENT_ROWS-1 };
 _Static_assert(QG_MTP_RESIDENT_ROWS+2*QG_TIME_COUNT<QG_VERIFY_CAPABILITIES,"Verify reply fields overlap");
 typedef struct {
     struct { float qkv[12288], ba[64]; } row[MTP_PREFIX_ROWS];
@@ -119,8 +120,15 @@ typedef struct {
     float ple[9][QG_X], tails[40][128], draft_tail[128], chain[QG_X];
     unsigned mark_pos,previous[2],draft_mark,anchor_pages;
     unsigned drafting,marked,verifying,resident_verified,replay_limit;
-    uint32_t picks[5]; float best[5];
+    uint32_t picks[QG_MTP_RESIDENT_ROWS]; float best[QG_MTP_RESIDENT_ROWS];
 } mtp_state;
+typedef struct {
+    qx_df_state state;
+    qx_bank_lease lease[QX_DF_SECTIONS];
+    unsigned windows,pages;
+    uint16_t *tap[QX_DF_LAYERS][QG_CONTEXT/QG_CHUNK];
+    uint32_t valid[QX_DF_LAYERS][QG_CONTEXT/QG_CHUNK];
+} df_session;
 /* A record of the mapped stage at data, or of an extended mapping at source. */
 typedef struct {
     qg_bank_spec spec;
@@ -166,6 +174,7 @@ typedef struct {
     delta_cache *delta[40];
     attention_cache attn[41];
     mtp_state *mtp;
+    df_session *df;
     routed_batch *batch;
     uint64_t service_us[QG_TIME_COUNT];
     float (*ple_history)[8192]; /* Nine preceding values for dilation three. */
@@ -194,6 +203,12 @@ static uint64_t retained(const graph *g) {
     uint64_t bytes=(uint64_t)g->plan_count*sizeof(qg_instruction)+g->bank_bytes[0]+g->bank_bytes[1]-g->mapped_bytes+sizeof(*g)+(uint64_t)g->row_capacity*sizeof(token_row);
     if (g->slab) bytes+=g->slab->bytes;
     if (g->batch) bytes+=sizeof(*g->batch);
+    if (g->df) {
+        bytes+=sizeof(*g->df)+(uint64_t)g->df->pages*QG_CHUNK*QG_H*2;
+        if (g->df->state.work) bytes+=sizeof(qx_df_work);
+        for (unsigned i=0;i<QX_DF_LAYERS;++i) if (g->df->state.kv[i])
+            bytes+=(uint64_t)g->limit*2*QX_DF_KV*2;
+    }
 #ifdef QX_PREFILL_PROFILE
     if (g->capture) bytes+=sizeof(*g->capture);
 #endif
@@ -305,6 +320,16 @@ int qx_dsp_graph_close(void *state) {
     if (g->stage_lease.held) { int rc=qx_bank_release(&g->stage_lease);if (rc) return rc; }
     for (unsigned i=0;i<QG_WINDOWS;++i) if (g->window[i].held) {
         int rc=qx_bank_release(&g->window[i]); if (rc) return rc;
+    }
+    if (g->df) {
+        for (unsigned i=0;i<QX_DF_SECTIONS;++i) if (g->df->lease[i].held) {
+            int rc=qx_bank_release(&g->df->lease[i]); if (rc) return rc;
+        }
+        for (unsigned l=0;l<QX_DF_LAYERS;++l) {
+            free(g->df->state.kv[l]);
+            for (unsigned i=0;i<QG_CONTEXT/QG_CHUNK;++i) free(g->df->tap[l][i]);
+        }
+        free(g->df->state.work);free(g->df);
     }
     for (unsigned i=0; i<40; ++i) {
         free(g->delta[i]); free(g->attn[i].kv); free(g->attn[i].index);
@@ -549,7 +574,7 @@ static int matrix(qx_dsp_context *ctx,graph *g,const qg_request *p,const void *w
     if (p->flag!=0 && p->flag!=2) return -1;
     int batch=p->flag==2 && g->mtp && g->mtp->verifying;
     unsigned k=p->cols, n=p->rows, m=p->flag && !batch ? 1 : g->count;
-    if (batch && m>QX_OPPO_MTP_WIDTH+1) return -1;
+    if (batch && m>QG_MTP_RESIDENT_ROWS) return -1;
     if (!k || !n || k>reg_width(p->src) || n>QG_VOCAB ||
         (uint64_t)n*qx_dsp_row_bytes(type,k)!=bytes ||
         (!p->flag && (p->start>reg_width(p->dst) || n>reg_width(p->dst)-p->start)) ||
@@ -1189,6 +1214,7 @@ static void advance_previous(uint32_t previous[2],uint32_t token) {
 }
 
 #include "mtp_dsp.inc"
+#include "dflash_dsp.inc"
 
 #ifdef QX_PREFILL_PROFILE
 _Static_assert(sizeof(qg_prefill_capture)==1544288 && sizeof(qg_prefill_capture)<=QX_HMX_SLOT_BYTES,
@@ -1246,6 +1272,9 @@ static int command_impl(qx_dsp_context *ctx,void **state,uint32_t op,const void 
         record_peak(g,0);
         uint64_t memory[]={retained(g),g->peak}; memcpy(output,memory,sizeof(memory)); return 0;
     }
+    if (op>=QG_DF_WINDOW && op<=QG_DF_DRAFT)
+        return df_command(ctx,g,op,p,data,bytes,output,no);
+    if (g->df && op>=QG_MTP_ENABLE && op<QG_VERIFY_MARK) return -1;
     if ((op>=QG_MTP_ENABLE && op<=QG_VERIFY_REWIND) || op==QG_VERIFY_PREFIX_COMMIT)
         return mtp_command(ctx,g,op,&p,data,bytes,no);
     if (op==QG_FIXED_WINDOW) return no==sizeof(uint32_t)?fixed_window(ctx,g,p,data,bytes,output):-1;
@@ -1316,6 +1345,7 @@ static int command_impl(qx_dsp_context *ctx,void **state,uint32_t op,const void 
         QX_PROFILE_START(ctx,start);
         hyper(g,op,w);
         QX_PROFILE_END(ctx,start,QX_DSP_HYPER);
+        if (op==QG_HC_MIX && p.flag) return df_capture(g,p.layer,p.flag-1);
         return 0;
     }
     case QG_GDN: case QG_QSA:
@@ -1358,7 +1388,7 @@ static int command_impl(qx_dsp_context *ctx,void **state,uint32_t op,const void 
     }
     case QG_ARGMAX:
         if (g->mtp && g->mtp->verifying) {
-            if (bytes || no!=4*g->count || g->count>QX_OPPO_MTP_WIDTH+1 || g->logit_rows!=QG_VOCAB) return -1;
+            if (bytes || no!=4*g->count || g->count>QG_MTP_RESIDENT_ROWS || g->logit_rows!=QG_VOCAB) return -1;
             memcpy(output,g->mtp->picks,no);return 0;
         }
         if (bytes || no!=sizeof(uint32_t) || g->logit_rows!=QG_VOCAB) return -1;

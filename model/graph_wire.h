@@ -3,6 +3,7 @@
 #include "qx_hmx.h"
 #include "qx_q5_head.h"
 #include "qx_dense_layout.h"
+#include "qx_dflash.h"
 
 enum { QG_H = 2048, QG_X = 8192, QG_VOCAB = 248320, QG_CONTEXT = 4096,
        QG_CHUNK = 32, QG_SLAB_MAX=QG_CONTEXT, QG_SLAB_FALLBACK=2048, QG_EXPERTS = 256, QG_TOP = 8, QG_EOS = 248044 };
@@ -23,6 +24,7 @@ enum qg_opcode {
     QG_VERIFY_START, QG_VERIFY_RESUME, QG_REPLAY_START, QG_REPLAY_RESUME,
     QG_DRAFT_HEAD_BATCH=314, QG_VERIFY_PREFIX_COMMIT=315,
     QG_SLAB_START=316, QG_SLAB_RESUME=317,
+    QG_DF_WINDOW=319, QG_DF_PROJECT=320, QG_DF_DRAFT=321,
 #ifdef QX_PREFILL_PROFILE
     QG_PREFILL_CAPTURE=318,
 #endif
@@ -80,7 +82,7 @@ typedef struct { uint32_t op; qg_request p; } qg_instruction;
 /* A completion reply carries count greedy IDs followed by these 64-bit microsecond totals.
    Verify and replay append the expert execution count. Replay returns zero IDs.
    Verify can set capability bits in the last value word. */
-enum { QG_VERIFY_CAPABILITIES=15, QG_VERIFY_CAN_COMMIT_PREFIX=1 };
+enum { QG_VERIFY_CAPABILITIES=19, QG_VERIFY_CAN_COMMIT_PREFIX=1 };
 enum { QG_TIME_HEAD,QG_TIME_DENSE,QG_TIME_MOE,QG_TIME_GDN,QG_TIME_QSA,QG_TIME_COUNT };
 enum { QG_DONE, QG_NEED_TOKEN, QG_NEED_PLE, QG_NEED_BANK, QG_YIELD, QG_NEED_EXPERTS };
 /* A reply PC carries the held bit while the DSP holds the routed stage lease.
@@ -102,8 +104,16 @@ typedef struct {
     uint32_t extent,offset,length;
 } qg_expert_ref;
 typedef struct {
-    uint32_t kind, ticket, count, pc, value[16];
+    uint32_t kind, ticket, count, pc, value[20];
 } qg_reply;
+/* DFlash2 uses separate read-only bank leases. Each WINDOW carries a span.
+   PROJECT consumes a consecutive range of verified target taps. DRAFT
+   takes BF16 anchor and mask embeddings, and returns zero candidates if
+   the shared target head is not completely resident. */
+typedef struct {
+    uint32_t count;
+    qx_df_candidates row[QX_DF_VERIFY-1];
+} qg_df_reply;
 /* In an expert wait only, this otherwise unused word permits FD references
    immediately after the zero generation in a slab resume. No bit means use
    the original publication protocol. */

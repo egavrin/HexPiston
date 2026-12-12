@@ -214,7 +214,11 @@ static int qx_df_forward(qx_dsp_context *ctx,qx_df_state *state,unsigned pos,uns
         if (!rc) rc=df_kv(ctx,state,&b,l,pos,m);
         if (rc) return rc;
         df_attention_job job={w,state->kv[l],b.qn,pos,m};
+#if defined(__hexagon__) || defined(QX_DF_TEST_WORKERS)
         qx_workers_run(ctx,df_attention,&job);
+#else
+        df_attention(&job,0,1);
+#endif
         qx_half_rows(w->attn,m*DF_H,w->input);
         rc=df_mat(ctx,b.o,m,DF_H,DF_H,w->input,w->proj);
         if (rc) return rc;

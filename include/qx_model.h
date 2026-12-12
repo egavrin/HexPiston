@@ -2,6 +2,7 @@
 #define QX_MODEL_H
 #include "qx_hmx.h"
 #include "qx_pack.h"
+#include "qx_dflash.h"
 #ifdef __cplusplus
 extern "C" {
 #endif
@@ -30,6 +31,12 @@ typedef struct {
    the model. Layer range is inclusive. Context must be 4096. Layers must be 0..39. */
 int qx_model_open(qx_model **out, qx_pack *pack, qx_hmx *hmx,
                   unsigned context, unsigned first_layer, unsigned last_layer);
+/* Optional DFlash2. The caller keeps the companion pack alive through
+   model close. Enable before the first prefill slab. The known anchor is
+   consumed but not returned. Only target predictions are emitted. */
+int qx_model_dflash_enable(qx_model *model,const qx_df_pack *pack);
+int qx_model_dflash_step(qx_model *model,uint32_t anchor,unsigned remaining,int stop_at_eos,
+                         uint32_t out[QX_DF_VERIFY],unsigned *emitted);
 /* Enable before prefill. The verified step consumes the known anchor and returns up to
    three canonical IDs. Width must be 2. */
 int qx_model_mtp_enable(qx_model *model);

@@ -1,5 +1,6 @@
 static int mtp_save_anchor(graph *g,unsigned pos,const float *residual) {
     if (pos>=g->limit) return -1;
+    if (g->df) return 0; /* Only the five mixed features are consumed. */
     unsigned page=pos/QG_CHUNK;
     if (!g->mtp->anchor[page]) {
         g->mtp->anchor[page]=graph_malloc(g,QG_CHUNK*QG_X*sizeof(float));
@@ -88,7 +89,7 @@ static int mtp_command(qx_dsp_context *ctx,graph *g,unsigned op,const qg_request
     if (op==QG_MTP_ENABLE) {
         if (s || g->active || g->pos || g->first || g->last!=39) return -1;
         s=g->mtp=calloc(1,sizeof(*s)); if (!s) return -2;
-        if (prepare_cache(g,40)) return -2;
+        if (!g->df && prepare_cache(g,40)) return -2;
         if (!g->ple_history) return -1;
         for (unsigned l=0;l<40;++l) if (l%4!=3) {
             if (!g->delta[l]) return -1;
@@ -134,7 +135,7 @@ static int mtp_command(qx_dsp_context *ctx,graph *g,unsigned op,const qg_request
         g->indexed[40]=s->draft_mark;memcpy(g->attn[40].tail,s->draft_tail,sizeof(s->draft_tail));s->marked=0;return 0;
     }
     if (op==QG_VERIFY_MARK) {
-        const unsigned max_rows=QX_OPPO_MTP_WIDTH+1;
+        const unsigned max_rows=g->df?QX_DF_VERIFY:QX_OPPO_MTP_WIDTH+1;
         if (s->marked || s->verifying || !p->rows || p->rows>max_rows || p->rows>g->limit-g->pos) return -1;
         s->mark_pos=g->pos;memcpy(s->previous,g->previous,sizeof(s->previous));
         for (unsigned l=0;l<40;++l) {

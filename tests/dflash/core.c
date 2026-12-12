@@ -18,6 +18,7 @@ void qx_workers_run(qx_dsp_context *ctx,qx_worker_job job,void *arg) {
     assert(ctx);
     for (unsigned i=8;i;--i) job(arg,i-1,8);
 }
+#define QX_DF_TEST_WORKERS 1
 #include "dflash_core.h"
 
 int exercise(gemm_fn fn,const uint8_t *pack,unsigned start,unsigned count,unsigned rows,
