@@ -217,6 +217,28 @@ int main(void) {
     gate_layer=UINT32_MAX;
     close_model(m);
 
+    /* A verify/replay batch can name its next group even on the final
+       layer. Demand readers must find those exact records and the first
+       group must remain pinned until the DSP returns it. */
+    m=open_model();layer=LAYERS-1;
+    set_prediction((const uint8_t[]){12,13},2);
+    qg_reply wait;
+    expert_wait(&wait);wait.value[QG_REPLY_READY]=0;wait.value[16]=1;
+    unsigned bytes=0;
+    assert(!refill_layer(m,&wait,0,(qg_request){0},NULL,NULL,&bytes));
+    assert(bytes==MISSES*sizeof(qg_expert_ref) && m->pin_count==MISSES);
+    queue_ahead(m,&wait);wait_reads_ahead(m);
+    check_refs(payload(m));
+    assert(!release_pins(m));
+    assert(reads[layer][12]==1 && reads[layer][13]==1);
+    for (unsigned k=0;k<MISSES;++k) wait.value[k]=qg_expert_key(layer,12+k);
+    settle_ahead(m,&wait);
+    assert(!refill_layer(m,&wait,0,(qg_request){0},NULL,NULL,&bytes));
+    assert(m->stats.prefetch_used==MISSES && !m->stats.prefetch_wasted);
+    assert(reads[layer][12]==1 && reads[layer][13]==1 && ranges==16);
+    assert(!release_pins(m));
+    close_model(m);
+    puts("PASS exact same-layer prefetch preserves pins and reads each record once");
     puts("PASS prefetch reads ahead, joins running reads, drops queued reads, and a wrong or failed guess is harmless");
     return 0;
 }

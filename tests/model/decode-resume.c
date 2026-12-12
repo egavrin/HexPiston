@@ -218,16 +218,42 @@ int main(void) {
     assert(g->poisoned && !graph_keeps_workspace(g));
     close_graph(g);
 
-    /* A replay resume carries references too. Only an ordinary decode keeps the workspace. */
+    /* Multi-row verification and replay know the next group exactly. The
+       workspace stays live during the short handoff, never across a yield. */
+    for (unsigned op=QG_VERIFY_START;op<=QG_REPLAY_START;op+=2) {
+        g=open_graph();
+        g->running=op;g->trunk_count=1;
+        assert(!prepare_rows(g,2));
+        g->count=2;g->rows[1]=g->rows[0];
+        for (unsigned k=0;k<QG_TOP;++k) {
+            g->bank[QG_FIXED_SLOTS+k].data=NULL;
+            g->rows[0].experts[k]=2*k;
+            g->rows[1].experts[k]=2*k+1;
+        }
+        assert(!graph_keeps_workspace(g));
+        qg_reply yielded=g->wait;
+        assert(!command(g,op+1,resume(&yielded),NULL,0,&reply,sizeof(reply)));
+        assert(reply.kind==QG_NEED_EXPERTS && reply.count==QG_TOP);
+        assert(reply.value[QG_REPLY_PREDICT]==QG_TOP && reply.value[16]==1);
+        const uint8_t *next=(const uint8_t *)(reply.value+QG_REPLY_PREDICT+1);
+        for (unsigned k=0;k<QG_TOP;++k) {
+            assert(reply.value[k]==key(k));
+            assert(next[k]==QG_TOP+k);
+        }
+        assert(graph_keeps_workspace(g));
+        close_graph(g);
+    }
+
+    /* A replay resume carries references too. */
     g=open_graph();
     g->running=QG_REPLAY_START; g->trunk_count=1;
     static float replay[QG_H];
     qg_reply yielded=g->wait;
     assert(!command(g,QG_REPLAY_RESUME,resume(&yielded),NULL,0,&reply,sizeof(reply)));
     assert(reply.kind==QG_NEED_EXPERTS && reply.count==1 && reply.value[0]==key(selected[MISS]));
-    assert(!graph_keeps_workspace(g));
+    assert(graph_keeps_workspace(g));
     assert(!command(g,QG_REPLAY_RESUME,resume(&reply),&good,sizeof(good),&reply,sizeof(reply)));
-    assert(reply.kind==QG_DONE && !g->running && !g->stage_lease.held);
+    assert(reply.kind==QG_DONE && !g->running && !g->stage_lease.held && !graph_keeps_workspace(g));
     memcpy(replay,g->rows->result,sizeof(replay));
     assert(!memcmp(before,replay,sizeof(before)));
     close_graph(g);
