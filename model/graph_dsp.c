@@ -867,6 +867,7 @@ static void qsa_keep_groups(const float *query,const float *index,unsigned full,
 #if defined(__HEXAGON_ARCH__) && __HEXAGON_ARCH__ >= 81 && defined(__HVX__)
 #include "qsa_hvx.h"
 #define QG_QSA_HVX 1
+#define QG_QSA_BATCH 1
 #else
 static float from_half(uint16_t bits) { __fp16 h; memcpy(&h,&bits,2); return h; }
 static inline void qsa_decode_kv(float *out,const uint16_t *in,unsigned count) {
@@ -930,7 +931,7 @@ static void qsa_head(const qsa_job *job,unsigned h) {
     for (unsigned j=0;j<rows;++j) {
         token_row *r=queries[j].row;
         float *q=r->qkv+h*512;
-        rms(q,q,job->w,256); rotate(q,&queries[j].rotation);
+        if (job->w) { rms(q,q,job->w,256); rotate(q,&queries[j].rotation); }
         maxima[j]=-INFINITY;
         memset(r->core+h*256,0,256*sizeof(float));
     }
@@ -1002,6 +1003,37 @@ static void qsa_reduce(qx_dsp_context *ctx,const attention_cache *c,const qsa_qu
     qsa_heads_job(&job,0,1);
 }
 
+#ifdef QG_QSA_BATCH
+/* Write each cache entry exactly once, in order. A later matrix fallback
+   must only re-reduce the prepared queries, even after partial output. */
+static int qsa_panel(qx_dsp_context *ctx,graph *g,unsigned layer,const float *w,float *scores,
+                     ranked_group *groups,uint8_t *keep,unsigned stride) {
+    attention_cache *c=g->attn+layer;
+    qx_qsa_row rows[QG_CHUNK];
+    for (unsigned i=0;i<g->count;++i) {
+        token_row *r=g->rows+i;
+        unsigned pos=g->pos+i;
+        qsa_rotation rotation;
+        qsa_rotation_at(&rotation,pos);
+        qsa_prepare_row(g,c,r,layer,i,pos,w,&rotation);
+        qsa_keep_groups(r->iq,c->index,(pos+1)/4,groups,keep+i*stride);
+        for (unsigned h=0;h<16;++h) {
+            float *q=r->qkv+h*512;
+            rms(q,q,w,256);
+            rotate(q,&rotation);
+        }
+        rows[i]=(qx_qsa_row){r->qkv,r->core,keep+i*stride,pos};
+    }
+    int rc=qx_dsp_qsa_prefill(ctx,c->kv,rows,g->count);
+    if (rc) return rc<0 ? -2 : 0;
+    for (unsigned i=0;i<g->count;++i) {
+        qsa_query query={.row=g->rows+i,.pos=rows[i].pos,.keep=keep+i*stride,.scores=scores};
+        qsa_reduce(ctx,c,&query,1,NULL);
+    }
+    return 0;
+}
+#endif
+
 static int qsa(qx_dsp_context *ctx,graph *g,unsigned layer,const float *w) {
     if (prepare_cache(g,layer)) return -2;
     attention_cache *c=g->attn+layer;
@@ -1012,6 +1044,17 @@ static int qsa(qx_dsp_context *ctx,graph *g,unsigned layer,const float *w) {
     ranked_group *groups=graph_malloc(g,group_count*sizeof(*groups));
     uint8_t *keep=graph_malloc(g,group_count);
     if (!c->kv || !c->index || !scores || !groups || !keep) { free(scores); free(groups); free(keep); return -2; }
+#ifdef QG_QSA_BATCH
+    if (ctx && g->running==QG_SLAB_START && g->count>=4 && g->count<=QG_CHUNK && layer<40) {
+        uint8_t *masks=malloc(group_count*g->count);
+        if (masks) {
+            record_peak(g,score_bytes+group_count*(sizeof(*groups)+1+g->count));
+            int rc=qsa_panel(ctx,g,layer,w,scores,groups,masks,group_count);
+            free(masks); free(scores); free(groups); free(keep);
+            return rc;
+        }
+    }
+#endif
     size_t extra_bytes=score_bytes+group_count;
     float *extra=NULL;
     if (g->running==QG_SLAB_START && g->count>1) {
