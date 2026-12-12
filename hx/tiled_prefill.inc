@@ -1,0 +1,119 @@
+/* The input and the two weight banks occupy disjoint, deep-MAC-aligned
+   regions of VTCM. The queue thread consumes one bank while the HVX workers
+   prepare the other one. No worker can outlive this command. */
+#include "prefill_tiles.h"
+
+typedef struct {
+    const uint8_t *src;
+    uint16_t *dst;
+    unsigned base,k,panels,last_lanes;
+    size_t panel_bytes;
+} prefill_job;
+
+/* Pad just one 34-byte Q8 block per channel. For the four injection
+   channels GCC/Clang can implement each copy with one unaligned word. */
+static void expand_short_q8(const uint8_t *src,unsigned lanes,unsigned k,uint16_t *dst) {
+    uint8_t padded[34*WIDTH] __attribute__((aligned(128)))={0};
+    for (unsigned t=0;t<k/WIDTH;++t) {
+        if (lanes==4) {
+            for (unsigned j=0;j<34;++j) memcpy(padded+j*WIDTH,src+j*4,4);
+        } else {
+            for (unsigned j=0;j<34;++j) memcpy(padded+j*WIDTH,src+j*lanes,lanes);
+        }
+        qx_prefill_q8(padded,(HVX_Vector *)(dst+t*(TILE/2)));
+        src+=34*lanes;
+    }
+}
+
+static void expand_prefill_bank(void *arg,unsigned index,unsigned workers) {
+    const prefill_job *job=arg;
+    for (unsigned p=index;p<job->panels;p+=workers) {
+        const uint8_t *src=job->src+p*job->panel_bytes;
+        uint16_t *dst=job->dst+p*WIDTH*job->k;
+        if (p+1==job->panels && job->last_lanes<WIDTH) {
+            /* The final Q8_0 panel is unpadded. Never load a full vector
+               from a short plane at the end of its mapping. */
+            expand_short_q8(src,job->last_lanes,job->k,dst);
+        } else qx_prefill_weights(job->base,src,job->k,dst);
+    }
+}
+
+int qx_dsp_tiled_prefill(qx_dsp_context *ctx,unsigned type,unsigned m,unsigned n,unsigned k,
+                         const uint16_t *input,const uint8_t *weights,float *out) {
+    unsigned base=qx_k_tile_base(type);
+    if (!base || m<=QX_INT_MAX_ROWS || m>2*WIDTH || n<WIDTH || n>248320 ||
+        (base!=8 && n%WIDTH) || !k || k%256 || k>8192 ||
+        !ctx || !input || !weights || !out) return 0;
+    unsigned panels=(m+WIDTH-1)/WIDTH,columns=(n+WIDTH-1)/WIDTH,depth=k/WIDTH;
+    unsigned stripe_words=WIDTH*k,stripe_bytes=stripe_words*2;
+    /* The original non-streaming path still works with a smaller grant. */
+    int rc=acquire(ctx,depth,HMX_WORKSPACE);
+    if (rc) return -1;
+    uintptr_t offset=(((uintptr_t)ctx->vtcm+3*TILE+DEEP_BYTES-1)&~(uintptr_t)(DEEP_BYTES-1))-(uintptr_t)ctx->vtcm;
+    if (ctx->vtcm_bytes<offset+(panels+2)*stripe_bytes) return 0;
+    unsigned batch=(ctx->vtcm_bytes-offset-panels*stripe_bytes)/(2*stripe_bytes);
+    if (batch>16) batch=16;
+    if (batch>columns) batch=columns;
+    uint16_t *a=(uint16_t *)(ctx->vtcm+offset);
+    uint16_t *banks=a+panels*stripe_words;
+    QX_PROFILE_START(ctx,pack);
+    for (unsigned p=0;p<panels;++p)
+        qx_pack_prefill_input(a+p*stripe_words,input+p*stripe_words,span(m-p*WIDTH),k);
+    QX_PROFILE_END(ctx,pack,QX_DSP_ACTIVATION_PACK);
+
+    size_t panel_bytes=(size_t)WIDTH*qx_dsp_row_bytes(type,k);
+    qx_compact_workers *workers=qx_workers_for_dense(ctx);
+    prefill_job jobs[2];
+    for (unsigned first=0,bank=0;;first+=batch,bank^=1) {
+        if (first<columns) {
+            unsigned count=columns-first;
+            if (count>batch) count=batch;
+            unsigned lanes=span(n-(first+count-1)*WIDTH);
+            jobs[bank]=(prefill_job){weights+first*panel_bytes,banks+bank*batch*stripe_words,
+                                     base,k,count,lanes,panel_bytes};
+            if (workers) qx_workers_start_job(workers,expand_prefill_bank,jobs+bank);
+            else expand_prefill_bank(jobs+bank,0,1);
+        }
+        if (first) {
+            const prefill_job *ready=jobs+(bank^1);
+            for (unsigned j=0;j<ready->panels;++j) {
+                const uint16_t *weight=ready->dst+j*stripe_words;
+                for (unsigned p=0;p<panels;++p) {
+                    Q6_mxclracc_hf();
+                    for (unsigned t=0;t<depth;t+=DEEP_GROUP)
+                        hmx_mac_deep(a+p*stripe_words+t*(TILE/2),weight+t*(TILE/2));
+                    ctx->tiles+=depth;
+                    unsigned col=(first-batch+j)*WIDTH;
+                    direct_store(ctx,span(m-p*WIDTH),span(n-col),out+p*WIDTH*n+col,n);
+                }
+            }
+        }
+        if (first>=columns) break;
+        if (workers) {
+            QX_PROFILE_START(ctx,wait);
+            qx_workers_join_job(workers);
+            QX_PROFILE_END(ctx,wait,QX_DSP_WORKER_WAIT);
+        }
+    }
+    return 1;
+}
+
+/* Gate and up occupy adjacent panels of the same format in a v5 record.
+   The full output allocation is twice the size of the fused intermediate,
+   so its first half can hold gate/up until the SiLU pass finishes. */
+static int tiled_prefill_expert(qx_dsp_context *ctx,unsigned m,const uint16_t *x,const uint8_t *weights,
+                                const uint32_t types[3],float *y) {
+    enum { H=2048,F=512 };
+    if (m<=QX_INT_MAX_ROWS || m>2*WIDTH || types[0]!=types[1] ||
+        !qx_k_tile_base(types[0]) || !qx_k_tile_base(types[2])) return 0;
+    int handled=qx_dsp_tiled_prefill(ctx,types[0],m,2*F,H,x,weights,y);
+    if (handled<=0) return handled;
+    uint16_t *middle=memalign(128,m*F*sizeof(*middle));
+    if (!middle) return 0;
+    if (ctx->expert_heap_peak<m*F*sizeof(*middle)) ctx->expert_heap_peak=m*F*sizeof(*middle);
+    for (unsigned r=0;r<m;++r)
+        qx_swiglu_half(y+r*2*F,y+r*2*F+F,F,middle+r*F);
+    handled=qx_dsp_tiled_prefill(ctx,types[2],m,H,F,middle,weights+2*F*qx_dsp_row_bytes(types[0],H),y);
+    free(middle);
+    return handled;
+}

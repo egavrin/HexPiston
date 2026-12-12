@@ -165,7 +165,7 @@ extern "C" void qx_int_rows_matmul(unsigned type,unsigned n,unsigned k,const uin
 /* One to QX_INT_MAX_ROWS rows of Q2_K, Q4_K, Q5_K, Q6_K, IQ2_XXS or IQ2_S, or of tiled Q2_K, Q3_K or Q4_K, take the integer
    HVX path, and F32 or BF16 rows take float32 HVX dot products. The output is not bit-equal to the HMX path.
    A non-finite row (integer path only) or a failed allocation leaves all rows to the HMX path.
-   Only the integer path reads tiled types. Returns nonzero when it wrote y or set *rc. */
+   Returns nonzero when it wrote y or set *rc. */
 extern "C" int qx_dsp_int_matmul(qx_dsp_context *ctx,unsigned type,unsigned m,unsigned n,unsigned k,const uint16_t *input,
                                  const uint8_t *raw,unsigned stride,float *y,int *rc) {
     bool real=type==0 || type==30, iq2=type==16 || type==22, tiled=qx_k_tile_base(type)!=0;
@@ -234,8 +234,7 @@ static int hmx_matmul(qx_dsp_context *ctx,const qx_activation_panel *activations
     return 0;
 }
 
-/* Only the integer path reads tiled types. The HMX path takes the GGUF rows of the base type.
-   shortcut: each such call converts the matrix again, keep the GGUF rows if a prefill profile shows the cost. */
+/* Fallback for a small workspace or an unsupported panel shape. */
 static int untiled_matmul(qx_dsp_context *ctx,const qx_activation_panel *activations,unsigned type,unsigned n,
                           const uint8_t *raw,unsigned stride,float *y) {
     unsigned base=qx_k_tile_base(type);
@@ -257,6 +256,8 @@ extern "C" int qx_dsp_compact_panel_matmul(qx_dsp_context *ctx,const qx_activati
     auto *raw=(const uint8_t *)weights;
     int rc=0;
     if (qx_dsp_int_matmul(ctx,type,activations->rows,n,k,activations->input,raw,stride,y,&rc)) return rc;
+    /* A prepared panel may be reused by the caller. Only a standalone
+       projection may reuse its activation space for the two weight banks. */
     if (qx_k_tile_base(type)) return untiled_matmul(ctx,activations,type,n,raw,stride,y);
     return hmx_matmul(ctx,activations,type,n,raw,stride,y);
 }
@@ -269,6 +270,10 @@ extern "C" int qx_dsp_compact_matmul(qx_dsp_context *ctx,unsigned type,unsigned 
     /* The integer path reads the FP16 rows directly, so it runs before the HMX activation packing. */
     int rc=0;
     if (ctx && a && qx_dsp_int_matmul(ctx,type,m,n,k,a,raw,stride,y,&rc)) return rc;
+    if (m<=32 && qx_k_tile_base(type)) {
+        int handled=qx_dsp_tiled_prefill(ctx,type,m,n,k,a,raw,y);
+        if (handled) return handled<0?handled:0;
+    }
     qx_activation_panel activations;
     rc=qx_dsp_prepare_panel(ctx,m,k,a,&activations);
     if (!rc && qx_k_tile_base(type)) return untiled_matmul(ctx,&activations,type,n,raw,stride,y);

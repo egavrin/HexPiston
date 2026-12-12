@@ -39,6 +39,10 @@ int qx_dsp_expert(qx_dsp_context *ctx, uint32_t m, uint32_t hidden, uint32_t int
                   const uint16_t *x, const uint16_t *gate, const uint16_t *up,
                   const uint16_t *down, float *y);
 
+/* Return 1 after writing all m*n results, 0 for the original small-workspace
+   path, or a negative value on a workspace error. Accepts 7..64 rows. */
+int qx_dsp_tiled_prefill(qx_dsp_context *ctx,unsigned type,unsigned m,unsigned n,unsigned k,
+                         const uint16_t *input,const uint8_t *weights,float *out);
 /* Native compact rows use GGUF type IDs. Matmul expands at most 32 rows at a time. */
 int qx_dsp_compact_matmul(qx_dsp_context *ctx, unsigned type, unsigned m, unsigned n, unsigned k,
                           const uint16_t *a, const void *weights, float *y);

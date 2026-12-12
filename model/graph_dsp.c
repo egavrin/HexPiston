@@ -4,6 +4,7 @@
 #include "bank_dsp.h"
 #include "activation.h"
 #include "hyper_rows.h"
+#include "int_row.h"
 #include <math.h>
 #include <stdlib.h>
 #include <string.h>
@@ -511,9 +512,18 @@ static int matrix_dense_pair(qx_dsp_context *ctx,graph *g,const qg_request *p,co
         record_peak(g,m*k*sizeof(*a)+m*n*sizeof(*y));
         matrix_input(ctx,g->rows,p->src,QG_CHUNK,k,a);
         matrix_input(ctx,s->pair_rows,p->src,QG_CHUNK,k,a+QG_CHUNK*k);
-        uint32_t prepared;
-        rc=qx_dsp_dense_matmul64(ctx,dense_version,type,m,n,k,a,weights,bytes,y,1,&prepared);
-        if (!rc) {
+        uint32_t prepared=0;
+        int handled=0;
+#ifdef __hexagon__
+        if (!dense_version) {
+            handled=qx_dsp_tiled_prefill(ctx,type,m,n,k,a,weights,y);
+            if (handled<0) rc=handled;
+            if (handled>0) prepared=((n+QG_CHUNK-1)/QG_CHUNK)*(k/QG_CHUNK);
+        }
+#endif
+        if (!handled && dense_version)
+            rc=qx_dsp_dense_matmul64(ctx,dense_version,type,m,n,k,a,weights,bytes,y,1,&prepared);
+        if (!rc && (handled || dense_version)) {
             matrix_output(ctx,g->rows,p,QG_CHUNK,y);
             matrix_output(ctx,s->pair_rows,p,QG_CHUNK,y+QG_CHUNK*n);
             s->dense_pair_done=1;
@@ -541,7 +551,7 @@ static int matrix(qx_dsp_context *ctx,graph *g,const qg_request *p,const void *w
         (uint64_t)n*qx_dsp_row_bytes(type,k)!=bytes ||
         (!p->flag && (p->start>reg_width(p->dst) || n>reg_width(p->dst)-p->start)) ||
         ((p->flag&2) && p->start!=g->logit_rows)) return -1;
-    if (dense_version && !p->flag && m==QG_CHUNK && g->running==QG_SLAB_START &&
+    if ((dense_version || qx_k_tile_base(type)) && !p->flag && m==QG_CHUNK && g->running==QG_SLAB_START &&
         (g->slab->pair==SLAB_PAIR_PREFIX || g->slab->pair==SLAB_PAIR_SUFFIX) &&
         g->rows!=g->slab->pair_rows) {
         int rc=matrix_dense_pair(ctx,g,p,weights,bytes,type,dense_version);
@@ -855,13 +865,8 @@ static void qsa_keep_groups(const float *query,const float *index,unsigned full,
 }
 
 #if defined(__HEXAGON_ARCH__) && __HEXAGON_ARCH__ >= 81 && defined(__HVX__)
-#include "qsa_value_widen.h"
+#include "qsa_hvx.h"
 #define QG_QSA_HVX 1
-#endif
-
-/* Widen 256 stored halves. The HVX path keeps the NaN payloads of the scalar decode, so both give the same bits. */
-#ifdef QG_QSA_HVX
-static inline void qsa_decode_tile(float decoded[256],const uint16_t *packed) { qsa_widen_values(decoded,packed); }
 #else
 static float from_half(uint16_t bits) { __fp16 h; memcpy(&h,&bits,2); return h; }
 static inline void qsa_decode_kv(float *out,const uint16_t *in,unsigned count) {
@@ -912,13 +917,16 @@ static inline unsigned qsa_visible(const qsa_query *q,unsigned t) {
 
 typedef struct { const attention_cache *c; const qsa_query *queries; unsigned rows; const float *w; } qsa_job;
 
-/* Query head h (0 to 15) of each row: kv head h/8. Each head keeps the order of its own sums, so the heads run
-   on any worker and give the same bits. */
+/* Query h (0..15) reads KV head h/8. Assign complete heads to workers.
+   HVX reduces the 256 channels in parallel, preserving softmax token order. */
 static void qsa_head(const qsa_job *job,unsigned h) {
     const attention_cache *c=job->c;
     const qsa_query *queries=job->queries;
     const unsigned rows=job->rows,offset=(h/8)*256,total=queries[rows-1].pos+1;
-    float maxima[2], denominators[2]={0}, decoded[256];
+    float maxima[2], denominators[2]={0};
+#ifndef QG_QSA_HVX
+    float decoded[256];
+#endif
     for (unsigned j=0;j<rows;++j) {
         token_row *r=queries[j].row;
         float *q=r->qkv+h*512;
@@ -929,12 +937,18 @@ static void qsa_head(const qsa_job *job,unsigned h) {
     for (unsigned t=0;t<total;) {
         unsigned active=qsa_visible(queries,t)+2*(rows==2 && qsa_visible(queries+1,t));
         if (!active) { t=(t/4+1)*4; continue; }
+#ifndef QG_QSA_HVX
         qsa_decode_tile(decoded,c->kv+t*1024+offset);
+#endif
         for (unsigned j=0;j<rows;++j) {
             if (!(active & (1u<<j))) continue;
             const float *q=queries[j].row->qkv+h*512;
+#ifdef QG_QSA_HVX
+            float sum=qx_qsa_dot(q,c->kv+t*1024+offset);
+#else
             float sum=0;
             for (unsigned d=0;d<256;++d) sum+=q[d]*decoded[d];
+#endif
             float *score=queries[j].scores+t*16+h;
             *score=sum*(1.0f/16);
             maxima[j]=fmaxf(maxima[j],*score);
@@ -944,7 +958,9 @@ static void qsa_head(const qsa_job *job,unsigned h) {
     for (unsigned t=0;t<total;) {
         unsigned active=qsa_visible(queries,t)+2*(rows==2 && qsa_visible(queries+1,t));
         if (!active) { t=(t/4+1)*4; continue; }
+#ifndef QG_QSA_HVX
         qsa_decode_tile(decoded,c->kv+t*1024+512+offset);
+#endif
         for (unsigned j=0;j<rows;++j) {
             if (!(active & (1u<<j))) continue;
             float score=queries[j].scores[t*16+h];
@@ -952,14 +968,22 @@ static void qsa_head(const qsa_job *job,unsigned h) {
             float probability=expf(score-maxima[j]);
             denominators[j]+=probability;
             float *out=queries[j].row->core+h*256;
+#ifdef QG_QSA_HVX
+            qx_qsa_add(out,c->kv+t*1024+512+offset,probability);
+#else
             for (unsigned d=0;d<256;++d) out[d]+=probability*decoded[d];
+#endif
         }
         ++t;
     }
     for (unsigned j=0;j<rows;++j) {
         token_row *r=queries[j].row;
         float *out=r->core+h*256,*gate=r->qkv+h*512+256;
+#ifdef QG_QSA_HVX
+        qx_qsa_gate(out,gate,denominators[j]);
+#else
         for (unsigned d=0;d<256;++d) out[d]=out[d]/denominators[j]*qx_sigmoid(gate[d]);
+#endif
     }
 }
 

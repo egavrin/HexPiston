@@ -21,7 +21,8 @@ enum { QX_TILE_FALLBACK=0x7174696c };
 
 enum { WIDTH = 32, TILE = 2048 };
 enum { MIN_WORKSPACE=4*TILE, MAX_WORKSPACE=1u<<20 };
-/* HMX users stay below HMX_WORKSPACE. The integer kernels stream weights through the VTCM above it. */
+/* Integer kernels keep HMX_WORKSPACE below their DMA ring. Independent
+   prefill projections can use the whole grant once the ring is idle. */
 enum { HMX_WORKSPACE=2u<<20, STREAM_WORKSPACE=8u<<20 };
 
 enum { IQ4_NARROW_ROWS=3, IQ4_GROUPS=256/WIDTH };
@@ -328,13 +329,18 @@ static const __fp16 *store_hmx_result(qx_dsp_context *ctx) {
     return (const __fp16 *)ctx->vtcm;
 }
 
+#include "prefill_io.h"
+
 static void direct_store(qx_dsp_context *ctx,unsigned m,unsigned cols,float *dst,unsigned stride) {
     const __fp16 *out=store_hmx_result(ctx);
     QX_PROFILE_START(ctx,output_start);
-    for (unsigned r=0;r<m;++r) for (unsigned c=0;c<cols;++c)
+    if (cols==WIDTH) qx_store_prefill_output((const uint16_t *)out,m,dst,stride);
+    else for (unsigned r=0;r<m;++r) for (unsigned c=0;c<cols;++c)
         dst[r*stride+c]=(float)out[packed(r,c)];
     QX_PROFILE_END(ctx,output_start,QX_DSP_PROJECTION_IO);
 }
+
+#include "tiled_prefill.inc"
 
 static void accumulate_expert_tile(qx_dsp_context *ctx,unsigned k,const uint16_t *act,const uint16_t *bank) {
     Q6_mxclracc_hf();
@@ -576,6 +582,10 @@ int qx_dsp_dense_matmul(qx_dsp_context *ctx,unsigned version,unsigned type,unsig
         bytes!=qx_dense_bytes(version,type,n,k)) return AEE_EBADPARM;
     int rc=0;
     if (dense_int_route(ctx,type,m,n,k,input,encoded,out,&rc)) return rc;
+    if (type==8 && m>QX_INT_MAX_ROWS) {
+        int handled=qx_dsp_tiled_prefill(ctx,QX_TYPE_Q8_0_TILED,m,n,k,input,encoded,out);
+        if (handled) return handled<0?handled:0;
+    }
     if (n>=WIDTH) {
         unsigned tiles=k/WIDTH;
         /* Reserve three fixed tiles, alignment space, and one bank or two full banks. */
@@ -679,6 +689,13 @@ int qx_dsp_dense_matmul64(qx_dsp_context *ctx,unsigned version,unsigned type,uns
                           int stage_weights,uint32_t *prepared) {
     if (!ctx || !input || !encoded || !out || !prepared || !m || m>2*WIDTH || !bytes ||
         bytes!=qx_dense_bytes(version,type,n,k)) return AEE_EBADPARM;
+    if (stage_weights && type==8 && m>QX_INT_MAX_ROWS) {
+        int handled=qx_dsp_tiled_prefill(ctx,QX_TYPE_Q8_0_TILED,m,n,k,input,encoded,out);
+        if (handled) {
+            *prepared=handled>0 ? ((n+WIDTH-1)/WIDTH)*(k/WIDTH) : 0;
+            return handled<0?handled:0;
+        }
+    }
     return dense_matmul_batch(ctx,type,m,n,k,input,encoded,bytes,out,stage_weights,prepared);
 }
 
@@ -910,6 +927,8 @@ int qx_dsp_compact_expert(qx_dsp_context *ctx,unsigned m,const uint16_t *x,
                           const uint8_t *weights,const uint32_t types[3],float *y) {
     uint32_t base[3];
     if (types && tiled_expert_types(types,base)) {
+        int handled=tiled_prefill_expert(ctx,m,x,weights,types,y);
+        if (handled) return handled<0?handled:0;
         int rc=m<=QX_INT_MAX_ROWS ? expert_impl(ctx,m,2048,512,x,(const uint16_t *)weights,
                    (const uint16_t *)(weights+512*qx_dsp_row_bytes(types[0],2048)),
                    (const uint16_t *)(weights+512*(qx_dsp_row_bytes(types[0],2048)+qx_dsp_row_bytes(types[1],2048))),
@@ -1130,7 +1149,14 @@ int qx_dsp_slab_expert(qx_dsp_context *ctx,unsigned m,int shared,const uint16_t 
                        uint32_t *wide_tiles) {
     uint32_t base[3];
     if (types && tiled_expert_types(types,base)) {
-        if (m<=QX_INT_MAX_ROWS && wide_tiles) {
+        if (!wide_tiles) return AEE_EBADPARM;
+        int handled=tiled_prefill_expert(ctx,m,x,weights,types,y);
+        if (handled) {
+            *wide_tiles=handled>0 && m>WIDTH ? (3*2048*512)/(WIDTH*WIDTH) : 0;
+            if (counts) *counts=(qx_expert_dma_counts){0};
+            return handled<0?handled:0;
+        }
+        if (m<=QX_INT_MAX_ROWS) {
             *wide_tiles=0;
             if (counts) *counts=(qx_expert_dma_counts){0};
             return qx_dsp_compact_expert(ctx,m,x,weights,types,y);

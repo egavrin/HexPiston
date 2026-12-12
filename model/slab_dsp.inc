@@ -105,6 +105,10 @@ static int slab_groups(prefill_slab *s,void *output) {
     s->stage=SLAB_GROUPED; return 0;
 }
 static unsigned slab_expert_width(unsigned rows,unsigned e,const uint32_t types[3]) {
+    /* Preserve the integer path for the final one to six rows. */
+    if (rows>QG_CHUNK+QX_INT_MAX_ROWS && qx_k_tile_base(types[0]) &&
+        types[0]==types[1] && qx_k_tile_base(types[2]))
+        return rows<SLAB_EXPERT_ROWS ? rows : SLAB_EXPERT_ROWS;
     if (e==QG_EXPERTS) {
         if (rows>=SLAB_EXPERT_ROWS && types[0]==8 && types[1]==8 && types[2]==8) return SLAB_EXPERT_ROWS;
     } else if (rows>QG_CHUNK && rows<SLAB_EXPERT_ROWS && qx_dsp_routed_tile_types(types)) {

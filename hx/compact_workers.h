@@ -28,6 +28,10 @@ void qx_consume_expert_pair(qx_dsp_context *,const qx_activation_panel *,const u
 void qx_workers_finish(qx_compact_workers *);
 /* Run job(arg,index,count) for each index below count, and wait. Without a worker pool, count is 1. */
 typedef void (*qx_worker_job)(void *arg,unsigned index,unsigned count);
+/* An asynchronous job uses all available HVX contexts. The owner must join
+   it before changing the argument, reusing a bank or dispatching another job. */
+void qx_workers_start_job(qx_compact_workers *,qx_worker_job,void *);
+void qx_workers_join_job(qx_compact_workers *);
 void qx_workers_run(qx_dsp_context *,qx_worker_job,void *arg);
 /* Project m prepared rows (1 to QX_INT_MAX_ROWS) through n raw GGUF rows of an integer or float type with an HVX row kernel.
    Row j writes out[j*stride] to out[j*stride+n-1]. */

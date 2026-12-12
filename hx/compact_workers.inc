@@ -172,13 +172,19 @@ void qx_workers_submit_dense(qx_compact_workers *p,unsigned type,const uint8_t *
     p->decode=NULL; p->type=type; p->raw=raw; p->k=k; p->bank=bank;
     for (unsigned i=0;i<WORKERS;++i) qurt_sem_up(&p->threads[i].wake);
 }
+void qx_workers_start_job(qx_compact_workers *p,qx_worker_job job,void *arg) {
+    p->job=job; p->arg=arg;
+    for (unsigned i=0;i<p->count;++i) qurt_sem_up(&p->threads[i].wake);
+}
+void qx_workers_join_job(qx_compact_workers *p) {
+    for (unsigned i=0;i<p->count;++i) qurt_sem_down(&p->done);
+    p->job=NULL; p->arg=NULL;
+}
 void qx_workers_run(qx_dsp_context *ctx,qx_worker_job job,void *arg) {
     qx_compact_workers *p=qx_workers_for_dense(ctx);
     if (!p) { job(arg,0,1); return; }
-    p->job=job; p->arg=arg;
-    for (unsigned i=0;i<p->count;++i) qurt_sem_up(&p->threads[i].wake);
-    for (unsigned i=0;i<p->count;++i) qurt_sem_down(&p->done);
-    p->job=NULL;
+    qx_workers_start_job(p,job,arg);
+    qx_workers_join_job(p);
 }
 void qx_workers_finish(qx_compact_workers *p) {
     for (unsigned i=0;i<WORKERS;++i) qurt_sem_down(&p->done);
