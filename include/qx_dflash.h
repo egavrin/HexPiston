@@ -1,0 +1,39 @@
+#ifndef QX_DFLASH_H
+#define QX_DFLASH_H
+#include <stddef.h>
+#include <stdint.h>
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+/* QXDFL2 v1. No variable offsets: one global window followed by five
+   layer windows and the two host selector codebooks. The input and the
+   converted file are each pinned to one digest. */
+enum {
+    QX_DF_H=2048, QX_DF_F=6144, QX_DF_LAYERS=5, QX_DF_SECTIONS=1+QX_DF_LAYERS,
+    QX_DF_WINDOW=2048, QX_DF_HEAD=128, QX_DF_KV=256, QX_DF_RANK=256,
+    QX_DF_VOCAB=248320, QX_DF_MASK=248077, QX_DF_BLOCK=8, QX_DF_TOP=16,
+    QX_DF_HEADER=128, QX_DF_CODE_BYTES=QX_DF_RANK/32*34,
+    QX_DF_GLOBAL_BYTES=2*QX_DF_H*4+(5*QX_DF_H+QX_DF_RANK)*(QX_DF_H/32*34),
+    QX_DF_LAYER_BYTES=(10*QX_DF_H+2*QX_DF_HEAD)*4+
+        (2*512+2*QX_DF_H+2*QX_DF_KV+3*QX_DF_F)*(QX_DF_H/32*34),
+    QX_DF_BOOKS=QX_DF_HEADER+QX_DF_GLOBAL_BYTES+QX_DF_LAYERS*QX_DF_LAYER_BYTES,
+    QX_DF_BYTES=QX_DF_BOOKS+2*QX_DF_VOCAB*QX_DF_CODE_BYTES
+};
+typedef struct {
+    float feature[QX_DF_RANK];
+    uint32_t ids[QX_DF_TOP];
+    float logits[QX_DF_TOP];
+} qx_df_candidates;
+typedef struct qx_df_pack qx_df_pack;
+int qx_df_open(const char *path,qx_df_pack **out,char *error,size_t capacity);
+void qx_df_close(qx_df_pack *pack);
+const uint8_t *qx_df_section(const qx_df_pack *pack,unsigned section);
+int qx_df_select(const qx_df_pack *pack,uint32_t anchor,const qx_df_candidates *rows,
+                 unsigned count,uint32_t *path);
+
+#ifdef __cplusplus
+}
+#endif
+#endif
