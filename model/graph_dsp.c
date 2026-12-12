@@ -554,6 +554,13 @@ static int matrix(qx_dsp_context *ctx,graph *g,const qg_request *p,const void *w
         (uint64_t)n*qx_dsp_row_bytes(type,k)!=bytes ||
         (!p->flag && (p->start>reg_width(p->dst) || n>reg_width(p->dst)-p->start)) ||
         ((p->flag&2) && p->start!=g->logit_rows)) return -1;
+    /* Through 512 complete groups every key is visible. INDEX_K still
+       feeds the cache. A paired projection must cover the later panel too. */
+    if (!p->flag && p->src==MIXED && p->dst==INDEX_Q && g->running &&
+        !(g->mtp && g->mtp->drafting)) {
+        unsigned paired=g->running==QG_SLAB_START && g->slab->pair==SLAB_PAIR_PREFIX;
+        if ((g->pos+m*(1+paired))/4<=512) return 0;
+    }
     if ((dense_version || qx_k_tile_base(type)) && !p->flag && m==QG_CHUNK && g->running==QG_SLAB_START &&
         (g->slab->pair==SLAB_PAIR_PREFIX || g->slab->pair==SLAB_PAIR_SUFFIX) &&
         g->rows!=g->slab->pair_rows) {
@@ -825,10 +832,15 @@ static void qsa_write_cache(attention_cache *c,token_row *r,unsigned pos,
     }
 }
 
+static void qsa_index_query(token_row *r,unsigned pos,const float *w,const qsa_rotation *rotation) {
+    if ((pos+1)/4<=512) return;
+    for (unsigned h=0;h<4;++h) { float *q=r->iq+h*128; rms(q,q,w+512,128); rotate(q,rotation); }
+}
+
 static void qsa_prepare_row(graph *g,attention_cache *c,token_row *r,unsigned layer,
                             unsigned j,unsigned pos,const float *w,const qsa_rotation *rotation) {
     qsa_write_cache(c,r,pos,w,rotation);
-    for (unsigned h=0;h<4;++h) { float *q=r->iq+h*128; rms(q,q,w+512,128); rotate(q,rotation); }
+    qsa_index_query(r,pos,w,rotation);
     if (g->running==QG_VERIFY_START && g->mtp->prefix && j+1<g->count) {
         mtp_prefix *prefix=g->mtp->prefix;
         memcpy(prefix->qsa_tail[layer/4][j],c->tail,sizeof(c->tail));
@@ -936,25 +948,59 @@ static void qsa_reduce(qx_dsp_context *ctx,const attention_cache *c,const qsa_qu
 }
 
 #ifdef QG_QSA_BATCH
+#include "compact_workers.h"
+typedef struct {
+    token_row *rows;
+    unsigned count,pos,stride;
+    const float *index,*w;
+    const qsa_rotation *rotation;
+    ranked_group *groups;
+    uint8_t *masks;
+} qsa_prepare_job;
+static void qsa_prepare_queries(void *arg,unsigned worker,unsigned workers) {
+    const qsa_prepare_job *job=arg;
+    for (unsigned i=worker;i<job->count;i+=workers) {
+        token_row *r=job->rows+i;
+        qsa_index_query(r,job->pos+i,job->w,job->rotation+i);
+        qsa_keep_groups(r->iq,job->index,(job->pos+i+1)/4,
+                        job->groups+worker*job->stride,job->masks+i*job->stride);
+        for (unsigned h=0;h<16;++h) {
+            float *q=r->qkv+h*512;
+            rms(q,q,job->w,256);
+            rotate(q,job->rotation+i);
+        }
+    }
+}
+
 /* Write each cache entry exactly once, in order. A later matrix fallback
    must only re-reduce the prepared queries, even after partial output. */
 static int qsa_panel(qx_dsp_context *ctx,graph *g,unsigned layer,const float *w,float *scores,
                      ranked_group *groups,uint8_t *keep,unsigned stride) {
     attention_cache *c=g->attn+layer;
     qx_qsa_row rows[QG_CHUNK];
+    /* Before a possible reduction fallback, its score allocation is free.
+       Use it for one rotation per row and one independent rank buffer per
+       worker. A tiny context can still use the original serial workspace. */
+    size_t needed=g->count*sizeof(qsa_rotation)+QX_WORKER_MAX*stride*sizeof(*groups);
+    qsa_rotation *rotations=needed<=16*g->limit*sizeof(float)?(void *)scores:NULL;
     for (unsigned i=0;i<g->count;++i) {
         token_row *r=g->rows+i;
         unsigned pos=g->pos+i;
-        qsa_rotation rotation;
-        qsa_rotation_at(&rotation,pos);
-        qsa_prepare_row(g,c,r,layer,i,pos,w,&rotation);
-        qsa_keep_groups(r->iq,c->index,(pos+1)/4,groups,keep+i*stride);
-        for (unsigned h=0;h<16;++h) {
-            float *q=r->qkv+h*512;
-            rms(q,q,w,256);
-            rotate(q,&rotation);
-        }
+        qsa_rotation local,*rotation=rotations?rotations+i:&local;
+        qsa_rotation_at(rotation,pos);
+        qsa_write_cache(c,r,pos,w,rotation);
         rows[i]=(qx_qsa_row){r->qkv,r->core,keep+i*stride,pos};
+        if (!rotations) {
+            qsa_prepare_job job={r,1,pos,stride,c->index,w,rotation,groups,keep+i*stride};
+            qsa_prepare_queries(&job,0,1);
+        }
+    }
+    if (rotations) {
+        /* A query only visits groups complete at its own position. Later KV
+           writes cannot alter any earlier complete group. */
+        ranked_group *scratch=(void *)(rotations+g->count);
+        qsa_prepare_job job={g->rows,g->count,g->pos,stride,c->index,w,rotations,scratch,keep};
+        qx_workers_run(ctx,qsa_prepare_queries,&job);
     }
     int rc=qx_dsp_qsa_prefill(ctx,c->kv,rows,g->count);
     if (rc) return rc<0 ? -2 : 0;
