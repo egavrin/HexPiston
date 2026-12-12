@@ -33,9 +33,15 @@ int qx_dsp_dense_matmul64(qx_dsp_context *c,unsigned v,unsigned t,unsigned m,uns
 int qx_dsp_staged_expert(qx_dsp_context *c,unsigned m,const uint16_t *a,const uint8_t *w,const uint32_t t[3],float *o,qx_expert_dma_counts *p) { abort(); }
 int qx_dsp_slab_expert(qx_dsp_context *c,unsigned m,int shared,const uint16_t *a,const uint8_t *w,const uint32_t t[3],float *o,qx_expert_dma_counts *p,uint32_t *tiles) { abort(); }
 #ifdef __hexagon__
+int HAP_mem_request(HAP_mem_req_payload_t *p) { abort(); }
+int qurt_mem_cache_clean(qurt_addr_t a,qurt_size_t n,qurt_mem_cache_op_t op,qurt_mem_cache_type_t t) {
+    assert(a && n && op==QURT_MEM_CACHE_FLUSH && t==QURT_MEM_DCACHE);
+    return 0;
+}
+int qx_dsp_tiled_prefill(qx_dsp_context *c,unsigned type,unsigned m,unsigned n,unsigned k,const uint16_t *a,const uint8_t *w,float *o) { abort(); }
 int qx_dsp_gdn_workspace(qx_dsp_context *c,int *enabled) { abort(); }
-void qx_dsp_gdn_matmul(qx_dsp_context *c,unsigned m,unsigned n,unsigned k,const uint16_t *a,const uint16_t *w,uint16_t *o) { abort(); }
-void qx_dsp_gdn_matmul_pair(qx_dsp_context *c,unsigned m,unsigned n,unsigned k,const uint16_t *a,const uint16_t *b,const uint16_t *w,uint16_t *o,uint16_t *p) { abort(); }
+void qx_dsp_gdn_matmul(qx_dsp_context *c,unsigned m,unsigned n,unsigned k,const float *a,const float *w,float *o) { abort(); }
+void qx_dsp_gdn_matmul_pair(qx_dsp_context *c,unsigned m,unsigned n,unsigned k,const float *a,const float *b,const float *w,float *o,float *p) { abort(); }
 void qx_workers_run(qx_dsp_context *c,qx_worker_job job,void *arg) { abort(); }
 #endif
 int qx_dsp_q5_head_matmul(qx_dsp_context *c,const qx_q5_head_window *w,unsigned m,const uint16_t *a,const void *b,size_t bytes,float *out,size_t count,qx_activation_panel *p,qx_q5_head_pick *pick) { abort(); }
