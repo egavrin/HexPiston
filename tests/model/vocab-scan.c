@@ -50,7 +50,7 @@ static void check(const float *p,unsigned n) {
         assert(!memcmp(want.top.ids,got.top.ids,sizeof(want.top.ids)));
         assert(!memcmp(want.top.logits,got.top.logits,sizeof(want.top.logits)));
     }
-    if (n==QX_DF_VOCAB) printf("PASS vocab=%u best=%u scalar=%llu filtered=%llu pcycles\n",n,got.pick,mid-start,end-mid);
+    if (n==QX_DF_VOCAB) printf("PASS vocab=%u best=%u scalar=%llu filtered=%llu pcycles\n",n,(unsigned)got.pick,mid-start,end-mid);
 }
 int main(void) {
     uint32_t seed=76;
