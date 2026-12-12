@@ -1157,6 +1157,25 @@ int qx_dsp_slab_expert(qx_dsp_context *ctx,unsigned m,int shared,const uint16_t 
             if (counts) *counts=(qx_expert_dma_counts){0};
             return handled<0?handled:0;
         }
+        /* A smaller VTCM grant or a failed middle allocation may have
+           declined the wide batch. Retain the two-panel fallback and keep
+           any active DMA source alive on errors. */
+        if (m>2*WIDTH) {
+            if (m>QX_PREFILL_MAX_ROWS || !ctx || !x || !weights || !y) return AEE_EBADPARM;
+            *wide_tiles=0;
+            if (counts) *counts=(qx_expert_dma_counts){0};
+            for (unsigned first=0;first<m;first+=2*WIDTH) {
+                unsigned n=m-first<2*WIDTH ? m-first : 2*WIDTH;
+                qx_expert_dma_counts part={0};
+                uint32_t tiles;
+                int rc=qx_dsp_slab_expert(ctx,n,shared,x+first*WIDE_H,weights,types,y+first*WIDE_H,
+                                          counts?&part:NULL,&tiles);
+                if (rc) return rc;
+                *wide_tiles+=tiles;
+                if (counts) { counts->panels+=part.panels; counts->handoffs+=part.handoffs; }
+            }
+            return 0;
+        }
         if (m<=QX_INT_MAX_ROWS) {
             *wide_tiles=0;
             if (counts) *counts=(qx_expert_dma_counts){0};

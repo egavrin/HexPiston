@@ -50,8 +50,9 @@ int qx_dsp_expert(qx_dsp_context *ctx, uint32_t m, uint32_t hidden, uint32_t int
                   const uint16_t *x, const uint16_t *gate, const uint16_t *up,
                   const uint16_t *down, float *y);
 
+enum { QX_PREFILL_MAX_ROWS=256 };
 /* Return 1 after writing all m*n results, 0 for the original small-workspace
-   path, or a negative value on a workspace error. Accepts 7..64 rows. */
+   path, or a negative value on a workspace error. Accepts 7..QX_PREFILL_MAX_ROWS rows. */
 int qx_dsp_tiled_prefill(qx_dsp_context *ctx,unsigned type,unsigned m,unsigned n,unsigned k,
                          const uint16_t *input,const uint8_t *weights,float *out);
 /* Native compact rows use GGUF type IDs. Matmul expands at most 32 rows at a time. */
@@ -104,7 +105,7 @@ static inline int qx_dsp_routed_tile_types(const uint32_t types[3]) {
            (types[0]==10 && types[1]==10 && types[2]>=10 && types[2]<=12);
 }
 /* Pass counts when the slab holds a mapped bank lease and can use staged DMA.
-   For a qualified wide batch, wide_tiles counts the weight tiles prepared once for both panels. */
+   For a qualified wide batch, wide_tiles counts the weight tiles prepared once across all panels. */
 int qx_dsp_slab_expert(qx_dsp_context *ctx,unsigned m,int shared,const uint16_t *x,
                        const uint8_t *weights,const uint32_t types[3],float *y,qx_expert_dma_counts *counts,
                        uint32_t *wide_tiles);

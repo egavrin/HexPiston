@@ -41,7 +41,7 @@ static void expand_prefill_bank(void *arg,unsigned index,unsigned workers) {
 int qx_dsp_tiled_prefill(qx_dsp_context *ctx,unsigned type,unsigned m,unsigned n,unsigned k,
                          const uint16_t *input,const uint8_t *weights,float *out) {
     unsigned base=qx_k_tile_base(type);
-    if (!base || m<=QX_INT_MAX_ROWS || m>2*WIDTH || n<WIDTH || n>248320 ||
+    if (!base || m<=QX_INT_MAX_ROWS || m>QX_PREFILL_MAX_ROWS || n<WIDTH || n>248320 ||
         (base!=8 && n%WIDTH) || !k || k%256 || k>8192 ||
         !ctx || !input || !weights || !out) return 0;
     unsigned panels=(m+WIDTH-1)/WIDTH,columns=(n+WIDTH-1)/WIDTH,depth=k/WIDTH;
@@ -104,7 +104,7 @@ int qx_dsp_tiled_prefill(qx_dsp_context *ctx,unsigned type,unsigned m,unsigned n
 static int tiled_prefill_expert(qx_dsp_context *ctx,unsigned m,const uint16_t *x,const uint8_t *weights,
                                 const uint32_t types[3],float *y) {
     enum { H=2048,F=512 };
-    if (m<=QX_INT_MAX_ROWS || m>2*WIDTH || types[0]!=types[1] ||
+    if (m<=QX_INT_MAX_ROWS || m>QX_PREFILL_MAX_ROWS || types[0]!=types[1] ||
         !qx_k_tile_base(types[0]) || !qx_k_tile_base(types[2])) return 0;
     int handled=qx_dsp_tiled_prefill(ctx,types[0],m,2*F,H,x,weights,y);
     if (handled<=0) return handled;

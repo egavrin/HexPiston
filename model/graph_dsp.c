@@ -90,6 +90,7 @@ typedef struct {
     unsigned starts[QG_EXPERTS+1];
     uint16_t input[SLAB_EXPERT_ROWS*QG_H];
     float output[SLAB_EXPERT_ROWS*QG_H];
+    uint16_t *wide; /* Optional input followed by FP32 output for larger groups. */
 } prefill_slab;
 
 enum { QG_MTP_RESIDENT_ROWS=QX_OPPO_MTP_WIDTH+1, MTP_PREFIX_ROWS=QG_MTP_RESIDENT_ROWS-1 };
@@ -242,7 +243,7 @@ static void release_bank(compact_bank *b) {
 static void free_slab(prefill_slab *slab) {
     if (!slab) return;
     for (unsigned i=0;i<QG_SLAB_MAX/QG_CHUNK;++i) free(slab->pages[i]);
-    free(slab->pair_rows); free(slab->gdn_scratch); free(slab);
+    free(slab->wide); free(slab->pair_rows); free(slab->gdn_scratch); free(slab);
 }
 #ifdef __hexagon__
 #include <HAP_mem.h>
