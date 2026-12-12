@@ -31,6 +31,7 @@ static void gdn_hmx_store(qx_dsp_context *ctx,unsigned out_tile,unsigned bias_ti
 }
 
 #define QG_GDN_CHUNK 1
+#define QG_QSA_BATCH 1
 #define main slab_graph_fixture_main
 #include "slab-graph.c"
 #undef main
@@ -316,6 +317,23 @@ static void seed_qsa_rows(token_row *rows,unsigned count) {
     }
 }
 
+/* The batch prepared all rows, but HMX declined (possibly after writing
+   its first KV head). Recompute from prepared queries, without appending KV
+   twice, normalizing twice or losing the mask at the 512-group boundary. */
+static unsigned declined;
+int qx_dsp_qsa_prefill(qx_dsp_context *ctx,const uint16_t *kv,const qx_qsa_row *row,unsigned count) {
+    assert(ctx && kv && count>=4 && count<=QG_CHUNK);
+    for (unsigned j=0;j<count;++j) {
+        assert(row[j].pos==row[0].pos+j);
+        unsigned n=0,full=(row[j].pos+1)/4;
+        for (unsigned i=0;i<full;++i) n+=row[j].keep[i];
+        assert(n==(full>512?512:full));
+        memset(row[j].out,0xff,4096*sizeof(float));
+    }
+    ++declined;
+    return 0;
+}
+
 static graph *qsa_schedule(unsigned base,unsigned rows,int single,float *core) {
     graph *g=calloc(1,sizeof(*g));
     assert(g);
@@ -392,7 +410,7 @@ static graph *qsa_schedule(unsigned base,unsigned rows,int single,float *core) {
         }
         resume_packet packet={.request={.layer=7,.start=base,.rows=rows,.src=reply.step.kind,
                                         .dst=QSA_LAYER,.cols=cursor,.id=reply.step.ticket,.flag=pc}};
-        assert(qx_dsp_graph_command(&ctx,&state,QG_SLAB_RESUME,&packet,
+        assert(qx_dsp_graph_command(single?NULL:&ctx,&state,QG_SLAB_RESUME,&packet,
                    sizeof(packet.request)+sizeof(packet.generation),&reply,sizeof(reply))==0);
     }
     assert(misses==1 && computed==rows && paired==(single?0:rows/(2*QG_CHUNK)));
@@ -403,7 +421,9 @@ static graph *qsa_schedule(unsigned base,unsigned rows,int single,float *core) {
 static void check_qsa_schedule(unsigned base,unsigned rows) {
     size_t bytes=(size_t)rows*4096*sizeof(float);
     float *a=malloc(bytes),*b=malloc(bytes); assert(a && b);
+    declined=0;
     graph *paired=qsa_schedule(base,rows,0,a),*single=qsa_schedule(base,rows,1,b);
+    assert(declined==rows/QG_CHUNK+(rows%QG_CHUNK>=4));
     const attention_cache *p=paired->attn+QSA_LAYER,*s=single->attn+QSA_LAYER;
     assert(!memcmp(a,b,bytes) && !memcmp(p->tail,s->tail,sizeof(p->tail)));
     assert(!memcmp(p->kv,s->kv,(base+rows)*1024*sizeof(*p->kv)));
@@ -502,4 +522,5 @@ int main(void) {
     check_schedule(64,QX_GDN_HMX_WORKSPACE,1,0,1);
     check_qsa_schedule(2019,66);
     check_qsa_schedule(3,34);
+    check_qsa_schedule(3,7);
 }
