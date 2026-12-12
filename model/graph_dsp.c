@@ -1121,6 +1121,7 @@ static int ple(graph *g,const float *w) {
     return 0;
 }
 
+#if !(defined(__HEXAGON_ARCH__) && __HEXAGON_ARCH__ >= 81)
 static inline float router_bf16_at(const uint16_t *w,unsigned i) {
     uint32_t bits=(uint32_t)w[i]<<16;
     float value;
@@ -1128,7 +1129,6 @@ static inline float router_bf16_at(const uint16_t *w,unsigned i) {
     return value;
 }
 
-#if !(defined(__HEXAGON_ARCH__) && __HEXAGON_ARCH__ >= 81)
 static float route_dot(const float *row,const void *weights,unsigned expert,int bf16) {
     if (!bf16) return dot(row,(const float *)weights+expert*QG_H,QG_H);
     const uint16_t *w=(const uint16_t *)weights+expert*QG_H;
@@ -1150,13 +1150,28 @@ static void route_scores(float *scores,const float *x,const void *w,int bf16) {
 }
 #endif
 
-static void route(graph *g,const void *w,int bf16,uint32_t *ids) {
+/* Keep the aligned activation tile on the 256 KiB queue stack. A worker
+   owns only its partition of the output and reads the same six rows. */
+static __attribute__((noinline)) void route(qx_dsp_context *ctx,graph *g,const void *w,int bf16,uint32_t *ids) {
+#if defined(__HEXAGON_ARCH__) && __HEXAGON_ARCH__ >= 81
+    float input[QX_INT_MAX_ROWS][QG_H] __attribute__((aligned(128)));
+    float tile[QX_INT_MAX_ROWS][QG_EXPERTS+1];
+#else
+    (void)ctx;
+#endif
     for (unsigned j=0; j<g->count; ++j) {
         token_row *r=g->rows+j;
         for (unsigned k=0; k<QG_TOP; ++k) r->route[k]=-INFINITY;
 #if defined(__HEXAGON_ARCH__) && __HEXAGON_ARCH__ >= 81
-        float scores[QG_EXPERTS+1];
-        route_scores(scores,r->mixed,w,bf16);
+        unsigned at=j%QX_INT_MAX_ROWS;
+        if (!at) {
+            unsigned m=g->count-j<QX_INT_MAX_ROWS?g->count-j:QX_INT_MAX_ROWS;
+            for (unsigned i=0;i<m;++i) memcpy(input[i],g->rows[j+i].mixed,sizeof(input[i]));
+            qx_float_batch job={w,input[0],tile[0],bf16?30:0,m,QG_EXPERTS+1,QG_H,QG_EXPERTS+1};
+            if (ctx) qx_workers_run(ctx,qx_float_batch_run,&job);
+            else qx_float_batch_run(&job,0,1);
+        }
+        const float *scores=tile[at];
 #endif
         for (unsigned e=0; e<QG_EXPERTS; ++e) {
 #if defined(__HEXAGON_ARCH__) && __HEXAGON_ARCH__ >= 81
@@ -1380,7 +1395,7 @@ static int command_impl(qx_dsp_context *ctx,void **state,uint32_t op,const void 
         int bf16=p.dst==QG_ROUTER_BF16;
         if (bytes!=QG_ROUTER_VALUES*(bf16?2:4) || no!=(g->slab?0:QG_TOP*g->count*4)) return -1;
         if (g->slab && (g->slab->stage!=SLAB_PANEL_ACTIVE || p.layer!=g->slab->layer)) return -1;
-        route(g,w,bf16,no?output:NULL);
+        route(ctx,g,w,bf16,no?output:NULL);
         if (g->slab) g->slab->stage=SLAB_ROUTED;
         return 0;
     }

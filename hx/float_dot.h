@@ -53,5 +53,21 @@ static inline void float_dot_matmul(unsigned type, unsigned n, unsigned k, const
 #undef FLOAT_F32
 #undef FLOAT_BF16
 }
+
+/* Split output channels, never the dot-product reduction. The last
+   channel of a router is its shared gate, so n need not divide count. */
+typedef struct {
+    const uint8_t *weights;
+    const float *input;
+    float *out;
+    unsigned type,m,n,k,stride;
+} qx_float_batch;
+static inline void qx_float_batch_run(void *arg,unsigned index,unsigned count) {
+    const qx_float_batch *b=(const qx_float_batch *)arg;
+    unsigned lo=b->n*index/count,hi=b->n*(index+1)/count;
+    size_t bytes=b->k*(b->type==30?2u:4u);
+    if (lo<hi) float_dot_matmul(b->type,hi-lo,b->k,b->weights+lo*bytes,
+                                b->input,b->m,b->out+lo,b->stride);
+}
 #endif
 #endif
