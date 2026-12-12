@@ -329,7 +329,7 @@ void write_prefill_capture(qx_model *model,const char *path,unsigned layer) {
 void generate(char **args,bool fixed_count) {
     auto start=Clock::now();
     /* PACK TIKTOKEN_MODEL CONTEXT PANEL COUNT TEXT */
-    constexpr unsigned context=QG_CONTEXT,panel=QG_CHUNK,draft_width=QX_OPPO_MTP_WIDTH;
+    constexpr unsigned context=QG_CONTEXT,panel=QG_CHUNK;
     if (integer(args[2],1,QG_CONTEXT)!=context || integer(args[3],1,QG_SLAB_MAX)!=panel)
         throw std::runtime_error("production requires context 4096 and panel 32");
     unsigned cap=integer(args[4],1,context);
@@ -369,8 +369,8 @@ void generate(char **args,bool fixed_count) {
         if (const char *layer=std::getenv("QX_PREFILL_CAPTURE_LAYER")) capture_layer=integer(layer,0,39);
     } else capture_path=nullptr;
 #endif
-    std::fprintf(stderr,"mode=%s pack=v%u pack_variant=%s mtp_width=%u\n",fixed_count ? "fixed-count-benchmark" : "generate",
-                 (unsigned)QX_PACK_VERSION,s.pack?qx_pack_variant(s.pack):"none",draft_width);
+    std::fprintf(stderr,"mode=%s pack=v%u pack_variant=%s mtp_width=0\n",fixed_count ? "fixed-count-benchmark" : "generate",
+                 (unsigned)QX_PACK_VERSION,s.pack?qx_pack_variant(s.pack):"none");
     std::fprintf(stderr,"prompt_ids=");
     for (size_t j=0; j<ids.size(); ++j) std::fprintf(stderr,"%s%u",j ? "," : "",ids[j]);
     std::fputc('\n',stderr);
@@ -378,8 +378,8 @@ void generate(char **args,bool fixed_count) {
     auto graph_start=Clock::now();
     s.open_graph(context,0,39);
     std::fprintf(stderr,"model_open_s=%.6f startup_s=%.6f\n",transport_s+seconds(graph_start),seconds(start));
-    check(qx_model_mtp_enable(s.model),"enable MTP");
-    uint32_t verified[5]; unsigned verified_count=0, verified_at=0;
+    /* The shipping MTP policy always selects one target row. Do not upload
+       block 40 or retain a full FP32 anchor per position for unused drafts. */
     uint32_t next=0;
 #ifdef QX_PREFILL_PROFILE
     const char *replay=std::getenv("QX_PREFILL_READAHEAD_REPLAY");
@@ -397,14 +397,10 @@ void generate(char **args,bool fixed_count) {
     qx_model_set_prefill_profile(s.model,&s.prefill_profile);
 #endif
     auto prefill=s.begin_phase(true);
-    bool use_slabs=ids.size()>QG_CHUNK;
-    unsigned slab=use_slabs?QG_SLAB_MAX:panel;
-    for (size_t i=0;i<ids.size();i+=slab) {
-        size_t count=std::min<size_t>(slab,ids.size()-i);
+    for (size_t i=0;i<ids.size();i+=QG_SLAB_MAX) {
+        size_t count=std::min<size_t>(QG_SLAB_MAX,ids.size()-i);
         bool final_chunk=i+count==ids.size();
-        if (use_slabs)
-            check(qx_model_prefill_slab(s.model,ids.data()+i,count,panel,nullptr,final_chunk?&next:nullptr),"prefill slab");
-        else check(qx_model_predict(s.model,ids.data()+i,count,nullptr,&next),"prefill");
+        check(qx_model_prefill_slab(s.model,ids.data()+i,count,panel,nullptr,final_chunk?&next:nullptr),"prefill slab");
     }
     s.phase("prefill",0,prefill);
 #ifdef QX_PREFILL_PROFILE
@@ -417,13 +413,10 @@ void generate(char **args,bool fixed_count) {
             if (!fixed_count) break;
         } else emit_token(tok.get(),next);
         if (j+1<cap) {
-            if (verified_at==verified_count) {
-                auto decode=s.begin_phase();
-                check(qx_model_mtp_step(s.model,next,draft_width,cap-j-1,!fixed_count,verified,&verified_count),"verified MTP");
-                verified_at=0;
-                s.phase("verified_decode",j+1,decode);
-            }
-            next=verified[verified_at++];
+            auto decode=s.begin_phase();
+            uint32_t anchor=next;
+            check(qx_model_predict(s.model,&anchor,1,nullptr,&next),"target decode");
+            s.phase("verified_decode",j+1,decode);
         }
     }
     s.report(); check(s.close(),"close");
