@@ -155,7 +155,7 @@ int main(void) {
     /* The second token hits every slot: no read, the same references, and all pins released. */
     uint64_t read=m->cache.read_bytes;
     total=token(m);
-    printf("warm calls per token: start=%u ready=%u resume=%u publish=%u total=%u\\n",
+    printf("warm calls per token: start=%u ready=%u resume=%u publish=%u total=%u\n",
            calls[START],calls[READY_CALL],calls[RESUME],calls[PUBLISH],total);
     assert(!calls[READY_CALL] && total==1+LAYERS && m->cache.read_bytes==read && m->cache.hits==LAYERS*MISSES);
     for (unsigned l=0;l<LAYERS;++l)

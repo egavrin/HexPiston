@@ -278,8 +278,10 @@ static int read_layer(qx_model *m,const qg_reply *reply,routed_read jobs[QG_TOP]
         j->cache_slot=routed_cache_slot(&m->cache,m->layer,j->expert,j->record.total,&j->cache_hit);
         if (!j->cache_slot && !j->data) return ROUTED_NO_SLOT;
     }
+    int work=0;
     for (unsigned i=0;i<reply->count;++i) {
         routed_read *j=jobs+i;
+        if (!j->cache_hit || j->data) work=1;
 #ifdef QX_PREFILL_PROFILE
         if (j->cache_hit && j->cache_slot->valid==ROUTED_REPLAY_VALID) {
             j->cache_slot->valid=1;
@@ -294,6 +296,9 @@ static int read_layer(qx_model *m,const qg_reply *reply,routed_read jobs[QG_TOP]
             else ++m->cache.misses;
         }
     }
+    /* The host pins cache hits in place. Without a read or a stage
+       copy, READY would just move work from RESUME to an extra RPC. */
+    if (!work) return 0;
     routed_reader workers[ROUTED_READERS]={0};
     for (unsigned i=0;i<ROUTED_READERS;++i)
         workers[i]=(routed_reader){.model=m,.jobs=jobs,.layer=m->layer,.count=reply->count};
@@ -521,7 +526,7 @@ static void queue_ahead(qx_model *m,const qg_reply *reply) {
         if (s && s->valid!=ROUTED_PREFETCHING) s->batch=m->cache.batch;
     }
     pthread_mutex_lock(&pool->lock);
-    unsigned free_entry=0;
+    unsigned free_entry=0,queued=0;
     for (unsigned i=0;i<n;++i) {
         if (routed_cache_find(&m->cache,layer,ids[i])) continue;
         while (free_entry<AHEAD_LIMIT && pool->ahead[free_entry].state) ++free_entry;
@@ -535,7 +540,8 @@ static void queue_ahead(qx_model *m,const qg_reply *reply) {
         slot->valid=ROUTED_PREFETCHING;
         pool->ahead[free_entry]=(routed_ahead){.slot=slot,.layer=layer,.expert=ids[i],.bytes=(unsigned)record.bytes,.state=AHEAD_QUEUED};
         ++m->stats.prefetch_reads;
+        queued=1;
     }
-    pthread_cond_broadcast(&pool->changed);
+    if (queued) pthread_cond_broadcast(&pool->changed);
     pthread_mutex_unlock(&pool->lock);
 }
