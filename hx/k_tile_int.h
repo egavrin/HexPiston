@@ -63,24 +63,25 @@ static inline __attribute__((always_inline)) void k_tile_block(HVX_Vector d, HVX
     }
 }
 
-/* Q3_K: the signed scales of the two 16-value halves of group G as halfwords (half 0 low), from the three
-   scale vectors (the 12 packed bytes of each row). Scale i takes its low nibble from byte i%8 (high nibble for
-   i >= 8) and its top bits from byte 8+i%4, bits 2(i/4). minimum gets -4 times each scale. */
-static inline __attribute__((always_inline)) HVX_Vector k_tile_q3_scales(HVX_Vector w0, HVX_Vector w1, HVX_Vector w2,
-                                                                         unsigned G, HVX_Vector *minimum) {
-    HVX_Vector t = Q6_Vuw_vlsr_VuwR((G/2)%2 ? w1 : w0, 16*(G%2) + 4*(G/4)), u = Q6_Vuw_vlsr_VuwR(w2, 16*(G%2) + 2*(G/2));
-    HVX_Vector low = Q6_V_vor_VV(Q6_V_vand_VV(t, Q6_V_vsplat_R(0x0000000f)), Q6_V_vand_VV(Q6_Vw_vasl_VwR(t, 8), Q6_V_vsplat_R(0x000f0000)));
-    HVX_Vector high = Q6_V_vor_VV(Q6_V_vand_VV(Q6_Vw_vasl_VwR(u, 4), Q6_V_vsplat_R(0x00000030)),
-                                  Q6_V_vand_VV(Q6_Vw_vasl_VwR(u, 12), Q6_V_vsplat_R(0x00300000)));
-    HVX_Vector stored = Q6_V_vor_VV(low, high);
-    *minimum = Q6_Vh_vsub_VhVh(Q6_V_vsplat_R(0x00800080), Q6_Vh_vasl_VhR(stored, 2));
-    return Q6_Vh_vsub_VhVh(stored, Q6_V_vsplat_R(0x00200020));
+/* Expand four packed 6-bit scales per word, debias in bytes, then
+   sign-extend the low and high pair into separate halfword vectors. */
+static inline __attribute__((always_inline)) void k_tile_q3_scales(HVX_Vector w, HVX_Vector high, unsigned pair,
+                                                                    HVX_Vector *scales) {
+    if (pair>=2) w=Q6_Vuw_vlsr_VuwR(w,4);
+    high=pair<2 ? Q6_Vw_vasl_VwR(high,4-2*pair) : Q6_Vuw_vlsr_VuwR(high,2*pair-4);
+    HVX_Vector stored=Q6_V_vor_VV(Q6_V_vand_VV(w,Q6_V_vsplat_R(0x0f0f0f0f)),
+                                   Q6_V_vand_VV(high,Q6_V_vsplat_R(0x30303030)));
+    HVX_Vector signed_bytes=Q6_Vb_vsub_VbVb(stored,Q6_V_vsplat_R(0x20202020));
+    HVX_Vector even=Q6_Vh_vasl_VhR(signed_bytes,8);
+    scales[0]=Q6_Vh_vasr_VhR(Q6_Vh_vshuffe_VhVh(signed_bytes,even),8);
+    scales[1]=Q6_Vh_vasr_VhR(Q6_Vh_vshuffo_VhVh(signed_bytes,even),8);
 }
 
-/* Q3_K group G for m rows: acc gets unit * (s0*dot0 + s1*dot1 - 4*(s0*sum0 + s1*sum1)) for the 32 tile rows,
-   with codes 0 to 7 (code - 4 is the value). int32 bound for one block: 8 groups of
+/* Keep the weighted activation sums separate so the zero point (4)
+   is subtracted just once per block. The 32-row result is acc - 4*low.
+   Codes range from 0 to 7. The int32 bound for a block of 8 groups is
    (2*16*7*127*32 + 2*4*32*16*127) * QX_INT_UNIT < 2^27. */
-static inline __attribute__((always_inline)) void k_tile_q3_group(const HVX_Vector *codes, HVX_Vector scale, HVX_Vector minimum,
+static inline __attribute__((always_inline)) void k_tile_q3_group(const HVX_Vector *codes, HVX_Vector scale, HVX_Vector *low,
                                                                   const qx_int_row *rows, unsigned m, unsigned G, HVX_Vector *acc) {
 #pragma clang loop unroll(full)
     for (unsigned j = 0; j < m; ++j) {
@@ -93,7 +94,8 @@ static inline __attribute__((always_inline)) void k_tile_q3_group(const HVX_Vect
             b = Q6_Vw_vrmpyacc_VwVubRb(b, codes[4+v], qx_int_word(row, G, 4+v, 0));
         }
         HVX_Vector part = Q6_Vw_vmpyieacc_VwVwVh(Q6_Vw_vmpyio_VwVh(b, scale), a, scale);
-        acc[j] = Q6_Vw_vdmpyacc_VwVhRh_sat(Q6_Vw_vmpyiacc_VwVwRb(acc[j], part, pair[0]), minimum, pair[1]);
+        acc[j] = Q6_Vw_vmpyiacc_VwVwRb(acc[j], part, pair[0]);
+        low[j] = Q6_Vw_vdmpyacc_VwVhRh_sat(low[j], scale, pair[1]);
         if (j%2 && j+1 < m) __asm__ volatile("" ::: "memory");
     }
 }
@@ -117,8 +119,6 @@ static inline __attribute__((always_inline)) void k_tile_matmul_rows(unsigned ba
         tile += d_bytes;
         for (unsigned b = 0; b < k/256; ++b, tile += tile_bytes) {
             for (unsigned j = 0; j < m; ++j) acc[j] = low[j] = Q6_V_vzero();
-            /* Rolled loops over the code vectors, each loaded once: the unrolled block spilled vectors at one row.
-               The shifts are by register. */
             if (q3) {
                 const uint8_t *scales = tile, *low_bits = tile + QX_Q3_K_TILE_LOW, *high_bits = tile + QX_Q3_K_TILE_HIGH;
                 HVX_Vector w0 = qx_int_load_at(scales, aligned), w1 = qx_int_load_at(scales + 128, aligned);
@@ -126,10 +126,13 @@ static inline __attribute__((always_inline)) void k_tile_matmul_rows(unsigned ba
                 /* Low-bit vector v of groups 4c to 4c+3 holds four 2-bit codes in each byte. Bit G of a high-bit byte
                    goes to bit 2 of the code of group G. */
                 /* The scales of all groups first, so that their constants leave the registers before the codes. */
-                HVX_Vector scale[8], minimum[8];
+                HVX_Vector scale[8];
 #pragma clang loop unroll(full)
-                for (unsigned G = 0; G < 8; ++G) scale[G] = k_tile_q3_scales(w0, w1, w2, G, minimum + G);
-#pragma clang loop unroll(disable) pipeline(disable)
+                for (unsigned i=0;i<4;++i) k_tile_q3_scales(i&1?w1:w0,w2,i,scale+2*i);
+                HVX_Vector high_bytes[8];
+#pragma clang loop unroll(full)
+                for (unsigned v=0;v<8;++v) high_bytes[v]=qx_int_load_at(high_bits+128*v,aligned);
+#pragma clang loop unroll(full) pipeline(disable)
                 for (unsigned c = 0; c < 2; ++c) {
 #pragma clang loop unroll(full)
                     for (unsigned i = 0; i < 4; ++i) {
@@ -138,20 +141,24 @@ static inline __attribute__((always_inline)) void k_tile_matmul_rows(unsigned ba
                         for (unsigned v = 0; v < 8; ++v) {
                             HVX_Vector bytes = qx_int_load_at(low_bits + 128*(8*c+v), aligned);
                             /* A byte predicate on bit G adds 4 without a second shift. */
-                            codes[v] = Q6_V_vandor_VQR(Q6_V_vand_VV(i ? Q6_Vuw_vlsr_VuwR(bytes, 2*i) : bytes, two_bits),
-                                                       Q6_Q_vand_VR(qx_int_load_at(high_bits + 128*v, aligned), 0x01010101u << G),
+                            HVX_Vector lo=i==3 ? Q6_Vub_vlsr_VubR(bytes,6) :
+                                Q6_V_vand_VV(i ? Q6_Vuw_vlsr_VuwR(bytes,2*i) : bytes,two_bits);
+                            codes[v] = Q6_V_vandor_VQR(lo,
+                                                       Q6_Q_vand_VR(high_bytes[v], 0x01010101u << G),
                                                        0x04040404);
                         }
-                        k_tile_q3_group(codes, scale[G], minimum[G], rows, m, 8*b+G, acc);
+                        k_tile_q3_group(codes, scale[G], low, rows, m, 8*b+G, acc);
                     }
                 }
                 HVX_Vector halves;
                 memcpy(&halves, d_values + 64*b, sizeof(halves));
                 HVX_Vector d = Q6_V_lo_W(Q6_Wsf_vcvt_Vhf(Q6_Vh_vshuff_Vh(halves)));
 #pragma clang loop unroll(full)
-                for (unsigned j = 0; j < m; ++j)
-                    total[j] = Q6_Vsf_vadd_VsfVsf(total[j], Q6_Vsf_vmpy_VsfVsf(Q6_Vsf_vmpy_VsfVsf(d, Q6_Vsf_equals_Vw(acc[j])),
-                                                                               qx_int_splat(rows[j].scale[b])));
+                for (unsigned j = 0; j < m; ++j) {
+                    HVX_Vector centered=Q6_Vw_vsub_VwVw(acc[j],Q6_Vw_vasl_VwR(low[j],2));
+                    HVX_Vector block=Q6_Vsf_vmpy_VsfVsf(d,Q6_Vsf_equals_Vw(centered));
+                    total[j]=Q6_Vsf_vadd_VsfVsf(total[j],Q6_Vsf_vmpy_VsfVsf(block,qx_int_splat(rows[j].scale[b])));
+                }
                 continue;
             }
             if (q2) {
