@@ -35,6 +35,8 @@ static uint64_t graph_time_us(void) {
 #endif
 #endif
 
+#include "qsa_index.h"
+
 /* These dimensions use stored GGUF order. GDN value head h shares Q/K head h % 16. */
 typedef struct {
     float hyper[QG_X], norm[QG_X], down[260], up[QG_X], mixed[QG_H];
@@ -46,7 +48,7 @@ typedef struct {
 typedef struct { float conv[4][8192], memory[32][128][128]; } delta_cache;
 typedef struct {
     uint16_t *kv; /* [context,2,512] */
-    float *index; /* [context / 4,128] */
+    float *index; /* One key per four tokens, tiled by 32 groups on HVX. */
     float tail[128];
 } attention_cache;
 
@@ -200,13 +202,13 @@ static uint64_t retained(const graph *g) {
         if (g->mtp->prefix) bytes+=sizeof(*g->mtp->prefix);
         for (unsigned l=0;l<40;++l) if (g->mtp->saved[l]) bytes+=sizeof(delta_cache);
         if (g->attn[40].kv) bytes+=(uint64_t)g->limit*1024*2;
-        if (g->attn[40].index) bytes+=((g->limit+3)/4)*128*4;
+        if (g->attn[40].index) bytes+=qx_qsa_index_floats(g->limit)*4;
     }
     if (g->ple_history) bytes+=9*sizeof(*g->ple_history);
     for (unsigned i=g->first; i<=g->last; ++i) {
         if (g->delta[i]) bytes+=sizeof(delta_cache);
         if (g->attn[i].kv) bytes+=(uint64_t)g->limit*1024*sizeof(uint16_t);
-        if (g->attn[i].index) bytes+=((g->limit+3)/4)*128*sizeof(float);
+        if (g->attn[i].index) bytes+=qx_qsa_index_floats(g->limit)*sizeof(float);
     }
     return bytes;
 }
@@ -446,7 +448,7 @@ static int prepare_cache(graph *g,unsigned layer) {
     }
     attention_cache *c=g->attn+layer;
     if (!c->kv) c->kv=calloc((size_t)g->limit*1024,sizeof(*c->kv));
-    if (!c->index) c->index=calloc(((g->limit+3)/4)*128,sizeof(*c->index));
+    if (!c->index) c->index=calloc(qx_qsa_index_floats(g->limit),sizeof(*c->index));
     return c->kv && c->index ? 0 : -2;
 }
 
@@ -792,79 +794,6 @@ static inline void rotate(float *v,const qsa_rotation *rotation) {
     }
 }
 
-typedef struct { float score; unsigned group; } ranked_group;
-static void score_groups(const float *query,const float *keys,ranked_group *groups,unsigned full) {
-    unsigned b=0;
-#if defined(__HEXAGON_ARCH__) && __HEXAGON_ARCH__ >= 81
-    /* Interleave independent scalar accumulators in each dot's dimension order. */
-    for (;b+1<full;b+=2) {
-        const float *key=keys+b*128;
-        float sums[2][4]={{0}};
-        for (unsigned d=0;d<128;++d) {
-            for (unsigned h=0;h<4;++h) {
-                float q=query[h*128+d];
-                sums[0][h]+=q*key[d];
-                sums[1][h]+=q*key[128+d];
-            }
-        }
-        for (unsigned lane=0;lane<2;++lane) {
-            float sum=0;
-            for (unsigned h=0;h<4;++h) sum+=fmaxf(0,sums[lane][h]);
-            groups[b+lane]=(ranked_group){sum,b+lane};
-        }
-    }
-#endif
-    for (;b<full;++b) {
-        float sum=0;
-        for (unsigned h=0;h<4;++h) sum+=fmaxf(0,dot(query+h*128,keys+b*128,128));
-        groups[b]=(ranked_group){sum,b};
-    }
-}
-static uint32_t group_score_key(float score) {
-    uint32_t bits;
-    memcpy(&bits,&score,sizeof(bits));
-    /* QSA sums nonnegative scores. Both signed zeros have the same rank. */
-    return bits & UINT32_C(0x7fffffff);
-}
-static void select_groups(const ranked_group *groups,unsigned full,uint8_t *keep) {
-    unsigned ordered=1;
-    while (ordered<full && groups[ordered-1].score>=groups[ordered].score) ++ordered;
-    if (ordered==full) {
-        memset(keep,1,512);
-        memset(keep+512,0,full-512);
-        return;
-    }
-    uint32_t cutoff=0;
-    unsigned rank=512;
-    /* Find the cutoff score one byte at a time, from the highest byte. */
-    for (unsigned shift=32;shift;) {
-        shift-=8;
-        unsigned counts[256]={0};
-        for (unsigned b=0;b<full;++b) {
-            uint32_t byte=(group_score_key(groups[b].score)^cutoff)>>shift;
-            if (byte<256) ++counts[byte];
-        }
-        unsigned byte=255;
-        while (rank>counts[byte]) rank-=counts[byte--];
-        cutoff|=(uint32_t)byte<<shift;
-    }
-    /* The original group order gives priority to lower IDs at the cutoff. */
-    for (unsigned b=0;b<full;++b) {
-        uint32_t score=group_score_key(groups[b].score);
-        if (score==cutoff && rank) { keep[b]=1; --rank; }
-        else keep[b]=score>cutoff;
-    }
-}
-
-static void qsa_keep_groups(const float *query,const float *index,unsigned full,
-                            ranked_group *groups,uint8_t *keep) {
-    if (full<=512) memset(keep,1,full);
-    else {
-        score_groups(query,index,groups,full);
-        select_groups(groups,full,keep);
-    }
-}
-
 #if defined(__HEXAGON_ARCH__) && __HEXAGON_ARCH__ >= 81 && defined(__HVX__)
 #include "qsa_hvx.h"
 #define QG_QSA_HVX 1
@@ -887,10 +816,12 @@ static void qsa_write_cache(attention_cache *c,token_row *r,unsigned pos,
     }
     for (unsigned d=0;d<128;++d) c->tail[d]+=r->ik[d]*0.25f;
     if (total%4==0) {
-        float *key=c->index+(full-1)*128;
+        float key[128];
         qsa_rotation index_rotation;
         qsa_rotation_at(&index_rotation,pos-3);
-        rms(c->tail,key,w+640,128); rotate(key,&index_rotation); memset(c->tail,0,sizeof(c->tail));
+        rms(c->tail,key,w+640,128); rotate(key,&index_rotation);
+        qx_qsa_index_store(c->index,full-1,key);
+        memset(c->tail,0,sizeof(c->tail));
     }
 }
 
