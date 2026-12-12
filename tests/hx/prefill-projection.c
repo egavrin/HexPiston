@@ -4,8 +4,6 @@
    single HMX context, and no Android, QuRT scheduler or FastRPC service. */
 #define QX_SIM_HMX
 #include "standalone.inc"
-#include <hexagon_standalone.h>
-#include <hexagon_sim_timer.h>
 #include "qx_k_panel.h"
 
 static uint32_t seed=27;
@@ -81,16 +79,7 @@ static void projection(qx_dsp_context *ctx,unsigned base,unsigned m,unsigned n,u
     fflush(stdout);
 }
 int main(void) {
-    SIM_ACQUIRE_HVX;
-    hexagon_sim_init_timer();
-    /* Standalone simulator only. Enable its matrix unit (SSR.XE2) and map
-       the first eight MiB of the VTCM reported by the simulated core. */
-    assert(__rdcfg(__tcm_size)>=VTCM_BYTES/1024);
-    unsigned ssr;
-    __asm__ volatile("%0 = ssr":"=r"(ssr));
-    __asm__ volatile("ssr = %0\n isync"::"r"(ssr|(1u<<26)):"memory");
-    vtcm=(uint8_t *)(__rdcfg(__vtcm_base)<<16);
-    for (unsigned off=0;off<VTCM_BYTES;off+=1048576) add_translation(vtcm+off,vtcm+off,6);
+    sim_enable_hmx();
     qx_dsp_context ctx={0};
     int enabled;
     assert(!qx_dsp_dense64_workspace(&ctx,2048,&enabled) && enabled && ctx.vtcm==vtcm);

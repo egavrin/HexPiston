@@ -60,13 +60,17 @@ int qx_dma_publish(const void *data,size_t bytes) { (void)data; (void)bytes; ret
 int qx_dma_start64(qx_dma *d,uint64_t s,void *v,size_t gb,size_t vo,size_t n) { abort(); }
 int qx_dma_start(qx_dma *d,const void *s,size_t sb,size_t so,void *v,size_t gb,size_t vo,size_t n) { abort(); }
 int qx_dma_wait(qx_dma *d,unsigned timeout_us) { abort(); }
-void qx_workers_run(qx_dsp_context *ctx,qx_worker_job job,void *arg) { abort(); }
 qx_compact_workers *qx_workers_for_matrix(qx_dsp_context *ctx,unsigned type,unsigned m,unsigned n,unsigned k) { return NULL; }
 /* In the projection test, defer writes until join. This checks bank lifetime
    and panel partitioning without relying on QuRT scheduling in the simulator. */
 static unsigned worker_count;
 static qx_worker_job pending;
 static void *pending_arg;
+void qx_workers_run(qx_dsp_context *ctx,qx_worker_job job,void *arg) {
+    assert(!pending && job);
+    unsigned count=worker_count ? worker_count : 1;
+    for (unsigned i=count;i;--i) job(arg,i-1,count);
+}
 qx_compact_workers *qx_workers_for_dense(qx_dsp_context *ctx) {
     return worker_count ? (qx_compact_workers *)&worker_count : NULL;
 }
@@ -84,3 +88,20 @@ uint16_t *qx_workers_submit(qx_compact_workers *p,qx_decode_rows d,unsigned type
                             unsigned count,unsigned k,unsigned stride,unsigned buffer,uint16_t *bank) { abort(); }
 void qx_workers_submit_dense(qx_compact_workers *p,unsigned type,const uint8_t *raw,unsigned k,uint16_t *bank) { abort(); }
 void qx_workers_finish(qx_compact_workers *p) { abort(); }
+
+#ifdef QX_SIM_HMX
+#include <hexagon_standalone.h>
+#include <hexagon_sim_timer.h>
+static void sim_enable_hmx(void) {
+    SIM_ACQUIRE_HVX;
+    hexagon_sim_init_timer();
+    /* Standalone simulator only. Enable its matrix unit (SSR.XE2) and map
+       the first eight MiB of the VTCM reported by the simulated core. */
+    assert(__rdcfg(__tcm_size)>=VTCM_BYTES/1024);
+    unsigned ssr;
+    __asm__ volatile("%0 = ssr":"=r"(ssr));
+    __asm__ volatile("ssr = %0\n isync"::"r"(ssr|(1u<<26)):"memory");
+    vtcm=(uint8_t *)(__rdcfg(__vtcm_base)<<16);
+    for (unsigned off=0;off<VTCM_BYTES;off+=1048576) add_translation(vtcm+off,vtcm+off,6);
+}
+#endif
