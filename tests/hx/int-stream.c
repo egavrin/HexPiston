@@ -261,6 +261,8 @@ uint16_t *qx_workers_submit(qx_compact_workers *p,qx_decode_rows d,unsigned type
                             unsigned count,unsigned k,unsigned stride,unsigned buffer,uint16_t *bank) { abort(); }
 void qx_workers_submit_dense(qx_compact_workers *p,unsigned type,const uint8_t *raw,unsigned k,uint16_t *bank) { abort(); }
 void qx_workers_finish(qx_compact_workers *p) { abort(); }
+void qx_workers_start_job(qx_compact_workers *p,qx_worker_job j,void *arg) { abort(); }
+void qx_workers_join_job(qx_compact_workers *p) { abort(); }
 
 static float reference[INT_INPUTS*2048],streamed[INT_INPUTS*2048],fused[INT_INPUTS*1024],split[INT_INPUTS*1024];
 static uint64_t counters[4];

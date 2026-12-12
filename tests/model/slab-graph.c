@@ -34,6 +34,12 @@ int qx_dsp_compact_expert(qx_dsp_context *ctx,unsigned rows,const uint16_t *inpu
     for (unsigned i=0;i<rows*QG_H;++i) out[i]=value;
     return 0;
 }
+/* Slab records use an ordinary mapped pointer, never an extended FD offset. */
+int qx_dsp_extended_expert(qx_dsp_context *ctx,unsigned rows,const uint16_t *input,uint64_t source,
+                           uint32_t bytes,const uint32_t types[3],float *out) {
+    (void)ctx; (void)rows; (void)input; (void)source; (void)bytes; (void)types; (void)out;
+    abort();
+}
 int qx_dsp_staged_expert(qx_dsp_context *ctx,unsigned rows,const uint16_t *input,
                          const uint8_t *weights,const uint32_t types[3],float *out,qx_expert_dma_counts *counts) {
     *counts=(qx_expert_dma_counts){0};
