@@ -341,6 +341,7 @@ static void direct_store(qx_dsp_context *ctx,unsigned m,unsigned cols,float *dst
 }
 
 #include "tiled_prefill.inc"
+#include "qsa_prefill.inc"
 
 static void accumulate_expert_tile(qx_dsp_context *ctx,unsigned k,const uint16_t *act,const uint16_t *bank) {
     Q6_mxclracc_hf();

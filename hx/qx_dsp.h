@@ -23,6 +23,17 @@ void qx_dsp_gdn_matmul(qx_dsp_context *ctx,unsigned m,unsigned n,unsigned k,
 void qx_dsp_gdn_matmul_pair(qx_dsp_context *ctx,unsigned m,unsigned n,unsigned k,
                             const float *a0,const float *a1,const float *b,float *dst0,float *dst1);
 
+/* A normalized, rotated Qwen4 query with 16 interleaved 256-channel
+   query/gate pairs. keep selects complete four-token groups at this position.
+   A zero return requests FP32 reduction using these same prepared queries. */
+typedef struct {
+    const float *q;
+    float *out;
+    const uint8_t *keep;
+    unsigned pos;
+} qx_qsa_row;
+int qx_dsp_qsa_prefill(qx_dsp_context *ctx,const uint16_t *kv,const qx_qsa_row *rows,unsigned count);
+
 /* These functions run on the DSP during a synchronous graph or matrix command. */
 /* Prepare at most 32 activation rows. Consume the panel before another prepare on this context. */
 typedef struct {
