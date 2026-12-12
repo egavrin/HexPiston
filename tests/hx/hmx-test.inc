@@ -6,8 +6,8 @@ docker run --rm --platform linux/amd64 -v "$QX_TOOLS_ROOT:/job:ro" -v "$PWD:/src
         sdk=/job/Hexagon_SDK/6.4.0.2
         # Use the flags of hx/build-dsp.sh. The test links the production kernel.c and compact.cpp.
         flags=(-mv81 -mhvx -mhvx-length=128B -mhmx -O2)
-        includes=(-I/src/include -I/src/hx -I"$sdk/incs" -I"$sdk/incs/stddef")
-        /job/Tools/bin/hexagon-clang -std=gnu11 "${flags[@]}" "${includes[@]}" -Wno-unused-parameter \
+        includes=(-I/src/include -I/src/hx -I"$sdk/rtos/qurt/computev81/include/qurt" -I"$sdk/incs" -I"$sdk/incs/stddef")
+        /job/Tools/bin/hexagon-clang -std=gnu11 "${flags[@]}" "${includes[@]}" -ffunction-sections -Wno-unused-parameter \
             -c /src/tests/hx/$TEST.c -o check.o
         /job/Tools/bin/hexagon-clang -std=gnu11 "${flags[@]}" "${includes[@]}" -c /src/hx/kernel.c -o kernel.o
         /job/Tools/bin/hexagon-clang++ -std=c++14 "${flags[@]}" -ffp-contract=off -fno-exceptions -fno-rtti \

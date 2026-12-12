@@ -1,0 +1,66 @@
+/* Full 64-token GDN transition with nonzero recurrent and convolution
+   state, all 16 Q/K groups, 32 distinct gates and the production HMX
+   operators. The reference advances the same state one token at a time. */
+#define QX_SIM_HMX
+#include "standalone.inc"
+#include "../../model/graph_dsp.c"
+
+static token_row serial[64],chunk[64];
+static delta_cache seed_state,final_state;
+static gdn_chunk_scratch scratch;
+static float w[8192*4+32+32+128];
+static uint32_t seed=0x9e3779b9u;
+static float sample(float scale) {
+    seed=1664525u*seed+1013904223u;
+    return scale*((float)(seed>>8)*0x1p-23f-1);
+}
+
+static double error(const float *actual,const float *expected,unsigned n) {
+    double diff=0,norm=0;
+    for (unsigned i=0;i<n;++i) {
+        double d=actual[i]-expected[i];
+        diff+=d*d;norm+=(double)expected[i]*expected[i];
+    }
+    assert(isfinite(diff) && norm>0);
+    return sqrt(diff/norm);
+}
+int main(void) {
+    sim_enable_hmx();
+    qx_dsp_context ctx={0};
+    int enabled=0;
+    assert(!qx_dsp_gdn_workspace(&ctx,&enabled) && enabled);
+    worker_count=8;
+    for (unsigned j=0;j<64;++j) {
+        for (unsigned i=0;i<12288;++i) serial[j].qkv[i]=sample(2);
+        for (unsigned h=0;h<64;++h) serial[j].ba[h]=sample(8);
+    }
+    for (unsigned i=0;i<8192*4;++i) w[i]=sample(0.7f);
+    for (unsigned h=0;h<32;++h) {
+        w[8192*4+h]=-ldexpf(1.0f,(int)(h%10)-8);
+        w[8192*4+32+h]=sample(0.7f);
+        for (unsigned i=0;i<128;++i) for (unsigned d=0;d<128;++d)
+            seed_state.memory[h][i][d]=sample(0.08f);
+    }
+    for (unsigned d=0;d<128;++d) w[8192*4+64+d]=0.5f+sample(0.25f);
+    for (unsigned j=0;j<4;++j) for (unsigned c=0;c<8192;++c)
+        seed_state.conv[j][c]=sample(2);
+    memcpy(chunk,serial,sizeof(chunk));
+    final_state=seed_state;
+    unsigned long long t0=hexagon_sim_read_pcycles();
+    gdn_update_chunk(&final_state,w,123,chunk,chunk+32,&scratch,&ctx);
+    unsigned long long t1=hexagon_sim_read_pcycles();
+    printf("chunk rows=64 heads=32 tiles=%llu pcycles=%llu\n",(unsigned long long)ctx.tiles,t1-t0);
+    fflush(stdout);
+    gdn_update(&ctx,&seed_state,w,123,32,serial);
+    gdn_update(&ctx,&seed_state,w,155,32,serial+32);
+    assert(!memcmp(seed_state.conv,final_state.conv,sizeof(seed_state.conv)));
+    double max_row=0,max_head=0;
+    for (unsigned j=0;j<64;++j) max_row=fmax(max_row,error(chunk[j].core,serial[j].core,4096));
+    for (unsigned h=0;h<32;++h)
+        max_head=fmax(max_head,error(final_state.memory[h][0],seed_state.memory[h][0],128*128));
+    printf("max_output_rel_l2=%.8g max_state_rel_l2=%.8g\n",max_row,max_head);
+    assert(max_row<1e-4 && max_head<1e-4 && !pending);
+    assert(!qx_dsp_release(&ctx));
+    puts("PASS GDN recurrent state, causal convolution and all 64 rows");
+    return 0;
+}
