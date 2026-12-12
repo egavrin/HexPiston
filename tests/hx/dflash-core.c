@@ -4,11 +4,11 @@
 #include "standalone.inc"
 #include "../../model/dflash_core.h"
 /* The standalone default heap is smaller than the six model windows. */
-void *HEAP_SIZE=(void *)(384u<<20);
+static uint8_t weight_blob[QX_DF_BOOKS+128] __attribute__((aligned(128)));
 
 static void *load(const char *name,unsigned bytes) {
     FILE *file=fopen(name,"rb");
-    uint8_t *out=memalign(128,bytes+128);
+    uint8_t *out=bytes==QX_DF_BOOKS ? weight_blob : memalign(128,bytes+128);
     if (!file || !out) { printf("cannot read %s (%u bytes, file=%p, allocation=%p)\n",name,bytes,(void *)file,out); fflush(stdout); abort(); }
     for (unsigned i=0;i<bytes;) {
         unsigned n=bytes-i>(1u<<20)?1u<<20:bytes-i;
