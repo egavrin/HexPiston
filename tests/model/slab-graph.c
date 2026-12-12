@@ -196,6 +196,7 @@ static void check_yield_with_lease(int wide) {
         return;
     }
     assert(reply.step.kind==QG_YIELD && reply.generation==5 && !releases);
+    assert(!graph_keeps_workspace(g));
     assert(slab_at(s,31)->result[0]==1 && slab_at(s,32)->result[0]==0);
     assert(resume(&state,&valid,0,&reply)==-1 && !releases);
     valid.request.id=reply.step.ticket;
@@ -213,6 +214,10 @@ static void check_expert_widths(void) {
     assert(slab_expert_width(63,QG_EXPERTS,shared)==32 && slab_expert_width(64,QG_EXPERTS,shared)==64);
     assert(slab_expert_width(128,QG_EXPERTS,shared)==64 && slab_expert_width(64,0,shared)==32);
     assert(slab_expert_width(65,QG_EXPERTS,routed)==32);
+    const uint32_t tiled[]={QX_TYPE_Q2_K_TILED,QX_TYPE_Q2_K_TILED,QX_TYPE_Q3_K_TILED};
+    assert(slab_expert_width(33,0,tiled)==32 && slab_expert_width(38,0,tiled)==32);
+    assert(slab_expert_width(39,0,tiled)==39 && slab_expert_width(63,0,tiled)==63);
+    assert(slab_expert_width(64,0,tiled)==64 && slab_expert_width(65,0,tiled)==64);
     const uint32_t q2k[]={10,10,12},mixed[]={10,10,21};
     assert(slab_expert_width(33,0,q2k)==33 && slab_expert_width(63,0,q2k)==63 && slab_expert_width(64,0,q2k)==32);
     assert(slab_expert_width(33,0,mixed)==32 && slab_expert_width(33,QG_EXPERTS,q2k)==32);
@@ -242,6 +247,7 @@ static void check_next_group_and_order(void) {
     qg_slab_reply reply={0};
     g->expert_cursor=3;
     assert(suspend_expert_group(g,0,&reply.step)==0);
+    assert(graph_keeps_workspace(g));
     reply.prefetch_count=prefetch_expert_group(g,0,reply.prefetch);
     assert(reply.step.count==7 && reply.step.value[0]==qg_expert_key(0,3) && !reply.prefetch_count);
 
@@ -249,6 +255,7 @@ static void check_next_group_and_order(void) {
     s->counts[31]=s->counts[40]=s->counts[255]=1;
     g->bank[slot+1]=(compact_bank){.spec={.key=qg_expert_key(0,31)},.data=malloc(1)};
     assert(suspend_expert_group(g,0,&reply.step)==0);
+    assert(graph_keeps_workspace(g));
     reply.prefetch_count=prefetch_expert_group(g,0,reply.prefetch);
     assert(reply.prefetch_count==2 && reply.prefetch[0]==qg_expert_key(0,40) &&
            reply.prefetch[1]==qg_expert_key(0,255));

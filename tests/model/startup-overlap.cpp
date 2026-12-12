@@ -31,6 +31,7 @@ qx_pack device_pack;
 qx_hmx transport;
 qx_model graph;
 qx_tokenizer tokenizer;
+unsigned prompt_tokens,slab_tokens,slabs,targets;
 
 void meet_tokenizer() {
     assert(std::this_thread::get_id()==main_thread);
@@ -40,15 +41,19 @@ void meet_tokenizer() {
     assert(startup_changed.wait_for(lock,std::chrono::seconds(5),[]{ return tokenizer_entered; }));
 }
 
-void run_startup(Prompt prompt_input,Open open_result,const char *expected) {
+void run_startup(Prompt prompt_input,Open open_result,const char *expected,unsigned tokens=1,bool fixed=false) {
+    prompt_tokens=tokens;
+    slab_tokens=slabs=targets=0;
     open_entered=transport_entered=tokenizer_entered=encode_finished=graph_entered=transport_closed=false;
     prompt_case=prompt_input;
     open_case=open_result;
-    char pack[]="pack",vocab[]="vocab",context[]="4096",chunk[]="32",cap[]="1";
+    char pack[]="pack",vocab[]="vocab",context[]="4096",chunk[]="32",cap[]="4";
     char prompt[]={prompt_case==Prompt::malformed ? '\xff' : 'x','\0'};
     char *args[]={pack,vocab,context,chunk,cap,prompt};
     try {
-        generate(args,false);
+        generate(args,fixed);
+        assert(slabs==(tokens+QG_SLAB_MAX-1)/QG_SLAB_MAX && slab_tokens==tokens);
+        assert(targets==(fixed?3u:0u));
         assert(!expected);
     } catch (const std::runtime_error &error) {
         assert(expected && !std::strcmp(error.what(),expected));
@@ -79,11 +84,11 @@ int64_t qx_tokenizer_encode(const qx_tokenizer *,const char *text,size_t bytes,i
     }
     assert(*text=='x');
     if (ids) {
-        assert(capacity==1);
-        *ids=42;
+        assert(capacity==prompt_tokens);
+        for (unsigned i=0;i<prompt_tokens;++i) ids[i]=42+i;
         encode_finished=true;
     }
-    return 1;
+    return prompt_tokens;
 }
 int64_t qx_tokenizer_decode_token(const qx_tokenizer *,uint32_t,char *,size_t) { std::abort(); }
 int qx_tokenizer_is_eos(uint32_t id) { return id==1; }
@@ -134,20 +139,32 @@ int qx_model_open(qx_model **out,qx_pack *pack,qx_hmx *hmx,unsigned context,unsi
 }
 int qx_model_close(qx_model *) { return 0; }
 int qx_model_predict(qx_model *,const uint32_t *ids,unsigned count,float *,uint32_t *next) {
-    assert(count==1 && *ids==42);
+    assert(slab_tokens==prompt_tokens && count==1 && *ids==1);
+    ++targets;
     *next=1;
     return 0;
 }
-int qx_model_mtp_enable(qx_model *m) { assert(m==&graph); return 0; }
+int qx_model_mtp_enable(qx_model *) { std::abort(); }
 int qx_model_mtp_step(qx_model *,uint32_t,unsigned,unsigned,int,uint32_t[5],unsigned *) { std::abort(); }
 int qx_model_forward(qx_model *,const uint32_t *,unsigned,const float *,float *,float *) { std::abort(); }
-int qx_model_prefill_slab(qx_model *,const uint32_t *,unsigned,unsigned,float *,uint32_t *) { std::abort(); }
+int qx_model_prefill_slab(qx_model *model,const uint32_t *ids,unsigned count,unsigned panel,float *logits,uint32_t *next) {
+    assert(model==&graph && count==std::min<unsigned>(QG_SLAB_MAX,prompt_tokens-slab_tokens));
+    assert(panel==QG_CHUNK && !logits);
+    for (unsigned i=0;i<count;++i) assert(ids[i]==42+slab_tokens+i);
+    ++slabs;
+    slab_tokens+=count;
+    assert((next!=nullptr)==(slab_tokens==prompt_tokens));
+    if (next) *next=1;
+    return 0;
+}
 qx_model_stats qx_model_get_stats(const qx_model *) { return {}; }
 int qx_model_dsp_memory(qx_model *,uint64_t *,uint64_t *) { return 0; }
 int qx_model_dsp_vtcm(qx_model *,uint64_t *) { return 0; }
 
 int main() {
     run_startup(Prompt::valid,Open::valid,nullptr);
+    for (unsigned tokens:{1u,2u,6u,7u,31u,32u,33u,64u,2048u,2049u,4092u})
+        run_startup(Prompt::valid,Open::valid,nullptr,tokens,true);
     const auto transport_error="cDSP session failed rc="+std::to_string(EIO);
     run_startup(Prompt::valid,Open::fastrpc_failure,transport_error.c_str());
     run_startup(Prompt::missing_tokenizer,Open::valid,"cannot open released tokenizer");
