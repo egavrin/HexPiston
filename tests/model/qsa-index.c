@@ -7,7 +7,7 @@
 #include <stdint.h>
 #include <stdio.h>
 #include <string.h>
-typedef struct { float score; unsigned group; } ranked_group;
+#include <stdlib.h>
 #include "qsa_index.h"
 enum { MAX=1024, D=128 };
 static float keys[MAX][D], tiled[MAX*D+2], q[4*D+1];
@@ -47,18 +47,40 @@ __attribute__((noinline)) static void baseline(const float *query,unsigned full)
         reference[b]=(ranked_group){sum,b};
     }
 }
+static int order(const void *a,const void *b) {
+    const ranked_group *x=a,*y=b;
+    if (x->score!=y->score) return x->score>y->score?-1:1;
+    return (int)x->group-(int)y->group;
+}
 static int check(unsigned full) {
     actual[full]=(ranked_group){-4711,~0u};
     uint64_t t0=hexagon_sim_read_pcycles();
     baseline(q+1,full);
     uint64_t t1=hexagon_sim_read_pcycles();
-    qx_qsa_index_scores(q+1,tiled+1,actual,full);
+    uint8_t keep[MAX+1];
+    keep[full]=255;
+    qsa_keep_groups(q+1,tiled+1,full,actual,keep);
     uint64_t t2=hexagon_sim_read_pcycles();
+    if (keep[full]!=255) return 1;
+    /* HVX has separate vector multiply and add, while scalar Hexagon contracts
+       each dimension to an FMA. Verify the error envelope and then force
+       scalar refinement on every lane to check its bits, even off the cutoff. */
+    float err=qx_qsa_index_scores(q+1,tiled+1,actual,full);
+    for (unsigned b=0;b<full;++b) {
+        if (!(fabsf(reference[b].score-actual[b].score)<=err)) return 1;
+    }
+    qx_qsa_index_refine(q+1,tiled+1,actual,full,0,INFINITY);
     if (tiled[0]!=-911 || tiled[MAX*D+1]!=-912 ||
         actual[full].score!=-4711 || actual[full].group!=~0u) return 1;
     for (unsigned b=0;b<full;++b) if (memcmp(actual+b,reference+b,sizeof(*actual))) {
         printf("mismatch at %u/%u expected=%.9g got=%.9g id=%u\n",b,full,
                reference[b].score,actual[b].score,actual[b].group);
+        return 1;
+    }
+    qsort(reference,full,sizeof(*reference),order);
+    for (unsigned j=0;j<full;++j) if (keep[reference[j].group]!=(j<512)) {
+        printf("mask mismatch at rank %u/%u group=%u score=%.9g\\n",
+               j,full,reference[j].group,reference[j].score);
         return 1;
     }
     printf("PASS index full=%u baseline=%llu tiled=%llu pcycles\n",full,
@@ -78,6 +100,13 @@ int main(void) {
     if (check(514) || check(547)) return 1;
     append(0,MAX,1);
     if (check(1021)) return 1;
+    /* Force an ambiguous cutoff with a few ulps between adjacent groups. */
+    for (unsigned i=0;i<MAX;++i) {
+        memcpy(keys[i],keys[0],sizeof(keys[i]));
+        keys[i][4]=1+(i%513)*0.0000002f;
+        qx_qsa_index_store(tiled+1,i,keys[i]);
+    }
+    if (check(777)) return 1;
     memset(q,0,sizeof(q));
     return check(MAX);
 }
