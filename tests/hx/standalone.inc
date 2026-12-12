@@ -57,9 +57,37 @@ int HAP_power_set(void *context,HAP_power_request_t *request) {
 }
 int qx_dma_open(qx_dma *d) { (void)d; return 0; }
 int qx_dma_publish(const void *data,size_t bytes) { (void)data; (void)bytes; return 0; }
+#ifdef QX_SIM_EXTENDED
+#define SIM_EXPERT_VA (UINT64_C(1)<<36)
+static const uint8_t *sim_expert;
+static size_t sim_bytes,sim_read;
+static unsigned sim_transfers,sim_start_fail,sim_wait_fail;
+static uint8_t *sim_dst;
+static size_t sim_from,sim_length;
+int qx_dma_start64(qx_dma *d,uint64_t s,void *v,size_t gb,size_t vo,size_t n) {
+    assert(d && !d->active && sim_expert && s>=SIM_EXPERT_VA && s+n<=SIM_EXPERT_VA+sim_bytes);
+    assert(!((s|vo|n)&127) && n && vo+n<=gb && (uint8_t *)v>=vtcm && (uint8_t *)v+gb<=vtcm+VTCM_BYTES);
+    if (sim_start_fail) return AEE_EFAILED;
+    ++sim_transfers;
+    sim_dst=(uint8_t *)v+vo;
+    sim_from=(size_t)(s-SIM_EXPERT_VA);
+    sim_length=n;
+    d->active=1;
+    return 0;
+}
+int qx_dma_wait(qx_dma *d,unsigned timeout_us) {
+    assert(d->active && timeout_us);
+    if (sim_wait_fail) return AEE_EEXPIRED;
+    memcpy(sim_dst,sim_expert+sim_from,sim_length);
+    sim_read+=sim_length;
+    d->active=0;
+    return 0;
+}
+#else
 int qx_dma_start64(qx_dma *d,uint64_t s,void *v,size_t gb,size_t vo,size_t n) { abort(); }
-int qx_dma_start(qx_dma *d,const void *s,size_t sb,size_t so,void *v,size_t gb,size_t vo,size_t n) { abort(); }
 int qx_dma_wait(qx_dma *d,unsigned timeout_us) { abort(); }
+#endif
+int qx_dma_start(qx_dma *d,const void *s,size_t sb,size_t so,void *v,size_t gb,size_t vo,size_t n) { abort(); }
 qx_compact_workers *qx_workers_for_matrix(qx_dsp_context *ctx,unsigned type,unsigned m,unsigned n,unsigned k) { return NULL; }
 /* In the projection test, defer writes until join. This checks bank lifetime
    and panel partitioning without relying on QuRT scheduling in the simulator. */

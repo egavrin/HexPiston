@@ -3,6 +3,7 @@
    them and running the original FP16 matrix routine. The simulator supplies a
    single HMX context, and no Android, QuRT scheduler or FastRPC service. */
 #define QX_SIM_HMX
+#define QX_SIM_EXTENDED
 #include "standalone.inc"
 #include "qx_k_panel.h"
 
@@ -127,7 +128,7 @@ static void expert(qx_dsp_context *ctx,unsigned m,unsigned shared) {
         hexagon_sim_start_timer();
         int rc=qx_dsp_slab_expert(ctx,m,shared,x,weights,types,out,&counts,&wide);
         hexagon_sim_end_timer();
-        printf("expert m=%u shared=%u small=%u rc=%d tiles=%u ",m,shared,small,rc,wide);
+        printf("expert m=%u shared=%u small=%u rc=%d tiles=%u ",m,shared,small,rc,(unsigned)wide);
         hexagon_sim_show_timer(stdout);
         assert(!rc && !pending && !counts.panels && !counts.handoffs);
         if (!small) assert(wide==3*H*F/(32*32));
@@ -135,6 +136,28 @@ static void expert(qx_dsp_context *ctx,unsigned m,unsigned shared) {
         for (unsigned i=0;i<128;++i) assert(((uint8_t *)(out+m*H))[i]==0xa5);
     }
     ctx->vtcm_bytes=grant;
+    if (!shared) {
+        qx_dma dma={0};
+        ctx->expert_dma=&dma;
+        sim_expert=weights; sim_bytes=offset;
+        memset(out,0xa5,m*H*4);
+        assert(!qx_dsp_extended_expert(ctx,m,x,SIM_EXPERT_VA,offset,types,out));
+        assert(memcmp(out,want,m*H*4)==0 && ctx->vtcm_bytes==grant);
+        assert(sim_read==offset && sim_transfers==1 && !dma.active);
+        assert(qx_dsp_extended_expert(ctx,m,x,SIM_EXPERT_VA,offset-128,types,out)==AEE_EBADPARM);
+        assert(sim_transfers==1);
+        sim_start_fail=1;
+        assert(qx_dsp_extended_expert(ctx,m,x,SIM_EXPERT_VA,offset,types,out)==AEE_EFAILED);
+        assert(!dma.active && ctx->vtcm_bytes==grant);
+        sim_start_fail=0; sim_wait_fail=1;
+        assert(qx_dsp_extended_expert(ctx,m,x,SIM_EXPERT_VA,offset,types,out)==AEE_EEXPIRED);
+        assert(dma.active && ctx->vtcm_bytes==grant && qx_dsp_release(ctx)==AEE_EBADSTATE);
+        sim_wait_fail=0;
+        assert(!qx_dma_wait(&dma,100000) && !dma.active);
+        ctx->expert_dma=NULL;
+        sim_expert=NULL;
+        puts("PASS complete routed expert with one 40-bit transfer and delayed DMA failures");
+    }
     free(x); free(weights); free(gguf); free(out); free(want);
     puts("PASS complete wide expert, exact output and constrained workspace");
     fflush(stdout);

@@ -24,7 +24,7 @@ int qx_hmx_bank_slice(const qx_hmx_bank *b,uint32_t offset,uint32_t length,qx_ba
 int qx_hmx_bank_close(qx_hmx_bank **b) { free(*b); *b=NULL; return 0; }
 int qx_pack_get(const qx_pack *pack,unsigned layer,unsigned expert,qx_pack_record *out) {
     (void)pack; (void)layer; (void)expert;
-    *out=(qx_pack_record){.bytes=RECORD};
+    *out=(qx_pack_record){.bytes=RECORD,.projection={{.type=110},{.type=110},{.type=111}}};
     return 0;
 }
 int qx_pack_read(const qx_pack *pack,unsigned layer,unsigned expert,void *out,size_t bytes) {
@@ -167,6 +167,27 @@ int main(void) {
     slot->valid=0;
     total=token(m);
     assert(calls[READY_CALL]==1 && total==2+LAYERS && m->cache.read_bytes==read+RECORD);
+    close_model(m);
+
+    /* A slab reference follows its lease generation. It stays pinned during
+       the next prefetch, then unpins on the first non-yield reply. */
+    m=open_model(); layer=ticket=0;
+    qg_reply wait;
+    expert_wait(&wait,0);
+    wait.value[QG_REPLY_READY]=0;
+    uint64_t generation=0;
+    unsigned bytes=0;
+    memset(payload(m),0xa5,sizeof(generation));
+    assert(!refill_layer(m,&wait,0,(qg_request){0},&generation,NULL,&bytes));
+    assert(!generation && m->pin_count==MISSES && bytes==MISSES*sizeof(qg_expert_ref));
+    for (unsigned i=0;i<sizeof(generation);++i) assert(((uint8_t *)payload(m))[i]==0xa5);
+    qg_expert_ref refs[MISSES];
+    memcpy(refs,(const uint8_t *)payload(m)+sizeof(generation),bytes);
+    for (unsigned i=0;i<MISSES;++i) {
+        assert(refs[i].spec.key==qg_expert_key(0,10+i) && refs[i].length==RECORD && refs[i].fd==100);
+        assert(m->pins[i].slot->pins==1);
+    }
+    assert(!release_pins(m) && !m->pin_count);
     close_model(m);
 
     /* A referenced slot that changes before the reply fails the token, and its pin is released. */

@@ -42,11 +42,20 @@ int qx_dsp_compact_expert(qx_dsp_context *ctx,unsigned rows,const uint16_t *inpu
     for (unsigned i=0;i<rows*QG_H;++i) out[i]=value;
     return 0;
 }
-/* Slab records use an ordinary mapped pointer, never an extended FD offset. */
+/* A yielded extended record remains pinned across both batches. */
+static unsigned ref_rows,ref_calls;
+static int ref_error;
+enum { REF_RECORD=3*512*QG_H };
+
 int qx_dsp_extended_expert(qx_dsp_context *ctx,unsigned rows,const uint16_t *input,uint64_t source,
                            uint32_t bytes,const uint32_t types[3],float *out) {
-    (void)ctx; (void)rows; (void)input; (void)source; (void)bytes; (void)types; (void)out;
-    abort();
+    (void)ctx; (void)input;
+    assert(source==((UINT64_C(1)<<36)+(UINT64_C(7)<<32)+4096) && bytes==REF_RECORD);
+    assert(types[0]==110 && types[1]==110 && types[2]==111);
+    ++ref_calls; ref_rows+=rows;
+    if (ref_error) return ref_error;
+    for (unsigned i=0;i<rows*QG_H;++i) out[i]=2;
+    return 0;
 }
 int qx_dsp_staged_expert(qx_dsp_context *ctx,unsigned rows,const uint16_t *input,
                          const uint8_t *weights,const uint32_t types[3],float *out,qx_expert_dma_counts *counts) {
@@ -237,6 +246,52 @@ static void check_expert_widths(void) {
     assert(slab_expert_width(33,0,mixed)==32 && slab_expert_width(33,QG_EXPERTS,q2k)==32);
 }
 
+static void check_ref_resume(int fail) {
+    graph *g=calloc(1,sizeof(*g));
+    void *state=g;
+    g->limit=QG_CONTEXT; g->last=39; g->epoch=7; g->ticket=9;
+    g->plan=calloc(1,sizeof(*g->plan)); g->plan_count=1;
+    g->plan[0].op=QG_COMPACT_EXPERT;
+    g->batch=calloc(1,sizeof(*g->batch));
+    uint64_t allocated;
+    assert(!slab_open(g,&(qg_request){.rows=263},&allocated));
+    prefill_slab *s=g->slab;
+    s->cursor=s->count; s->stage=SLAB_GROUPED;
+    s->counts[0]=s->counts[QG_EXPERTS]=s->count;
+    for (unsigned i=0;i<s->count;++i) {
+        s->members[i]=i*QG_TOP;
+        slab_at(s,i)->route[0]=0.5f;
+    }
+    g->running=QG_SLAB_START;
+    g->wait=(qg_reply){.kind=QG_NEED_EXPERTS,.ticket=9,.count=1,.value={qg_expert_key(0,0)}};
+    resume_packet packet={.request={.layer=7,.rows=263,.id=9,.src=QG_NEED_EXPERTS,.cols=263}};
+    qg_expert_ref r={.spec={.key=qg_expert_key(0,0),.kind=QG_BANK_EXPERT,.type={110,110,111}},
+                     .fd=7,.extent=REF_RECORD+4096,.offset=4096,.length=REF_RECORD};
+    size_t bytes=sizeof(packet.request)+sizeof(packet.generation)+sizeof(r);
+    qg_slab_reply reply;
+    ref_rows=ref_calls=0;
+    memcpy(packet.ple,&r,sizeof(r));
+    assert(qx_dsp_graph_command(NULL,&state,QG_SLAB_RESUME,&packet,bytes-1,&reply,sizeof(reply))==-1);
+    packet.generation=1;
+    assert(qx_dsp_graph_command(NULL,&state,QG_SLAB_RESUME,&packet,bytes,&reply,sizeof(reply))==-1);
+    packet.generation=0;
+    assert(!ref_calls && !g->poisoned && !g->batch->filled);
+    ref_error=fail?-7:0;
+    int rc=qx_dsp_graph_command(NULL,&state,QG_SLAB_RESUME,&packet,bytes,&reply,sizeof(reply));
+    assert(ref_calls==1 && ref_rows==256 && g->batch->stage_remaining==1);
+    if (fail) {
+        assert(rc==-7 && g->poisoned && !s->expert_offset);
+    } else {
+        assert(!rc && reply.step.kind==QG_YIELD && !reply.generation && s->expert_offset==256);
+        packet.request.id=reply.step.ticket; packet.request.src=QG_YIELD;
+        assert(!resume(&state,&packet,0,&reply));
+        assert(ref_calls==2 && ref_rows==263 && !g->batch->stage_remaining && s->expert==QG_EXPERTS);
+        assert(slab_at(s,0)->result[0]==1 && slab_at(s,262)->result[QG_H-1]==1);
+    }
+    ref_error=0;
+    assert(!qx_dsp_graph_close(g));
+}
+
 static void check_large_group(int low_memory) {
     graph *g=calloc(1,sizeof(*g));
     g->limit=QG_CONTEXT; g->last=39;
@@ -374,6 +429,8 @@ int main(void) {
     check_full_slab();
     check_partial_ple();
     check_expert_widths();
+    check_ref_resume(0);
+    check_ref_resume(1);
     check_large_group(0);
     check_large_group(1);
     check_yield_with_lease(0);
