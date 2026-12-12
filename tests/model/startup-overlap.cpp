@@ -52,7 +52,7 @@ void run_startup(Prompt prompt_input,Open open_result,const char *expected,unsig
     char *args[]={pack,vocab,context,chunk,cap,prompt};
     try {
         generate(args,fixed);
-        assert(slabs==(tokens+QG_SLAB_MAX-1)/QG_SLAB_MAX && slab_tokens==tokens);
+        assert(slabs==1 && slab_tokens==tokens);
         assert(targets==(fixed?3u:0u));
         assert(!expected);
     } catch (const std::runtime_error &error) {

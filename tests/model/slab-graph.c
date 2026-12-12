@@ -2,7 +2,15 @@
 #include <stdint.h>
 static uint64_t fake_clock(void);
 #define QG_CLOCK_US() fake_clock()
+#include <stdlib.h>
+static unsigned slab_allocations_left;
+static void *fixture_calloc(size_t count,size_t bytes) {
+    if (slab_allocations_left && !--slab_allocations_left) return NULL;
+    return calloc(count,bytes);
+}
+#define calloc fixture_calloc
 #include "../../model/graph_dsp.c"
+#undef calloc
 #include <assert.h>
 #include <stdio.h>
 
@@ -294,7 +302,43 @@ static void check_dense_head(void) {
     }
 }
 
+static void check_full_slab(void) {
+    graph *g=calloc(1,sizeof(*g));
+    assert(g);
+    g->limit=QG_CONTEXT;
+    g->last=39;
+    qg_request p={.rows=QG_CONTEXT+1};
+    uint64_t bytes=99;
+    assert(slab_open(g,&p,&bytes)==-1 && !g->slab && !g->active);
+    p.rows=QG_CONTEXT;
+    /* Exhaust the optional larger grant after two allocated pages. The
+       second attempt should be able to start from exactly the same state. */
+    slab_allocations_left=4;
+    assert(!slab_open(g,&p,&bytes) && !bytes && !g->slab && !g->active && !g->pos);
+    p.rows=2048;
+    slab_allocations_left=3;
+    assert(slab_open(g,&p,&bytes)==-2 && !g->slab && !g->active && !g->pos);
+    p.rows=QG_CONTEXT;
+    assert(!slab_open(g,&p,&bytes) && bytes>=QG_CONTEXT*sizeof(slab_row));
+    prefill_slab *s=g->slab;
+    s->cursor=s->count;
+    s->stage=SLAB_PANELS;
+    for (unsigned r=0;r<QG_CONTEXT;++r) {
+        slab_row *row=slab_at(s,r);
+        for (unsigned k=0;k<QG_TOP;++k) {
+            row->expert[k]=k;
+            ++s->counts[k];
+        }
+    }
+    assert(!slab_groups(s,NULL));
+    assert(s->counts[QG_EXPERTS]==QG_CONTEXT && s->counts[0]==QG_CONTEXT);
+    assert(s->members[QG_CONTEXT*QG_TOP-1]==QG_CONTEXT*QG_TOP-1);
+    assert(!qx_dsp_graph_close(g));
+    puts("PASS full context, final route and allocation retry boundary");
+}
+
 int main(void) {
+    check_full_slab();
     check_partial_ple();
     check_expert_widths();
     check_yield_with_lease(0);
