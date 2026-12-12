@@ -1,16 +1,17 @@
+_Static_assert(QG_SLAB_MAX*QG_TOP-1<=UINT16_MAX,"slab member index overflow");
 static slab_row *slab_at(prefill_slab *s,unsigned row) { return s->pages[row/QG_CHUNK]+row%QG_CHUNK; }
 
 static int slab_open(graph *g,const qg_request *p,uint64_t *allocated) {
     if ((g->mtp && (g->mtp->verifying || g->mtp->marked)) || g->active || g->slab || g->first || g->last!=39 || p->start!=g->pos ||
         !p->rows || p->rows>QG_SLAB_MAX || p->rows>g->limit-g->pos) return -1;
     prefill_slab *s=calloc(1,sizeof(*s));
-    if (!s) return -2;
+    if (!s) goto no_memory;
     s->count=p->rows; s->base=g->pos; s->bytes=sizeof(*s);
     memcpy(s->previous,g->previous,sizeof(s->previous));
     for (unsigned offset=0;offset<s->count;offset+=QG_CHUNK) {
         unsigned n=s->count-offset<QG_CHUNK?s->count-offset:QG_CHUNK;
         s->pages[offset/QG_CHUNK]=calloc(n,sizeof(slab_row));
-        if (!s->pages[offset/QG_CHUNK]) { free_slab(s); return -2; }
+        if (!s->pages[offset/QG_CHUNK]) goto no_memory;
         s->bytes+=(uint64_t)n*sizeof(slab_row);
     }
 #ifdef QG_GDN_CHUNK
@@ -25,6 +26,11 @@ static int slab_open(graph *g,const qg_request *p,uint64_t *allocated) {
     }
 #endif
     g->slab=s; g->active=1; g->logit_rows=0; *allocated=s->bytes; record_peak(g,0); return 0;
+no_memory:
+    free_slab(s);
+    if (p->rows<=QG_SLAB_FALLBACK) return -2;
+    *allocated=0;
+    return 0;
 }
 static void slab_position(graph *g,unsigned offset) {
     prefill_slab *s=g->slab; g->pos=s->base+offset;

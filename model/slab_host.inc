@@ -87,11 +87,16 @@ static void drop_slab_replay(const slab_replay *replay) {
 #endif
 
 static int slab_run(qx_model *m,const uint32_t *ids,unsigned count,unsigned panel,uint32_t *next,
-                    slab_replay *replay) {
+                    slab_replay *replay,int *split) {
     TRY(prepare_fixed(m));
     TRY(publish_plan(m));
     uint64_t allocated=0;
     TRY(rpc(m,QG_SLAB_OPEN,(qg_request){.rows=count,.start=m->position},0,&allocated,sizeof(allocated)));
+    if (!allocated) {
+        if (count<=QG_SLAB_FALLBACK) return -1;
+        *split=1;
+        return 0;
+    }
     for (unsigned off=0;off<count;off+=panel) {
         unsigned n=count-off<panel?count-off:panel;
         TRY(compact_embeddings(m,ids+off,n));
@@ -265,10 +270,16 @@ int qx_model_prefill_slab(qx_model *m,const uint32_t *ids,unsigned count,unsigne
             (replay.first<=QG_EXPERTS-QX_PACK_RUN_MAX || replay.first==QG_EXPERTS)) experiment=&replay;
     }
 #endif
-    int rc=slab_run(m,ids,count,panel,next,experiment);
+    int split=0;
+    int rc=slab_run(m,ids,count,panel,next,experiment,&split);
 #ifdef QX_PREFILL_PROFILE
     if (experiment) drop_slab_replay(experiment);
 #endif
+    if (!rc && split) {
+        /* No rows were consumed. Only the last sub-slab needs logits. */
+        TRY(qx_model_prefill_slab(m,ids,QG_SLAB_FALLBACK,panel,NULL,NULL));
+        return qx_model_prefill_slab(m,ids+QG_SLAB_FALLBACK,count-QG_SLAB_FALLBACK,panel,NULL,next);
+    }
     if (rc) m->failed=1;
     else {
         if (m->mtp) memcpy(m->mtp_ids+m->position,ids,count*4);

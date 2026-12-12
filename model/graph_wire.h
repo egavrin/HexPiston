@@ -5,7 +5,7 @@
 #include "qx_dense_layout.h"
 
 enum { QG_H = 2048, QG_X = 8192, QG_VOCAB = 248320, QG_CONTEXT = 4096,
-       QG_CHUNK = 32, QG_SLAB_MAX=2048, QG_EXPERTS = 256, QG_TOP = 8, QG_EOS = 248044 };
+       QG_CHUNK = 32, QG_SLAB_MAX=QG_CONTEXT, QG_SLAB_FALLBACK=2048, QG_EXPERTS = 256, QG_TOP = 8, QG_EOS = 248044 };
 enum { QG_ROUTER_VALUES=(QG_EXPERTS+1)*QG_H };
 /* Inline QG_ROUTER selects the weight format in qg_request.dst. */
 enum { QG_ROUTER_FP32=0, QG_ROUTER_BF16=1 };
@@ -103,7 +103,9 @@ typedef struct {
 typedef struct {
     uint32_t kind, ticket, count, pc, value[16];
 } qg_reply;
-/* Start supplies the plan epoch, slab base, extent, and a head flag.
+/* QG_SLAB_OPEN returns the allocated bytes. A zero on success requests a
+   retry with QG_SLAB_FALLBACK rows and leaves the graph untouched.
+   Start supplies the plan epoch, slab base, extent, and a head flag.
    Resume also supplies kind in src, slab layer in dst, cursor in cols, ticket
    in id, PC in flag, and a uint64_t lease generation before any PLE bytes.
    An expert wait can include keys for the next selected group in this layer.

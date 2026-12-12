@@ -41,7 +41,8 @@ int qx_model_forward(qx_model *model, const uint32_t *ids, unsigned count,
                      const float *hyper_input, float *hyper_output, float *last_logits);
 /* Select the finite maximum logit on the cDSP. trace_logits must be NULL. */
 int qx_model_predict(qx_model *model,const uint32_t *ids,unsigned count,float *trace_logits,uint32_t *next);
-/* Process up to 2048 tokens in layer order. Panel must be 32. Logits must be NULL.
+/* Process up to 4096 tokens in layer order, using smaller slabs under memory pressure.
+   Panel must be 32. Logits must be NULL.
    With next==NULL, advance all caches and omit the head. Otherwise return the final greedy token. */
 int qx_model_prefill_slab(qx_model *model,const uint32_t *ids,unsigned count,unsigned panel,float *logits,uint32_t *next);
 qx_model_stats qx_model_get_stats(const qx_model *model);
