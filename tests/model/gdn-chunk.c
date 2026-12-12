@@ -4,6 +4,7 @@
 #include <stdio.h>
 #include <string.h>
 #include "qx_dsp.h"
+#include "compact_workers.h"
 
 struct qx_dsp_context {
     unsigned vtcm_bytes;
@@ -297,6 +298,43 @@ static void check_schedule(unsigned rows,unsigned vtcm,unsigned expect_hmx,unsig
 
 enum { QSA_LAYER=3, QSA_KEY=256, QSA_ROUTER_KEY=512, QSA_PC=1, QSA_SUFFIX_PC, QSA_ROUTER_PC };
 
+/* Force out-of-order query preparation and exercise the last scratch slot. */
+static unsigned parallel_panels;
+void qx_workers_run(qx_dsp_context *ctx,qx_worker_job job,void *arg) {
+    assert(ctx);
+    ++parallel_panels;
+    for (unsigned i=QX_WORKER_MAX;i;--i) job(arg,i-1,QX_WORKER_MAX);
+}
+static void check_index_projection(void) {
+    /* The fixture projection returns -7 on use. The first indexed query
+       needs 513 complete groups. No later row may consume an omitted key. */
+    graph *g=calloc(1,sizeof(*g));
+    assert(g);
+    g->limit=QG_CONTEXT; g->count=1; g->pos=2050;
+    assert(prepare_rows(g,QG_CHUNK)==0);
+    memset(g->rows,0,QG_CHUNK*sizeof(*g->rows));
+    qg_request q={.src=MIXED,.dst=INDEX_Q,.rows=512,.cols=QG_H};
+    uint8_t raw=0;
+    size_t bytes=q.rows*qx_dsp_row_bytes(8,QG_H);
+    g->running=QG_DECODE_START;
+    assert(matrix(NULL,g,&q,&raw,bytes,8,NULL,0,NULL)==0);
+    assert(matrix(NULL,g,&q,&raw,bytes-1,8,NULL,0,NULL)==-1);
+    q.dst=KEY;
+    assert(matrix(NULL,g,&q,&raw,bytes,8,NULL,0,NULL)==-7);
+    q.dst=INDEX_Q;
+    ++g->pos;
+    assert(matrix(NULL,g,&q,&raw,bytes,8,NULL,0,NULL)==-7);
+    g->slab=calloc(1,sizeof(*g->slab)); assert(g->slab);
+    g->running=QG_SLAB_START; g->count=QG_CHUNK; g->pos=1987;
+    g->slab->pair=SLAB_PAIR_PREFIX;
+    assert(matrix(NULL,g,&q,&raw,bytes,8,NULL,0,NULL)==0);
+    ++g->pos;
+    assert(matrix(NULL,g,&q,&raw,bytes,8,NULL,0,NULL)==-7);
+    g->running=0;
+    assert(qx_dsp_graph_close(g)==0);
+    puts("PASS INDEX_Q skipped only before group 513, including paired panels");
+}
+
 static void seed_qsa_rows(token_row *rows,unsigned count) {
     for (unsigned j=0;j<count;++j) {
         token_row *r=rows+j;
@@ -421,9 +459,10 @@ static graph *qsa_schedule(unsigned base,unsigned rows,int single,float *core) {
 static void check_qsa_schedule(unsigned base,unsigned rows) {
     size_t bytes=(size_t)rows*4096*sizeof(float);
     float *a=malloc(bytes),*b=malloc(bytes); assert(a && b);
-    declined=0;
+    declined=0; parallel_panels=0;
     graph *paired=qsa_schedule(base,rows,0,a),*single=qsa_schedule(base,rows,1,b);
     assert(declined==rows/QG_CHUNK+(rows%QG_CHUNK>=4));
+    assert(parallel_panels==declined);
     const attention_cache *p=paired->attn+QSA_LAYER,*s=single->attn+QSA_LAYER;
     assert(!memcmp(a,b,bytes) && !memcmp(p->tail,s->tail,sizeof(p->tail)));
     assert(!memcmp(p->kv,s->kv,(base+rows)*1024*sizeof(*p->kv)));
@@ -520,6 +559,7 @@ int main(void) {
     check_schedule(64,QX_GDN_HMX_WORKSPACE,0,1,0);
     check_schedule(64,QX_GDN_HMX_WORKSPACE,0,2,0);
     check_schedule(64,QX_GDN_HMX_WORKSPACE,1,0,1);
+    check_index_projection();
     check_qsa_schedule(2019,66);
     check_qsa_schedule(3,34);
     check_qsa_schedule(3,7);
