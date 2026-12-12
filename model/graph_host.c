@@ -38,6 +38,9 @@ struct qx_model {
     int failed, recording;
     unsigned plan_count, epoch, mtp, draft_pos, verifying;
     unsigned mtp_target_only_at;
+    const qx_df_pack *df;
+    qx_hmx_bank *df_windows[QX_DF_SECTIONS];
+    unsigned df_pos,df_disabled;
     unsigned fixed_prepared;
     fixed_catalog *catalog;
     qx_hmx_bank *windows[QG_WINDOWS], *route_stage;
@@ -493,7 +496,14 @@ static int mixer(qx_model *m,const char *kind,int final) {
     TRY(projection(m,down,global,NORMAL,DOWN,final ? 256 : 260,QG_X));
     TRY(rpc(m,QG_HC_DOWN,(qg_request){0},0,NULL,0));
     TRY(projection(m,up,global,DOWN,MIX_UP,QG_X,256));
-    return rpc(m,QG_HC_MIX,(qg_request){0},0,NULL,0);
+    /* The checkpoint names outputs 19,23,...,35. Capture the next layer's
+       2048-wide attention input after mixing its four residual streams. */
+    qg_request mix={0};
+    if (m->df && m->layer>=20 && m->layer<=36 && !(m->layer%4) && !strcmp(kind,"hc_attn")) {
+        mix.layer=m->layer;
+        mix.flag=1+(m->layer-20)/4;
+    }
+    return rpc(m,QG_HC_MIX,mix,0,NULL,0);
 }
 static int linear_attention(qx_model *m) {
     static const part weights[]={ {"ssm_conv1d.weight",8192,4},{"ssm_a",1,32},{"ssm_dt.bias",1,32},{"ssm_norm.weight",1,128} };
@@ -598,6 +608,10 @@ int qx_model_close(qx_model *m) {
     if (!rc) rc=closed;
     for (unsigned i=0;i<QG_WINDOWS;++i) {
         closed=qx_hmx_bank_close(&m->windows[i]);
+        if (!rc) rc=closed;
+    }
+    for (unsigned i=0;i<QX_DF_SECTIONS;++i) {
+        closed=qx_hmx_bank_close(&m->df_windows[i]);
         if (!rc) rc=closed;
     }
     /* A caller retries a failed close with the same model. */
@@ -723,6 +737,8 @@ int qx_model_predict(qx_model *m,const uint32_t *ids,unsigned count,float *trace
 }
 
 
+static int df_project_committed(qx_model *m);
 #include "slab_host.inc"
 
 #include "mtp_host.inc"
+#include "dflash_host.inc"

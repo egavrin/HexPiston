@@ -39,6 +39,7 @@ static int df_window(qx_dsp_context *ctx,graph *g,unsigned i,const uint8_t *data
 static int df_capture(graph *g,unsigned layer,unsigned tap) {
     df_session *df=g->df;
     if (!df || df->windows!=QX_DF_SECTIONS || tap>=QX_DF_LAYERS || layer!=20+4*tap) return -1;
+    if (df->disabled) return 0;
     unsigned first=g->pos;
     /* Non-positional operations of the second panel normally share the
        first panel's cursor. The tap, like KV, needs its absolute position. */
@@ -117,7 +118,7 @@ static int df_draft(qx_dsp_context *ctx,graph *g,unsigned m,const uint8_t *embed
         const qg_request *p=&ins->p;
         if (ins->op!=QG_COMPACT_MATRIX || !p->flag) continue;
         unsigned slot=resident_slot(g,p->layer,p->id);
-        if (slot==QG_BANKS) return 0;
+        if (slot==QG_BANKS) { g->df->disabled=1; return 0; }
         const compact_bank *b=g->bank+slot;
         if (b->spec.kind!=QG_BANK_HEAD || b->spec.cols!=QG_H || b->spec.rows!=p->rows ||
             !p->rows || p->rows>QG_HEAD_ROWS || (b->head.version && b->head.first_row!=p->start)) return -1;

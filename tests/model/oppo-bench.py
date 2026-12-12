@@ -48,6 +48,7 @@ def main():
     ap.add_argument("--transport", required=True, type=int)
     ap.add_argument("--remote", required=True, help="directory containing the matching executable, skel and tokenizer")
     ap.add_argument("--pack", required=True)
+    ap.add_argument("--draft", help="optional remote QXDFL2 v1 pack")
     ap.add_argument("--prompt", required=True, type=Path, help="raw UTF-8 file, including any trailing newline")
     ap.add_argument("--count", type=int, default=33, help="total predictions, including the one from prefill")
     ap.add_argument("--out", required=True, type=Path)
@@ -60,7 +61,8 @@ def main():
         sys.exit(f"expected the OPPO CPH2765 / SM8850, found {model}")
     prompt = args.prompt.read_bytes()
     cwd = shlex.quote(args.remote)
-    command = (f"cd {cwd} && export ADSP_LIBRARY_PATH=$PWD && exec " +
+    draft = f"export QX_DFLASH_PACK={shlex.quote(args.draft)} && " if args.draft else ""
+    command = (f"cd {cwd} && export ADSP_LIBRARY_PATH=$PWD && {draft}exec " +
                shlex.join(["./qx-run", "benchmark", args.pack, "tiktoken.model",
                            "4096", "32", str(args.count), prompt.decode("utf-8")]))
     args.out.mkdir(parents=True, exist_ok=False)
@@ -75,6 +77,8 @@ def main():
                   pack_info=run(*adb, "shell", "stat -c %s " + shlex.quote(args.pack) +
                                 " && head -c 120 " + shlex.quote(args.pack) + " | sha256sum"),
                   started_utc=time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()))
+    if args.draft:
+        result["draft_sha256"] = run(*adb, "shell", "sha256sum " + shlex.quote(args.draft))
     report = args.out / "result.json"
     report.write_text(json.dumps(result, indent=2) + "\n")
     start = time.monotonic()
@@ -85,7 +89,16 @@ def main():
     try:
         if p.returncode:
             sys.exit(f"qx-run failed ({p.returncode}), see {args.out}/stderr.log")
-        result.update(capture((args.out / "stderr.log").read_text(), args.count))
+        log = (args.out / "stderr.log").read_text()
+        result.update(capture(log, args.count))
+        if args.draft:
+            rounds = re.findall(r"^dflash_round .*?proposed=(\d+) verified=(\d+) accepted_draft=(\d+) emitted=(\d+)", log, re.M)
+            result["draft_rounds"] = len(rounds)
+            result["draft_proposals"] = sum(int(a) for a, _, _, _ in rounds)
+            result["draft_accepted"] = sum(int(c) for _, _, c, _ in rounds)
+            result["draft_declined"] = "dflash_unavailable" in log
+            if args.count > 2 and (not rounds or result["draft_declined"]):
+                sys.exit("draft was requested but unavailable")
         if args.golden:
             expected = json.loads(args.golden.read_text())
             result["matches_golden"] = all(result[k] == expected[k] for k in ("prompt_ids", "output_ids"))

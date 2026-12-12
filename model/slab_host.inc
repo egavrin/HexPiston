@@ -290,6 +290,9 @@ int qx_model_prefill_slab(qx_model *m,const uint32_t *ids,unsigned count,unsigne
     else {
         if (m->mtp) memcpy(m->mtp_ids+m->position,ids,count*4);
         m->position+=count;
+        /* The first prediction includes the complete draft context cost.
+           Verification rounds subsequently project only newly accepted rows. */
+        if (m->df && !m->df_disabled && (rc=df_project_committed(m))) m->failed=1;
     }
     return rc;
 }

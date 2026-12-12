@@ -1,5 +1,5 @@
 int qx_model_mtp_enable(qx_model *m) {
-    if (!m || m->failed || m->mtp || m->position) return -1;
+    if (!m || m->failed || m->mtp || m->df || m->position) return -1;
     int rc=rpc(m,QG_MTP_ENABLE,(qg_request){0},0,NULL,0);
     if (rc) m->failed=1; else m->mtp=1;
     return rc;

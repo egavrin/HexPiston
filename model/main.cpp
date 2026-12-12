@@ -57,6 +57,7 @@ struct Phase {
 };
 struct Session {
     qx_pack *pack=nullptr;
+    qx_df_pack *draft=nullptr;
     qx_weights *trunk=nullptr;
     qx_hmx *hmx=nullptr;
     qx_model *model=nullptr;
@@ -264,6 +265,7 @@ struct Session {
         model=nullptr;
         closed=true;
         int hrc=close_session(&hmx);
+        qx_df_close(draft);draft=nullptr;
         qx_pack_close(pack);
         pack=nullptr;trunk=nullptr;
         return rc ? rc : hrc;
@@ -377,6 +379,12 @@ void generate(char **args,bool fixed_count) {
     if (transport_error) std::rethrow_exception(transport_error);
     auto graph_start=Clock::now();
     s.open_graph(context,0,39);
+    if (const char *path=std::getenv("QX_DFLASH_PACK"); path && *path) {
+        char error[256]={};
+        if (qx_df_open(path,&s.draft,error,sizeof(error))) throw std::runtime_error(error);
+        check(qx_model_dflash_enable(s.model,s.draft),"install DFlash2 weights");
+        std::fprintf(stderr,"draft=dflash2_q8 max_verify_rows=%u\\n",(unsigned)QX_DF_VERIFY);
+    }
     std::fprintf(stderr,"model_open_s=%.6f startup_s=%.6f\n",transport_s+seconds(graph_start),seconds(start));
     /* The shipping MTP policy always selects one target row. Do not upload
        block 40 or retain a full FP32 anchor per position for unused drafts. */
@@ -407,17 +415,28 @@ void generate(char **args,bool fixed_count) {
     qx_model_set_prefill_profile(s.model,nullptr);
     if (capture_path) write_prefill_capture(s.model,capture_path,capture_layer);
 #endif
-    for (unsigned j=0; j<cap; ++j) {
-        std::fprintf(stderr,"generated[%u]=%u elapsed_s=%.6f\n",j,next,seconds(start));
-        if (qx_tokenizer_is_eos(next)) {
-            if (!fixed_count) break;
-        } else emit_token(tok.get(),next);
-        if (j+1<cap) {
-            auto decode=s.begin_phase();
-            uint32_t anchor=next;
-            check(qx_model_predict(s.model,&anchor,1,nullptr,&next),"target decode");
-            s.phase("verified_decode",j+1,decode);
+    uint32_t predictions[QX_DF_VERIFY]={next};
+    unsigned emitted=1,total=0;
+    for (;;) {
+        bool stop=false;
+        for (unsigned j=0;j<emitted;++j) {
+            next=predictions[j];
+            std::fprintf(stderr,"generated[%u]=%u elapsed_s=%.6f\\n",total++,next,seconds(start));
+            if (qx_tokenizer_is_eos(next)) {
+                if (!fixed_count) { stop=true;break; }
+            } else emit_token(tok.get(),next);
         }
+        if (stop || total==cap) break;
+        auto decode=s.begin_phase();
+        if (s.draft) {
+            check(qx_model_dflash_step(s.model,next,cap-total,!fixed_count,predictions,&emitted),"DFlash2 verification");
+            if (!emitted || emitted>QX_DF_VERIFY || emitted>cap-total)
+                throw std::runtime_error("invalid verified token count");
+        } else {
+            check(qx_model_predict(s.model,&next,1,nullptr,predictions),"target decode");
+            emitted=1;
+        }
+        s.phase("verified_decode",total,decode);
     }
     s.report(); check(s.close(),"close");
 }

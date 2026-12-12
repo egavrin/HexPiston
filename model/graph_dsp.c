@@ -125,7 +125,7 @@ typedef struct {
 typedef struct {
     qx_df_state state;
     qx_bank_lease lease[QX_DF_SECTIONS];
-    unsigned windows,pages;
+    unsigned windows,pages,disabled;
     uint16_t *tap[QX_DF_LAYERS][QG_CONTEXT/QG_CHUNK];
     uint32_t valid[QX_DF_LAYERS][QG_CONTEXT/QG_CHUNK];
 } df_session;
