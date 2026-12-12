@@ -1,0 +1,99 @@
+/* Full resident driver, scripted device. A draft can never commit its
+   mismatching suffix, and the clock and state advance only by verified IDs. */
+#define qx_weights_raw target_embedding_read
+#define main decode_calls_main
+#include "../model/decode-calls.c"
+#undef main
+#undef qx_weights_raw
+
+static unsigned width,expected_used,commit_count,rewind_count,replay_count,primed,rounds;
+static int prefix,eos,inject_error,decline;
+static uint32_t input[8],answer[8];
+static const qx_tensor embedding={.type=8,.dims={QG_H,QG_VOCAB},.rank=2,.row_bytes=2176};
+int target_embedding_read(const qx_weights *file,const qx_tensor *tensor,uint64_t off,void *out,size_t size) {
+    assert(!file && tensor==&embedding && size==2176 && !(off%2176));
+    memset(out,0,size);return 0;
+}
+int qx_df_select(const qx_df_pack *pack,uint32_t anchor,const qx_df_candidates *rows,unsigned n,uint32_t *path) {
+    assert(pack && anchor==input[0] && n+1==width);
+    for (unsigned j=0;j<n;++j) { assert(rows[j].ids[0]==input[j+1]);path[j]=rows[j].ids[0]; }
+    return 0;
+}
+static int step(uint32_t op,const void *in,size_t ni,void *out,size_t no) {
+    const qg_request *p=in;
+    const uint32_t *data=(const uint32_t *)(p+1);
+    size_t bytes=ni-sizeof(*p);
+    if (op==QG_DF_PROJECT) {
+        assert(!bytes && !no && p->start==primed && p->rows && p->rows<=256);
+        primed+=p->rows;
+        assert(primed<=current->position);
+        return 0;
+    }
+    if (op==QG_DF_DRAFT) {
+        assert(p->start==current->position && primed==p->start && p->rows==width);
+        assert(no==sizeof(qg_df_reply) && bytes==2*QG_EMBED_BYTES);
+        qg_df_reply *reply=out;memset(reply,0,sizeof(*reply));
+        if (!decline) {
+            reply->count=width-1;
+            for (unsigned i=0;i<width-1;++i) reply->row[i].ids[0]=input[i+1];
+        }
+        ++rounds;return 0;
+    }
+    if (op==QG_VERIFY_MARK) { assert(p->rows==width && !no && !bytes);return 0; }
+    if (op==QG_DECODE_START || op==QG_VERIFY_START || op==QG_REPLAY_START) {
+        assert(p->start==current->position && p->layer==1 && no==sizeof(qg_reply));
+        unsigned rows=op==QG_DECODE_START?1:op==QG_REPLAY_START?expected_used:width;
+        if (op==QG_DECODE_START) { assert(!bytes && p->id==input[0]); }
+        else {
+            assert(p->rows==rows && bytes==rows*(4+QG_EMBED_BYTES));
+            assert(!memcmp(data,input,rows*4));
+        }
+        if (inject_error) return -41;
+        qg_reply *r=out;
+        *r=(qg_reply){.kind=QG_DONE,.count=op==QG_REPLAY_START?0:rows};
+        if (op==QG_REPLAY_START) ++replay_count;
+        memcpy(r->value,answer,4*r->count);
+        r->value[r->count+2*QG_TIME_COUNT]=40*9;
+        if (prefix) r->value[QG_VERIFY_CAPABILITIES]=QG_VERIFY_CAN_COMMIT_PREFIX;
+        return 0;
+    }
+    assert(!bytes && !no);
+    if (op==QG_VERIFY_COMMIT) { assert(expected_used==width); ++commit_count; }
+    else if (op==QG_VERIFY_PREFIX_COMMIT) {
+        assert(prefix && expected_used<width && p->rows==expected_used && p->start==current->position);
+        ++commit_count;
+    } else { assert(op==QG_VERIFY_REWIND && !prefix);++rewind_count; }
+    return 0;
+}
+static void check(unsigned n,unsigned accepted,unsigned remaining,unsigned position) {
+    width=n; expected_used=accepted;
+    commit_count=rewind_count=replay_count=rounds=primed=0;
+    qx_model *m=open_model();
+    m->context=QG_CONTEXT;m->position=position;m->df=(void *)m;m->embedding=&embedding;
+    for (unsigned i=0;i<8;++i) { input[i]=100+i;answer[i]=101+i; }
+    answer[accepted-1]=eos?QG_EOS:701;
+    if (eos) input[accepted]=QG_EOS;
+    unsigned got=0;uint32_t result[QX_DF_VERIFY]={0};
+    int rc=qx_model_dflash_step(m,input[0],remaining,eos,result,&got);
+    if (inject_error) assert(rc && m->failed && !got && m->position==position);
+    else {
+        assert(!rc && got==accepted && !memcmp(answer,result,4*got));
+        assert(m->position==position+accepted);
+        assert(rounds==(n>1));
+        assert(commit_count==(n>1 && !decline && (accepted==n || prefix)));
+        assert(rewind_count==(n>1 && !decline && accepted<n && !prefix));
+        assert(replay_count==rewind_count);
+    }
+    close_model(m);
+}
+int main(void) {
+    command_script=step;
+    for (prefix=0;prefix<=1;++prefix)
+        for (unsigned width=2;width<=QX_DF_VERIFY;++width)
+            for (unsigned used=1;used<=width;++used) check(width,used,width,617);
+    prefix=1;eos=1;check(6,2,9,10);eos=0;
+    check(1,1,1,500); check(2,1,20,4094); check(1,1,20,4095);
+    decline=1;check(6,1,22,15);decline=0;
+    inject_error=1;check(6,3,6,57);
+    puts("PASS strict target verification: all prefixes, replay, EOS, budgets, missing head, failed target");
+}

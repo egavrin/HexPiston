@@ -13,6 +13,7 @@
 
 struct qx_weights {};
 struct qx_pack {};
+struct qx_df_pack {};
 struct qx_hmx {};
 struct qx_model {};
 struct qx_tokenizer {};
@@ -31,7 +32,8 @@ qx_pack device_pack;
 qx_hmx transport;
 qx_model graph;
 qx_tokenizer tokenizer;
-unsigned prompt_tokens,slab_tokens,slabs,targets;
+unsigned prompt_tokens,slab_tokens,slabs,targets,draft_steps,draft_enabled,draft_closed;
+qx_df_pack draft_pack;
 
 void meet_tokenizer() {
     assert(std::this_thread::get_id()==main_thread);
@@ -43,7 +45,7 @@ void meet_tokenizer() {
 
 void run_startup(Prompt prompt_input,Open open_result,const char *expected,unsigned tokens=1,bool fixed=false) {
     prompt_tokens=tokens;
-    slab_tokens=slabs=targets=0;
+    slab_tokens=slabs=targets=draft_steps=draft_enabled=draft_closed=0;
     open_entered=transport_entered=tokenizer_entered=encode_finished=graph_entered=transport_closed=false;
     prompt_case=prompt_input;
     open_case=open_result;
@@ -53,7 +55,10 @@ void run_startup(Prompt prompt_input,Open open_result,const char *expected,unsig
     try {
         generate(args,fixed);
         assert(slabs==1 && slab_tokens==tokens);
-        assert(targets==(fixed?3u:0u));
+        bool drafting=std::getenv("QX_DFLASH_PACK")!=nullptr;
+        assert(draft_enabled==drafting && draft_closed==drafting);
+        assert(targets==(fixed && !drafting?3u:0u));
+        assert(draft_steps==(fixed && drafting?1u:0u));
         assert(!expected);
     } catch (const std::runtime_error &error) {
         assert(expected && !std::strcmp(error.what(),expected));
@@ -144,6 +149,21 @@ int qx_model_predict(qx_model *,const uint32_t *ids,unsigned count,float *,uint3
     *next=1;
     return 0;
 }
+int qx_df_open(const char *path,qx_df_pack **out,char *,size_t) {
+    assert(!std::strcmp(path,"draft.qxdf")); *out=&draft_pack;return 0;
+}
+void qx_df_close(qx_df_pack *pack) { if (pack) { assert(pack==&draft_pack);++draft_closed; } }
+int qx_model_dflash_enable(qx_model *m,const qx_df_pack *pack) {
+    assert(m==&graph && pack==&draft_pack && !slabs);++draft_enabled;return 0;
+}
+int qx_model_dflash_step(qx_model *m,uint32_t anchor,unsigned remaining,int stop,
+                         uint32_t *ids,unsigned *emitted) {
+    assert(m==&graph && anchor==1 && remaining==3 && !stop && draft_enabled && !draft_closed);
+    ++draft_steps;
+    *emitted=3;
+    for (unsigned i=0;i<3;++i) ids[i]=1;
+    return 0;
+}
 int qx_model_mtp_enable(qx_model *) { std::abort(); }
 int qx_model_mtp_step(qx_model *,uint32_t,unsigned,unsigned,int,uint32_t[5],unsigned *) { std::abort(); }
 int qx_model_forward(qx_model *,const uint32_t *,unsigned,const float *,float *,float *) { std::abort(); }
@@ -162,9 +182,14 @@ int qx_model_dsp_memory(qx_model *,uint64_t *,uint64_t *) { return 0; }
 int qx_model_dsp_vtcm(qx_model *,uint64_t *) { return 0; }
 
 int main() {
+    unsetenv("QX_DFLASH_PACK");
     run_startup(Prompt::valid,Open::valid,nullptr);
     for (unsigned tokens:{1u,2u,6u,7u,31u,32u,33u,64u,2048u,2049u,4092u})
         run_startup(Prompt::valid,Open::valid,nullptr,tokens,true);
+    setenv("QX_DFLASH_PACK","draft.qxdf",1);
+    run_startup(Prompt::valid,Open::valid,nullptr,77,true);
+    run_startup(Prompt::valid,Open::valid,nullptr,1,false);
+    unsetenv("QX_DFLASH_PACK");
     const auto transport_error="cDSP session failed rc="+std::to_string(EIO);
     run_startup(Prompt::valid,Open::fastrpc_failure,transport_error.c_str());
     run_startup(Prompt::missing_tokenizer,Open::valid,"cannot open released tokenizer");

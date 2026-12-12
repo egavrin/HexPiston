@@ -48,7 +48,9 @@ static void expert_wait(qg_reply *r,unsigned flags) {
     for (unsigned i=0;i<MISSES;++i) r->value[i]=qg_expert_key(layer,10+i);
     r->value[QG_REPLY_READY]=flags?0:READY;
 }
+static int (*command_script)(uint32_t,const void *,size_t,void *,size_t);
 int qx_hmx_command(qx_hmx *hmx,uint32_t op,const void *in,size_t ni,void *out,size_t no) {
+    if (command_script) return command_script(op,in,ni,out,no);
     (void)hmx;
     qg_request p; memcpy(&p,in,sizeof(p));
     const uint8_t *data=(const uint8_t *)in+sizeof(p);
