@@ -2,8 +2,7 @@
    The first token overlaps READY with reads. A fully cached layer needs only RESUME.
    The slots stay pinned until the resume reply. A slot that changed meanwhile fails the token.
    Without cache slots, each layer publishes inline.
-   Run: clang -std=gnu11 -O2 -Iinclude -Ihx tests/model/decode-calls.c -lm -Wl,-undefined,dynamic_lookup -o decode-calls
-   (on Linux, use -Wl,--unresolved-symbols=ignore-all) && ./decode-calls */
+   Run with bash tests/model/decode-pipeline.sh. */
 #include "../../model/graph_host.c"
 #include <assert.h>
 
