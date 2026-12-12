@@ -1,5 +1,5 @@
 /* Count the RPC calls of one decode token without a FastRPC device. A scripted DSP gives each layer two routed misses.
-   Cache slot references go to the DSP in the resume: each layer takes READY and RESUME, and no PUBLISH or copy.
+   The first token overlaps READY with reads. A fully cached layer needs only RESUME.
    The slots stay pinned until the resume reply. A slot that changed meanwhile fails the token.
    Without cache slots, each layer publishes inline.
    Run: clang -std=gnu11 -O2 -Iinclude -Ihx tests/model/decode-calls.c -lm -Wl,-undefined,dynamic_lookup -o decode-calls
@@ -156,9 +156,18 @@ int main(void) {
     /* The second token hits every slot: no read, the same references, and all pins released. */
     uint64_t read=m->cache.read_bytes;
     total=token(m);
-    assert(total==1+2*LAYERS && m->cache.read_bytes==read && m->cache.hits==LAYERS*MISSES);
+    printf("warm calls per token: start=%u ready=%u resume=%u publish=%u total=%u\\n",
+           calls[START],calls[READY_CALL],calls[RESUME],calls[PUBLISH],total);
+    assert(!calls[READY_CALL] && total==1+LAYERS && m->cache.read_bytes==read && m->cache.hits==LAYERS*MISSES);
     for (unsigned l=0;l<LAYERS;++l)
         for (unsigned i=0;i<4;++i) assert(!((routed_slot *)(m->cache.arena[l]+i*8192))->pins);
+    /* Evict one expert of one layer. Its sibling slot still hits. Only this
+       layer has useful read work to overlap with a READY command. */
+    routed_slot *slot=routed_cache_find(&m->cache,7,10);
+    assert(slot && !slot->pins);
+    slot->valid=0;
+    total=token(m);
+    assert(calls[READY_CALL]==1 && total==2+LAYERS && m->cache.read_bytes==read+RECORD);
     close_model(m);
 
     /* A referenced slot that changes before the reply fails the token, and its pin is released. */
@@ -188,6 +197,6 @@ int main(void) {
     start_flags=QG_REPLY_STAGE_REFUSED;
     assert(resident_plan(m,QG_DECODE_START,&id,1,&next,NULL)==-1);
     close_model(m);
-    puts("PASS decode token sends pinned slot references in READY and RESUME per layer, stale slot fails, no slot publishes inline");
+    puts("PASS decode overlaps READY only with work, sends pinned references in RESUME, stale slot fails, no slot publishes inline");
     return 0;
 }

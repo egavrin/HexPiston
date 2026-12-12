@@ -187,6 +187,17 @@ int main(void) {
     assert(!memcmp(before,merged,sizeof(before)));
     close_graph(g);
 
+    /* A host cache hit has nothing to overlap with READY. Send references
+       immediately and let the resident plan run the other experts in order. */
+    g=open_graph();
+    qg_reply hot=g->wait;
+    assert(!command(g,QG_DECODE_RESUME,resume(&hot),NULL,0,&reply,sizeof(reply)));
+    assert(reply.kind==QG_NEED_EXPERTS && reply.value[QG_REPLY_READY]==QG_TOP);
+    assert(!command(g,QG_DECODE_RESUME,resume(&reply),&good,sizeof(good),&reply,sizeof(reply)));
+    finish_token(g,&reply,merged);
+    assert(!memcmp(before,merged,sizeof(before)));
+    close_graph(g);
+
     /* Without references, inline publishes complete the wait. */
     g=open_graph();
     reach_wait(g,&reply);
