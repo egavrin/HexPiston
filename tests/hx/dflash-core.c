@@ -3,11 +3,13 @@
 #define QX_SIM_HMX
 #include "standalone.inc"
 #include "../../model/dflash_core.h"
+/* The standalone default heap is smaller than the six model windows. */
+void *HEAP_SIZE=(void *)(384u<<20);
 
 static void *load(const char *name,unsigned bytes) {
     FILE *file=fopen(name,"rb");
     uint8_t *out=memalign(128,bytes+128);
-    if (!file || !out) { printf("cannot read %s (%u bytes)\n",name,bytes); fflush(stdout); abort(); }
+    if (!file || !out) { printf("cannot read %s (%u bytes, file=%p, allocation=%p)\n",name,bytes,(void *)file,out); fflush(stdout); abort(); }
     for (unsigned i=0;i<bytes;) {
         unsigned n=bytes-i>(1u<<20)?1u<<20:bytes-i;
         assert(fread(out+i,1,n,file)==n);
