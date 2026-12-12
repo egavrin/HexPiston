@@ -226,9 +226,42 @@ static void check_expert_widths(void) {
     assert(slab_expert_width(33,0,tiled)==32 && slab_expert_width(38,0,tiled)==32);
     assert(slab_expert_width(39,0,tiled)==39 && slab_expert_width(63,0,tiled)==63);
     assert(slab_expert_width(64,0,tiled)==64 && slab_expert_width(65,0,tiled)==64);
+    assert(slab_expert_width(70,0,tiled)==64 && slab_expert_width(71,0,tiled)==71);
+    assert(slab_expert_width(96,0,tiled)==96 && slab_expert_width(101,0,tiled)==96);
+    assert(slab_expert_width(128,0,tiled)==128 && slab_expert_width(255,0,tiled)==255);
+    assert(slab_expert_width(256,0,tiled)==256 && slab_expert_width(257,0,tiled)==256);
+    const uint32_t tiled_shared[]={108,108,108};
+    assert(slab_expert_width(4096,QG_EXPERTS,tiled_shared)==256);
     const uint32_t q2k[]={10,10,12},mixed[]={10,10,21};
     assert(slab_expert_width(33,0,q2k)==33 && slab_expert_width(63,0,q2k)==63 && slab_expert_width(64,0,q2k)==32);
     assert(slab_expert_width(33,0,mixed)==32 && slab_expert_width(33,QG_EXPERTS,q2k)==32);
+}
+
+static void check_large_group(int low_memory) {
+    graph *g=calloc(1,sizeof(*g));
+    g->limit=QG_CONTEXT; g->last=39;
+    uint64_t allocated;
+    assert(!slab_open(g,&(qg_request){.rows=319},&allocated));
+    prefill_slab *s=g->slab;
+    assert(s->wide && allocated>=319*sizeof(slab_row));
+    if (low_memory) { free(s->wide); s->wide=NULL; }
+    s->stage=SLAB_GROUPED; s->expert=3; s->counts[3]=s->count;
+    for (unsigned i=0;i<s->count;++i) {
+        s->members[i]=i*QG_TOP;
+        slab_at(s,i)->route[0]=(float)(i+1);
+    }
+    const uint32_t tiled[]={110,110,111};
+    const uint8_t weights=0;
+    run_expert=1;
+    unsigned first=low_memory?64:256;
+    assert(!slab_apply_expert(NULL,g,3,&weights,tiled,QG_CHUNK,1));
+    assert(s->expert_offset==first && s->expert==3);
+    assert(slab_at(s,first-1)->result[0]==first && !slab_at(s,first)->result[0]);
+    assert(!slab_apply_expert(NULL,g,3,&weights,tiled,QG_SLAB_MAX,1));
+    for (unsigned i=0;i<s->count;++i) for (unsigned d=0;d<QG_H;++d)
+        assert(slab_at(s,i)->result[d]==i+1);
+    run_expert=0;
+    assert(!qx_dsp_graph_close(g));
 }
 
 static void check_next_group_and_order(void) {
@@ -341,6 +374,8 @@ int main(void) {
     check_full_slab();
     check_partial_ple();
     check_expert_widths();
+    check_large_group(0);
+    check_large_group(1);
     check_yield_with_lease(0);
     check_yield_with_lease(1);
     check_next_group_and_order();

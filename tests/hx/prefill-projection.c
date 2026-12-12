@@ -72,12 +72,74 @@ static void projection(qx_dsp_context *ctx,unsigned base,unsigned m,unsigned n,u
     assert(qx_dsp_tiled_prefill(ctx,type,m,n,k,x,tiles+skew,actual)==0 && !pending);
     ctx->vtcm_bytes=grant;
     assert(qx_dsp_tiled_prefill(ctx,type,6,n,k,x,tiles+skew,actual)==0 && !pending);
-    assert(qx_dsp_tiled_prefill(ctx,type,65,n,k,x,tiles+skew,actual)==0 && !pending);
+    assert(qx_dsp_tiled_prefill(ctx,type,257,n,k,x,tiles+skew,actual)==0 && !pending);
     worker_count=0;
     free(gguf); free(tiles); free(x); free(w); free(expected); free(actual);
     puts("PASS exact, nonzero, guard and fallback");
     fflush(stdout);
 }
+/* Run complete experts in one pass and against ordinary 64-row batches.
+   A 640 KiB grant only fits the latter. The split includes a partial panel. */
+static void expert(qx_dsp_context *ctx,unsigned m,unsigned shared) {
+    enum { H=2048,F=512 };
+    const unsigned bases[]={shared?8:10,shared?8:10,shared?8:11};
+    uint32_t types[3];
+    uint8_t *weights=memalign(128,4u<<20),*gguf=memalign(128,2u<<20);
+    uint16_t *x=memalign(128,m*H*2);
+    float *want=memalign(128,m*H*4),*out=memalign(128,m*H*4+128);
+    assert(weights && gguf && x && want && out);
+    size_t offset=0;
+    for (unsigned j=0;j<3;++j) {
+        unsigned n=j==2?H:F,k=j==2?F:H,base=bases[j];
+        unsigned bytes=n*qx_dsp_row_bytes(base,k),block=base==8?34:qx_k_block_bytes(base);
+        for (unsigned b=0;b<bytes;b+=block) {
+            for (unsigned i=0;i<block;++i) gguf[b+i]=random_byte();
+            unsigned scale=base==8?0:base==10?80:108;
+            write_half(gguf+b+scale,((int)random_byte()-127)*0.000003f);
+            if (base==10) write_half(gguf+b+82,random_byte()*0.000002f);
+        }
+        qx_k_tile_rows(base,n,k,weights+offset,gguf,1);
+        offset+=bytes;
+        types[j]=qx_k_tile_type(base);
+    }
+    for (unsigned i=0;i<m*H;++i) write_half(x+i,((int)random_byte()-127)*0.001f);
+    worker_count=8;
+    hexagon_sim_clear_timer();
+    hexagon_sim_start_timer();
+    for (unsigned i=0;i<m;i+=64) {
+        unsigned n=m-i<64?m-i:64;
+        uint32_t wide;
+        assert(!qx_dsp_slab_expert(ctx,n,shared,x+i*H,weights,types,want+i*H,NULL,&wide));
+    }
+    hexagon_sim_end_timer();
+    printf("expert 64-row batches m=%u shared=%u ",m,shared);
+    hexagon_sim_show_timer(stdout);
+    unsigned nonzero=0;
+    for (unsigned i=0;i<m*H;++i) nonzero+=want[i]!=0;
+    assert(nonzero>m*H/2);
+    unsigned grant=ctx->vtcm_bytes;
+    for (unsigned small=0;small<2;++small) {
+        if (small) ctx->vtcm_bytes=640u<<10;
+        memset(out,0xa5,m*H*4+128);
+        uint32_t wide;
+        qx_expert_dma_counts counts={1,1};
+        hexagon_sim_clear_timer();
+        hexagon_sim_start_timer();
+        int rc=qx_dsp_slab_expert(ctx,m,shared,x,weights,types,out,&counts,&wide);
+        hexagon_sim_end_timer();
+        printf("expert m=%u shared=%u small=%u rc=%d tiles=%u ",m,shared,small,rc,wide);
+        hexagon_sim_show_timer(stdout);
+        assert(!rc && !pending && !counts.panels && !counts.handoffs);
+        if (!small) assert(wide==3*H*F/(32*32));
+        assert(!memcmp(out,want,m*H*4));
+        for (unsigned i=0;i<128;++i) assert(((uint8_t *)(out+m*H))[i]==0xa5);
+    }
+    ctx->vtcm_bytes=grant;
+    free(x); free(weights); free(gguf); free(out); free(want);
+    puts("PASS complete wide expert, exact output and constrained workspace");
+    fflush(stdout);
+}
+
 int main(void) {
     sim_enable_hmx();
     qx_dsp_context ctx={0};
@@ -97,6 +159,11 @@ int main(void) {
        It has no padding in the pack. Exercise a tail with every active width. */
     projection(&ctx,8,64,260,8192,8);
     for (unsigned n=33;n<64;++n) projection(&ctx,8,7,n,256,0);
+    projection(&ctx,10,96,64,2048,4);
+    projection(&ctx,11,129,32,512,8);
+    projection(&ctx,8,256,32,2048,8);
+    expert(&ctx,137,0);
+    expert(&ctx,256,1);
     assert(!qx_dsp_release(&ctx));
     puts("PASS HMX prefill projections");
     return 0;
