@@ -18,7 +18,7 @@ static int slab_read_rpc(qx_model *m,unsigned op,qg_request p,unsigned bytes,qg_
 }
 static int slab_rpc(qx_model *m,unsigned op,qg_request p,unsigned bytes,qg_slab_reply *reply,
                     const uint32_t *keys,unsigned count,routed_io *usage) {
-    if (!count || !m->route_stage_pending)
+    if (!count || (!m->route_stage_pending && !m->pin_count))
         return rpc(m,op,p,bytes,reply,sizeof(*reply));
     routed_pool *pool=open_routed_pool(m);
     if (!pool) return rpc(m,op,p,bytes,reply,sizeof(*reply));
@@ -140,6 +140,9 @@ static int slab_run(qx_model *m,const uint32_t *ids,unsigned count,unsigned pane
             return rc;
         }
         const qg_reply *step=&reply.step;
+        /* A yield may suspend the same expert between row batches. A
+           failed command may still own an active DMA descriptor. */
+        if (step->kind!=QG_YIELD && m->pin_count) TRY(release_pins(m));
         if (reply.prefetch_count>QG_TOP || (reply.prefetch_count && step->kind!=QG_NEED_EXPERTS)) return -1;
         prefetch_count=0;
         if (reply.generation && (!m->route_stage_pending || reply.generation!=generation ||
@@ -230,14 +233,17 @@ static int slab_run(qx_model *m,const uint32_t *ids,unsigned count,unsigned pane
             } else if (step->kind==QG_NEED_EXPERTS) {
                 if (cursor!=count || ins->op!=QG_COMPACT_EXPERT || ins->p.layer!=layer) return -1;
                 qg_request publish={.layer=m->epoch,.start=m->position,.id=ticket,.dst=layer,.cols=cursor};
+                unsigned ref_bytes=0;
+                unsigned *refs=step->value[QG_SLAB_CAN_REF]==1 ? &ref_bytes : NULL;
 #ifdef QX_PREFILL_PROFILE
                 if (replay && layer==replay->layer) {
                     double start=now();
-                    TRY(refill_layer(m,step,0,publish,&generation,&target_demand,NULL));
+                    TRY(refill_layer(m,step,0,publish,&generation,&target_demand,refs));
                     replay->demand_refill_s+=now()-start;
                 } else
 #endif
-                    TRY(refill_layer(m,step,0,publish,&generation,demand_io,NULL));
+                    TRY(refill_layer(m,step,0,publish,&generation,demand_io,refs));
+                bytes+=ref_bytes;
                 prefetch_count=reply.prefetch_count;
                 memcpy(prefetch,reply.prefetch,prefetch_count*sizeof(*prefetch));
             } else if (step->kind==QG_NEED_BANK) {

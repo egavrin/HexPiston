@@ -163,14 +163,18 @@ static int slab_step(qx_dsp_context *ctx,graph *g,qg_slab_reply *reply) {
                     if (e==QG_EXPERTS) return suspend_decode(g,QG_NEED_BANK,&key,1,&reply->step);
                     g->expert_cursor=e;
                     rc=suspend_expert_group(g,s->layer,&reply->step);
-                    if (!rc) reply->prefetch_count=prefetch_expert_group(g,s->layer,reply->prefetch);
+                    if (!rc) {
+                        reply->prefetch_count=prefetch_expert_group(g,s->layer,reply->prefetch);
+#ifdef __hexagon__
+                        if (ctx && ctx->expert_dma && ctx->vtcm_bytes>=(4u<<20)) reply->step.value[QG_SLAB_CAN_REF]=1;
+#endif
+                    }
                     return rc;
                 }
                 uint64_t before=QG_CLOCK_US();
                 QX_PROFILE_COMPUTE_BEGIN(ctx,1,details);
-                if (staged && staged->source) rc=-1; /* Only a resident resume publishes extended records. */
-                else if (staged) {
-                    rc=slab_apply_expert(ctx,g,e,staged->data,staged->spec.type,QG_CHUNK,1);
+                if (staged) {
+                    rc=slab_apply_expert(ctx,g,e,staged->data,staged->spec.type,QG_CHUNK,staged);
                     if (!rc && s->expert!=e) rc=stage_consumed(ctx,g,staged);
                 } else rc=slab_expert(ctx,g,&p,QG_CHUNK);
                 if (!rc) {
@@ -284,16 +288,17 @@ static int slab_graph_command(qx_dsp_context *ctx,graph *g,unsigned op,qg_reques
             slab_ple_advance(g);
             QX_PROFILE_END(ctx,ple,QX_DSP_PLE);
         } else {
-            if (bytes) return -1;
             if (w->kind==QG_NEED_EXPERTS) {
+                if (!g->batch || (bytes && (generation || resume_refs(g,data,bytes)))) return -1;
                 if (g->batch->filled!=w->count) return -1;
-            } else if (w->kind==QG_NEED_BANK) {
+            } else if (bytes) return -1;
+            else if (w->kind==QG_NEED_BANK) {
                 if (resident_slot(g,w->value[0],QG_BANKS)==QG_BANKS) return -1;
             } else if (w->kind!=QG_YIELD) return -1;
         }
     }
     g->wait.kind=0;
-    /* Each RPC acquires its own VTCM. Keep only the FP16 input across a wait. */
+    /* A wait may release VTCM. Recreate the head panel from its FP16 input. */
     s->head_panel.input=NULL;
     memset(reply,0,sizeof(*reply));
     int rc=slab_step(ctx,g,reply);

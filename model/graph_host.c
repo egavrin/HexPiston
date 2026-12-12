@@ -1,4 +1,5 @@
 #define _POSIX_C_SOURCE 200809L
+#include "qx_k_panel.h"
 #include "qx_model.h"
 #include "qx_pack.h"
 #include "routed_cache.h"

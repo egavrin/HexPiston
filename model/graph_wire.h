@@ -91,9 +91,10 @@ enum { QG_PUBLISH_INLINE=0, QG_PUBLISH_SHARED=2 };
    count, and the following words hold that many expert IDs, one byte each, best first.
    The prediction is the next layer's router applied to this layer's MoE input, top QG_PREDICT_TOP of each row. */
 enum { QG_REPLY_PREDICT=QG_REPLY_READY+1, QG_PREDICT_MAX=4*(16-QG_REPLY_PREDICT-1), QG_PREDICT_TOP=12 };
-/* A decode, verify, or replay resume of an expert wait carries one qg_expert_ref for each key of the wait, in order.
+/* A decode, verify, replay or negotiated slab resume of an expert wait
+   carries one qg_expert_ref for each key of the wait, in order.
    The host cache keeps each record at offset in an FD of extent bytes, which the DSP maps once in its extended
-   address space and reads only by DMA. The host keeps each slot pinned until the reply to this resume arrives. */
+   address space and reads only by DMA. The host keeps each slot pinned through yields until the first successful non-yield reply. */
 enum { QG_EXTENDED_BUFFERS=64 };
 typedef struct {
     qg_bank_spec spec;
@@ -103,6 +104,10 @@ typedef struct {
 typedef struct {
     uint32_t kind, ticket, count, pc, value[16];
 } qg_reply;
+/* In an expert wait only, this otherwise unused word permits FD references
+   immediately after the zero generation in a slab resume. No bit means use
+   the original publication protocol. */
+enum { QG_SLAB_CAN_REF=15 };
 /* QG_SLAB_OPEN returns the allocated bytes. A zero on success requests a
    retry with QG_SLAB_FALLBACK rows and leaves the graph untouched.
    Start supplies the plan epoch, slab base, extent, and a head flag.

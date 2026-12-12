@@ -309,10 +309,10 @@ static void check_large_group(int low_memory) {
     const uint8_t weights=0;
     run_expert=1;
     unsigned first=low_memory?64:256;
-    assert(!slab_apply_expert(NULL,g,3,&weights,tiled,QG_CHUNK,1));
+    assert(!slab_apply_expert(NULL,g,3,&weights,tiled,QG_CHUNK,NULL));
     assert(s->expert_offset==first && s->expert==3);
     assert(slab_at(s,first-1)->result[0]==first && !slab_at(s,first)->result[0]);
-    assert(!slab_apply_expert(NULL,g,3,&weights,tiled,QG_SLAB_MAX,1));
+    assert(!slab_apply_expert(NULL,g,3,&weights,tiled,QG_SLAB_MAX,NULL));
     for (unsigned i=0;i<s->count;++i) for (unsigned d=0;d<QG_H;++d)
         assert(slab_at(s,i)->result[d]==i+1);
     run_expert=0;
@@ -360,7 +360,7 @@ static void check_next_group_and_order(void) {
     for (unsigned i=0;i<3;++i) {
         unsigned expert=s->expert;
         assert(expert==((unsigned[]){3,7,8})[i]);
-        assert(slab_apply_expert(NULL,g,expert,weights+i,(uint32_t[]){16,16,21},1,1)==0);
+        assert(slab_apply_expert(NULL,g,expert,weights+i,(uint32_t[]){16,16,21},1,NULL)==0);
     }
     assert(order_count==3 && !memcmp(order,(unsigned[]){1,2,3},3*sizeof(unsigned)));
     assert(row->result[0]==1 && row->result[QG_H-1]==1);

@@ -952,10 +952,13 @@ int qx_dsp_compact_expert(qx_dsp_context *ctx,unsigned m,const uint16_t *x,
 static int extended_copy(qx_dsp_context *ctx,uint64_t source,uint8_t *dst,uint32_t bytes) {
     int rc=acquire(ctx,4,0);
     if (rc) return rc;
-    if (!ctx->locked || !ctx->expert_dma || ctx->vtcm_bytes<=HMX_WORKSPACE || qx_dma_open(ctx->expert_dma))
-        return AEE_EUNSUPPORTED;
-    uint8_t *ring=ctx->vtcm+HMX_WORKSPACE;
-    size_t ring_bytes=ctx->vtcm_bytes-HMX_WORKSPACE,chunk=ring_bytes<(1u<<20)?ring_bytes&~(size_t)127:1u<<20;
+    if (!ctx->locked || !ctx->expert_dma || qx_dma_open(ctx->expert_dma)) return AEE_EUNSUPPORTED;
+    /* A yield can reacquire a smaller grant. The panel is no longer
+       live here. Keep its identity bias intact even on a four-tile grant. */
+    unsigned start=ctx->vtcm_bytes>HMX_WORKSPACE?HMX_WORKSPACE:3*TILE;
+    if (ctx->vtcm_bytes<=start) return AEE_EUNSUPPORTED;
+    uint8_t *ring=ctx->vtcm+start;
+    size_t ring_bytes=ctx->vtcm_bytes-start,chunk=ring_bytes<(1u<<20)?ring_bytes&~(size_t)127:1u<<20;
     for (uint32_t at=0,n;at<bytes;at+=n) {
         n=bytes-at<chunk?bytes-at:(uint32_t)chunk;
         rc=qx_dma_start64(ctx->expert_dma,source+at,ring,ring_bytes,0,n);
@@ -970,6 +973,28 @@ int qx_dsp_extended_expert(qx_dsp_context *ctx,unsigned m,const uint16_t *x,uint
                            const uint32_t types[3],float *y) {
     uint32_t base[3];
     if (!ctx || !m || !x || !source || (source&127) || !bytes || (bytes&127) || !types || !y) return AEE_EBADPARM;
+    if (m>QX_PREFILL_MAX_ROWS) return AEE_EBADPARM;
+    size_t expected=512*(qx_dsp_row_bytes(types[0],2048)+qx_dsp_row_bytes(types[1],2048))+
+                    2048*qx_dsp_row_bytes(types[2],512);
+    if (bytes!=expected) return AEE_EBADPARM;
+    if (m>QX_INT_MAX_ROWS && types[0]==types[1] && qx_k_tile_base(types[0]) && qx_k_tile_base(types[2])) {
+        /* The compressed record occupies the end of this grant. The FP16
+           banks below it remain disjoint across worker and matrix jobs. */
+        int rc=acquire(ctx,64,HMX_WORKSPACE);
+        if (rc) return rc;
+        unsigned grant=ctx->vtcm_bytes;
+        unsigned need=DEEP_BYTES+((m+WIDTH-1)/WIDTH+2)*WIDTH*2048*2;
+        if (grant>=need+bytes && ctx->expert_dma && !qx_dma_open(ctx->expert_dma)) {
+            unsigned off=(grant-bytes)&~127u;
+            rc=qx_dma_start64(ctx->expert_dma,source,ctx->vtcm,grant,off,bytes);
+            if (!rc) rc=qx_dma_wait(ctx->expert_dma,100000);
+            if (rc) return rc;
+            ctx->vtcm_bytes=off;
+            int handled=tiled_prefill_expert(ctx,m,x,ctx->vtcm+off,types,y);
+            ctx->vtcm_bytes=grant;
+            if (handled) return handled<0?handled:0;
+        }
+    }
     if (m<=QX_INT_MAX_ROWS && tiled_expert_types(types,base)) {
         size_t gate=512*qx_dsp_row_bytes(types[0],2048),up=512*qx_dsp_row_bytes(types[1],2048);
         const uint8_t *w=QX_EXTENDED_BASE;
@@ -984,7 +1009,10 @@ int qx_dsp_extended_expert(qx_dsp_context *ctx,unsigned m,const uint16_t *x,uint
     if (!heap && qx_dsp_release_optional_heap(ctx)) heap=memalign(128,bytes);
     if (!heap) return AEE_ENOMEMORY;
     int rc=extended_copy(ctx,source,heap,bytes);
-    if (!rc) rc=qx_dsp_compact_expert(ctx,m,x,heap,types,y);
+    if (!rc && m>WIDTH) {
+        uint32_t tiles;
+        rc=qx_dsp_slab_expert(ctx,m,0,x,heap,types,y,NULL,&tiles);
+    } else if (!rc) rc=qx_dsp_compact_expert(ctx,m,x,heap,types,y);
     free(heap);
     return rc;
 }

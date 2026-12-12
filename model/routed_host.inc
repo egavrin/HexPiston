@@ -383,9 +383,9 @@ static int release_pins(qx_model *m) {
     return rc;
 }
 /* Pin each valid cache slot of the wait and put its reference in the payload, in the order of the wait. */
-static int pin_references(qx_model *m,const qg_reply *reply,routed_read jobs[QG_TOP],unsigned *bytes) {
+static int pin_references(qx_model *m,const qg_reply *reply,routed_read jobs[QG_TOP],unsigned prefix,unsigned *bytes) {
     if (m->pin_count) return -1;
-    uint8_t *out=payload(m);
+    uint8_t *out=(uint8_t *)payload(m)+prefix;
     for (unsigned i=0;i<reply->count;++i) {
         routed_slot *slot=jobs[i].cache_slot;
         uint32_t generation;
@@ -422,13 +422,24 @@ static int refill_layer(qx_model *m,const qg_reply *reply,int run_ready,qg_reque
     ++m->stats.routed_batches;m->stats.routed_reads+=reply->count;
     if (total>m->stats.routed_peak_batch) m->stats.routed_peak_batch=total;
     int ran_ready=0;
-    if (resume) {
+    int allow_refs=resume!=NULL;
+    if (generation && allow_refs) {
+        /* Slabs can consume the v5 tiled expert directly from VTCM. Keep
+           the original mapped stage for other record layouts. */
+        for (unsigned i=0;i<reply->count;++i) {
+            const uint32_t *t=jobs[i].record.spec.type;
+            if (t[0]!=QX_TYPE_Q2_K_TILED || t[1]!=t[0] ||
+                (t[2]!=QX_TYPE_Q3_K_TILED && t[2]!=QX_TYPE_Q4_K_TILED)) allow_refs=0;
+        }
+    }
+    if (resume) *resume=0;
+    if (allow_refs) {
         for (unsigned i=0;i<reply->count;++i) jobs[i].data=NULL;
         int rc=read_layer(m,reply,jobs,run_ready,usage);
-        if (rc!=ROUTED_NO_SLOT) return rc ? rc : pin_references(m,reply,jobs,resume);
+        if (rc!=ROUTED_NO_SLOT) return rc ? rc : pin_references(m,reply,jobs,generation?sizeof(*generation):0,resume);
     }
     unsigned wire=total+reply->count*(4+sizeof(qg_bank_spec));
-    int can_map=!resume && stage_fits(m,wire);
+    int can_map=generation && stage_fits(m,wire);
     if (can_map && !m->stage_disabled) {
         void *base=NULL;
         if (!begin_stage(m,&base)) {

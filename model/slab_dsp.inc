@@ -132,7 +132,7 @@ static unsigned slab_expert_width(unsigned rows,unsigned e,const uint32_t types[
     return rows<QG_CHUNK?rows:QG_CHUNK;
 }
 static int slab_apply_expert(qx_dsp_context *ctx,graph *g,unsigned e,const uint8_t *weights,
-                             const uint32_t types[3],unsigned limit,int staged) {
+                             const uint32_t types[3],unsigned limit,const routed_stage_record *staged) {
     prefill_slab *s=g->slab;
     unsigned end=s->counts[e];
     /* A graph step runs one expert batch, including a qualified wide batch. */
@@ -156,8 +156,11 @@ static int slab_apply_expert(qx_dsp_context *ctx,graph *g,unsigned e,const uint8
         }
         QX_PROFILE_END(ctx,gather,QX_DSP_ACTIVATION);
         qx_expert_dma_counts dma={0};
-        uint32_t wide_tiles;
-        int rc=qx_dsp_slab_expert(ctx,n,e==QG_EXPERTS,input,weights,types,output,staged?&dma:NULL,&wide_tiles);
+        uint32_t wide_tiles=0;
+        int rc;
+        if (staged && staged->source) {
+            rc=qx_dsp_extended_expert(ctx,n,input,staged->source,staged->length,types,output);
+        } else rc=qx_dsp_slab_expert(ctx,n,e==QG_EXPERTS,input,weights,types,output,staged?&dma:NULL,&wide_tiles);
         if (rc) return rc;
 #ifdef QX_PREFILL_PROFILE
         s->wide_expert_tiles+=wide_tiles;
