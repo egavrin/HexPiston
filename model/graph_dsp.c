@@ -6,6 +6,7 @@
 #include "hyper_rows.h"
 #include "int_row.h"
 #include "dflash_core.h"
+#include "vocab_scan.h"
 #include <math.h>
 #include <stdlib.h>
 #include <string.h>
@@ -642,10 +643,7 @@ static int matrix(qx_dsp_context *ctx,graph *g,const qg_request *p,const void *w
             } else for (unsigned r=0;r<m && !rc;++r) {
                 float *best=batch?&g->mtp->best[r]:&g->best_logit;
                 uint32_t *pick=batch?&g->mtp->picks[r]:&g->next_token;
-                for (unsigned j=0;j<n;++j) {
-                    float v=y[r*n+j]; if (!isfinite(v)) { rc=-1; break; }
-                    if ((!p->start && !j) || v>*best) { *best=v; *pick=p->start+j; }
-                }
+                rc=qx_vocab_argmax(best,pick,p->start,y+r*n,n);
             }
             if (!rc) {
 #ifdef QX_PREFILL_PROFILE

@@ -90,22 +90,6 @@ static int df_project(qx_dsp_context *ctx,graph *g,unsigned start,unsigned rows)
     return 0;
 }
 
-/* Visit head windows in vocabulary order. Equal logits keep the lower ID. */
-static int df_top(qx_df_candidates *row,unsigned first,const float *logits,unsigned count) {
-    if (!first) for (unsigned k=0;k<QX_DF_TOP;++k) row->logits[k]=-INFINITY;
-    for (unsigned j=0;j<count;++j) {
-        float score=logits[j];
-        if (!isfinite(score)) return -1;
-        if (score<=row->logits[QX_DF_TOP-1]) continue;
-        unsigned k=QX_DF_TOP-1;
-        while (k && score>row->logits[k-1]) {
-            row->logits[k]=row->logits[k-1];row->ids[k]=row->ids[k-1];--k;
-        }
-        row->logits[k]=score;row->ids[k]=first+j;
-    }
-    return 0;
-}
-
 static int df_draft(qx_dsp_context *ctx,graph *g,unsigned m,const uint8_t *embeddings,qg_df_reply *reply) {
     *reply=(qg_df_reply){0};
     qx_df_state *s=&g->df->state;
