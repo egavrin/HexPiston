@@ -18,12 +18,6 @@ static unsigned expert_group(const graph *g,unsigned layer,unsigned first,uint32
     }
     return n;
 }
-static int suspend_expert_group(graph *g,unsigned layer,qg_reply *reply) {
-    uint32_t keys[QG_TOP];
-    unsigned n=expert_group(g,layer,g->expert_cursor,keys,&g->batch->group_end);
-    g->batch->filled=0;
-    return suspend_decode(g,QG_NEED_EXPERTS,keys,n,reply);
-}
 static unsigned prefetch_expert_group(const graph *g,unsigned layer,uint32_t keys[QG_TOP]) {
     unsigned next=g->batch->group_end+1;
     while (next<QG_EXPERTS && (!resident_expert_selected(g,next) ||
@@ -70,6 +64,23 @@ static unsigned predict_next_layer(const graph *g,uint8_t ids[QG_PREDICT_MAX]) {
     (void)g; (void)ids;
     return 0;
 #endif
+}
+static int suspend_expert_group(graph *g,unsigned layer,qg_reply *reply) {
+    uint32_t keys[QG_TOP];
+    unsigned n=expert_group(g,layer,g->expert_cursor,keys,&g->batch->group_end);
+    g->batch->filled=0;
+    int rc=suspend_decode(g,QG_NEED_EXPERTS,keys,n,reply);
+    if (rc || (g->running!=QG_VERIFY_START && g->running!=QG_REPLAY_START)) return rc;
+    /* The router has already selected all rows in this batch. Overlap the
+       next group with compute on the current references, in execution order. */
+    uint8_t *ids=(uint8_t *)(reply->value+QG_REPLY_PREDICT+1);
+    unsigned next=prefetch_expert_group(g,layer,keys);
+    if (next) {
+        for (unsigned i=0;i<next;++i) ids[i]=(uint8_t)(keys[i]-qg_expert_key(layer,0));
+        reply->value[QG_REPLY_PREDICT]=next;
+        reply->value[QG_REPLY_SAME_LAYER]=1;
+    }
+    return 0;
 }
 static unsigned layer_misses(graph *g,unsigned layer,qg_reply *reply) {
     routed_batch *b=g->batch; token_row *r=g->rows;

@@ -89,10 +89,11 @@ enum { QG_DONE, QG_NEED_TOKEN, QG_NEED_PLE, QG_NEED_BANK, QG_YIELD, QG_NEED_EXPE
    It carries the refused bit when a resume could not map its shared span. */
 enum { QG_REPLY_READY=QG_TOP, QG_REPLY_STAGE_REFUSED=1u<<14, QG_REPLY_STAGE_HELD=1u<<15 };
 enum { QG_PUBLISH_INLINE=0, QG_PUBLISH_SHARED=2 };
-/* An expert wait can predict the routed experts of the next layer: value[QG_REPLY_PREDICT] holds the
-   count, and the following words hold that many expert IDs, one byte each, best first.
-   The prediction is the next layer's router applied to this layer's MoE input, top QG_PREDICT_TOP of each row. */
-enum { QG_REPLY_PREDICT=QG_REPLY_READY+1, QG_PREDICT_MAX=4*(16-QG_REPLY_PREDICT-1), QG_PREDICT_TOP=12 };
+/* An expert wait carries optional read-ahead IDs, one byte each after
+   value[QG_REPLY_PREDICT]. An ordinary decode predicts the next layer.
+   Verify and replay can give the exact next group of the current layer. */
+enum { QG_REPLY_PREDICT=QG_REPLY_READY+1, QG_REPLY_SAME_LAYER=16,
+       QG_PREDICT_MAX=4*(QG_REPLY_SAME_LAYER-QG_REPLY_PREDICT-1), QG_PREDICT_TOP=12 };
 /* A decode, verify, replay or negotiated slab resume of an expert wait
    carries one qg_expert_ref for each key of the wait, in order.
    The host cache keeps each record at offset in an FD of extent bytes, which the DSP maps once in its extended

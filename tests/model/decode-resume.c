@@ -234,7 +234,7 @@ int main(void) {
         qg_reply yielded=g->wait;
         assert(!command(g,op+1,resume(&yielded),NULL,0,&reply,sizeof(reply)));
         assert(reply.kind==QG_NEED_EXPERTS && reply.count==QG_TOP);
-        assert(reply.value[QG_REPLY_PREDICT]==QG_TOP && reply.value[16]==1);
+        assert(reply.value[QG_REPLY_PREDICT]==QG_TOP && reply.value[QG_REPLY_SAME_LAYER]==1);
         const uint8_t *next=(const uint8_t *)(reply.value+QG_REPLY_PREDICT+1);
         for (unsigned k=0;k<QG_TOP;++k) {
             assert(reply.value[k]==key(k));

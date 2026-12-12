@@ -223,7 +223,7 @@ int main(void) {
     m=open_model();layer=LAYERS-1;
     set_prediction((const uint8_t[]){12,13},2);
     qg_reply wait;
-    expert_wait(&wait);wait.value[QG_REPLY_READY]=0;wait.value[16]=1;
+    expert_wait(&wait);wait.value[QG_REPLY_READY]=0;wait.value[QG_REPLY_SAME_LAYER]=1;
     unsigned bytes=0;
     assert(!refill_layer(m,&wait,0,(qg_request){0},NULL,NULL,&bytes));
     assert(bytes==MISSES*sizeof(qg_expert_ref) && m->pin_count==MISSES);

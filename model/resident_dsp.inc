@@ -316,11 +316,12 @@ static int decode_command(qx_dsp_context *ctx,graph *g,unsigned op,qg_request p,
 }
 #include "slab_graph_dsp.inc"
 
-/* A slab also suspends between groups of routed experts. Keep its workspace
-   for these short refills. A yield, any other wait, or an error releases it. */
+/* All four resident plans suspend between expert groups. Retain the
+   workspace just for these short refills. Yields and errors release it. */
 static int graph_keeps_workspace(const graph *g) {
     return g && !g->poisoned && g->wait.kind==QG_NEED_EXPERTS &&
-           (g->running==QG_DECODE_START || g->running==QG_SLAB_START);
+           (g->running==QG_DECODE_START || g->running==QG_SLAB_START ||
+            g->running==QG_VERIFY_START || g->running==QG_REPLAY_START);
 }
 static int graph_command(qx_dsp_context *ctx,void **state,uint32_t op,const void *input,size_t ni,void *output,size_t no) {
     if (!state || !input || ni<sizeof(qg_request) || (no && !output)) return -1;

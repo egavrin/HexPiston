@@ -525,12 +525,14 @@ static void settle_ahead(qx_model *m,const qg_reply *reply) {
     }
     m->stats.prefetch_wasted+=routed_cache_demote(&m->cache,layer);
 }
-/* After an expert wait of layer L is served, read the predicted experts of layer L+1 that the cache lacks.
-   Cached predictions are touched first, so a reservation cannot evict them. */
+/* A verified batch knows the next group in this layer. A single row
+   predicts the next layer instead. Protect cached IDs before reserving
+   slots, including on the final layer where there is no next router. */
 static void queue_ahead(qx_model *m,const qg_reply *reply) {
     routed_pool *pool=m->readers;
-    unsigned n=reply->value[QG_REPLY_PREDICT],layer=m->layer+1;
-    if (!pool || !n || n>QG_PREDICT_MAX || layer>=40) return;
+    unsigned n=reply->value[QG_REPLY_PREDICT],same=reply->value[QG_REPLY_SAME_LAYER];
+    unsigned layer=m->layer+!same;
+    if (!pool || !n || n>QG_PREDICT_MAX || same>1 || (same && n>QG_TOP) || layer>=40) return;
     const uint8_t *ids=(const uint8_t *)(reply->value+QG_REPLY_PREDICT+1);
     for (unsigned i=0;i<n;++i) {
         routed_slot *s=routed_cache_find(&m->cache,layer,ids[i]);
