@@ -5,8 +5,8 @@
 #include "standalone.inc"
 #include "../../model/graph_dsp.c"
 
-static token_row serial[64],chunk[64];
-static _Alignas(128) delta_cache seed_state,final_state;
+static token_row serial[64],chunk[64],resident_rows[64];
+static _Alignas(128) delta_cache seed_state,final_state,resident_state;
 static gdn_chunk_scratch scratch;
 static float w[8192*4+32+32+128];
 static uint32_t seed=0x9e3779b9u;
@@ -70,6 +70,17 @@ int main(void) {
         seed_state.conv[j][c]=sample(2);
     memcpy(chunk,serial,sizeof(chunk));
     final_state=seed_state;
+    resident_state=seed_state;
+    memcpy(resident_rows,serial,sizeof(serial));
+    unsigned actual=ctx.vtcm_bytes;
+    ctx.vtcm_bytes=QX_GDN_HMX_WORKSPACE;
+    assert(!gdn_vtcm_chunk(&ctx,&resident_state,w,123,resident_rows,resident_rows+32));
+    assert(!memcmp(&seed_state,&resident_state,sizeof(seed_state)));
+    assert(!memcmp(resident_rows,serial,sizeof(serial)));
+    ctx.vtcm_bytes=actual;
+    unsigned long long v0=hexagon_sim_read_pcycles();
+    assert(gdn_vtcm_chunk(&ctx,&resident_state,w,123,resident_rows,resident_rows+32));
+    printf("vtcm rows=64 heads=32 pcycles=%llu\n",hexagon_sim_read_pcycles()-v0);
     unsigned long long t0=hexagon_sim_read_pcycles();
     gdn_update_chunk(&final_state,w,123,chunk,chunk+32,&scratch,&ctx);
     unsigned long long t1=hexagon_sim_read_pcycles();
@@ -78,6 +89,9 @@ int main(void) {
     gdn_update(&ctx,&seed_state,w,123,32,serial);
     gdn_update(&ctx,&seed_state,w,155,32,serial+32);
     assert(!memcmp(seed_state.conv,final_state.conv,sizeof(seed_state.conv)));
+    assert(!memcmp(&resident_state,&seed_state,sizeof(seed_state)));
+    for (unsigned j=0;j<64;++j)
+        assert(!memcmp(resident_rows[j].core,serial[j].core,sizeof(serial[j].core)));
     double max_row=0,max_head=0;
     for (unsigned j=0;j<64;++j) max_row=fmax(max_row,error(chunk[j].core,serial[j].core,4096));
     for (unsigned h=0;h<32;++h)
@@ -95,10 +109,17 @@ int main(void) {
         }
     }
     memcpy(chunk,serial,sizeof(chunk));
+    memcpy(resident_rows,serial,sizeof(serial));
+    worker_count=4;
+    assert(gdn_vtcm_chunk(&ctx,&resident_state,w,187,resident_rows,resident_rows+32));
+    worker_count=8;
     gdn_update_chunk(&final_state,w,187,chunk,chunk+32,&scratch,&ctx);
     gdn_update(&ctx,&seed_state,w,187,32,serial);
     gdn_update(&ctx,&seed_state,w,219,32,serial+32);
     assert(!memcmp(seed_state.conv,final_state.conv,sizeof(seed_state.conv)));
+    assert(!memcmp(&resident_state,&seed_state,sizeof(seed_state)));
+    for (unsigned j=0;j<64;++j)
+        assert(!memcmp(resident_rows[j].core,serial[j].core,sizeof(serial[j].core)));
     for (unsigned j=0;j<64;++j) max_row=fmax(max_row,error(chunk[j].core,serial[j].core,4096));
     for (unsigned h=0;h<32;++h)
         max_head=fmax(max_head,error(final_state.memory[h][0],seed_state.memory[h][0],128*128));
