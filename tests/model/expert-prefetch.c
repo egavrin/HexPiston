@@ -489,9 +489,10 @@ int main(void) {
         assert(m->cache.read_bytes==4*RECORD);
         close_model(m);
     }
-    /* The final hint occupies byte 75 of the existing 80-byte reply
-       payload. Do not overwrite READY or leave a pin at the next wait. */
-    assert(sizeof(qg_reply)==96 && QG_RESUME_REFS==44 && QG_PREDICT_MAX==36);
+    /* Widening the completion counters must not move the last hint
+       (byte 75), overwrite READY or leave a pin at the next wait. */
+    assert(sizeof(qg_reply)==164 && QG_REPLY_SAME_LAYER==19);
+    assert(QG_RESUME_REFS==44 && QG_PREDICT_MAX==36);
     m=open_slots(44);layer=LAYERS-1;
     wait=(qg_reply){.kind=QG_NEED_EXPERTS,.ticket=++ticket,.count=8,.pc=layer};
     wait.value[QG_REPLY_PREDICT]=36;

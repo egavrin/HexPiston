@@ -70,7 +70,7 @@ int qx_dma_start64(qx_dma *d,uint64_t source,void *vtcm,size_t grant_bytes,size_
 enum { PANELS=11, WORKERS=2, MAX_K=512, GUARD=256, ROWS=37, EXPERT_BYTES=1277952 };
 static uint8_t source[EXPERT_BYTES+128+GUARD] __attribute__((aligned(128)));
 static uint8_t ring[(4*32*QX_Q5_HEAD_ROW_BYTES+256)*WORKERS] __attribute__((aligned(128)));
-static uint16_t input[INT_INPUTS*QX_Q5_HEAD_K];
+static uint16_t input[24*QX_Q5_HEAD_K];
 static qx_int_row rows[INT_INPUTS] __attribute__((aligned(128)));
 static qx_k_int_row k_rows[INT_INPUTS];
 static qx_iq2_int_row iq2_rows[INT_INPUTS];
@@ -593,33 +593,36 @@ static void check_head_run(void) {
     puts("PASS grouped Q5 jobs match both 1024-row windows at widths one and six");
 }
 
-/* Six rows take the integer head and dense routes. Each row equals the same row alone, bit for bit. */
-static void check_six_rows(void) {
-    enum { M=INT_INPUTS, N=64, K=512 };
-    static float six[M*512] __attribute__((aligned(128))),one[512] __attribute__((aligned(128)));
+/* A verification batch takes the integer head and dense routes. Each row equals the same row alone, bit for bit. */
+static void check_batch(unsigned m) {
+    enum { N=64, K=512 };
+    static float batch[24*512+1] __attribute__((aligned(128))),one[512] __attribute__((aligned(128)));
     const qx_q5_head_window window={QX_Q5_HEAD_V1,QX_Q5_HEAD_ROWS-512,512};
     const size_t head_bytes=qx_q5_head_bytes(&window),head_block=32*QX_Q5_HEAD_BLOCK_BYTES;
     const size_t dense_bytes=qx_dense_bytes(QX_DENSE_V1,8,N,K),dense_block=32*qx_dense_block_bytes(8);
     uint32_t state=17;
     int_inputs(&state,QX_Q5_HEAD_K,input);
+    for (unsigned i=INT_INPUTS;i<m;i+=INT_INPUTS) int_inputs(&state,QX_Q5_HEAD_K,input+i*QX_Q5_HEAD_K);
     for (unsigned dense=0;dense<2;++dense) {
         size_t bytes=dense?dense_bytes:head_bytes,block=dense?dense_block:head_block;
         unsigned rows=dense?N:512,k=dense?K:QX_Q5_HEAD_K;
         for (size_t i=0;i<bytes;++i) source[i]=lcg(&state)>>24;
         for (size_t b=0;b<bytes;b+=block)
             for (unsigned c=0;c<(dense?32:64);++c) source[b+(dense?32+c:2*c+1)]=0x20;
-        qx_dsp_context ctx={0};
+        qx_dsp_context ctx={.verifying=m>INT_INPUTS};
         memset(&kernels,0,sizeof(kernels));
         ctx.counters=&kernels;
-        if (dense) assert(!qx_dsp_dense_matmul(&ctx,QX_DENSE_V1,8,M,N,K,input,source,bytes,six));
-        else assert(!qx_dsp_q5_head_matmul(&ctx,&window,M,input,source,bytes,six,M*512,NULL,NULL));
-        for (unsigned j=0;j<M;++j) {
+        batch[m*rows]=9148;
+        if (dense) assert(!qx_dsp_dense_matmul(&ctx,QX_DENSE_V1,8,m,N,K,input,source,bytes,batch));
+        else assert(!qx_dsp_q5_head_matmul(&ctx,&window,m,input,source,bytes,batch,m*512,NULL,NULL));
+        assert(batch[m*rows]==9148);
+        for (unsigned j=0;j<m;++j) {
             if (dense) assert(!qx_dsp_dense_matmul(&ctx,QX_DENSE_V1,8,1,N,K,input+j*k,source,bytes,one));
             else assert(!qx_dsp_q5_head_matmul(&ctx,&window,1,input+j*k,source,bytes,one,512,NULL,NULL));
-            assert(!memcmp(six+j*rows,one,rows*sizeof(float)));
+            assert(!memcmp(batch+j*rows,one,rows*sizeof(float)));
         }
         assert(!qx_dsp_release(&ctx));
-        assert(kernels.kernel[dense?QX_KERNEL_DENSE:QX_KERNEL_HEAD].calls==M+1);
+        assert(kernels.kernel[dense?QX_KERNEL_DENSE:QX_KERNEL_HEAD].calls==m+1);
     }
 }
 
@@ -678,11 +681,12 @@ static void check_activation(unsigned m,unsigned k,unsigned workers) {
 }
 
 static void check_tail(unsigned k,unsigned n,unsigned m,unsigned skew) {
-    static uint16_t x[6*8192] __attribute__((aligned(128)));
+    static uint16_t x[24*8192] __attribute__((aligned(128)));
     static uint8_t w[260*8192/32*34+128] __attribute__((aligned(128)));
-    static float ref[6*260+32] __attribute__((aligned(128))),got[6*260+32] __attribute__((aligned(128)));
+    static float ref[24*260+32] __attribute__((aligned(128))),got[24*260+32] __attribute__((aligned(128)));
     uint32_t state=18;
     int_inputs(&state,k,x);
+    for (unsigned i=INT_INPUTS;i<m;i+=INT_INPUTS) int_inputs(&state,k,x+i*k);
     size_t bytes=qx_dense_bytes(QX_DENSE_V1,8,n,k);
     assert(bytes && bytes+skew<=sizeof(w));
     for (size_t i=0;i<bytes;++i) w[skew+i]=lcg(&state)>>24;
@@ -694,7 +698,7 @@ static void check_tail(unsigned k,unsigned n,unsigned m,unsigned skew) {
     }
     assert(at==skew+bytes);
     qx_row_cache cache={0};
-    qx_dsp_context ctx={.row_cache=&cache};
+    qx_dsp_context ctx={.row_cache=&cache,.verifying=m>INT_INPUTS};
     for (size_t i=0;i<sizeof(ref)/sizeof(float);++i) ref[i]=got[i]=1234567.0f;
     assert(!qx_dsp_dense_matmul(&ctx,QX_DENSE_V1,8,m,n,k,x,w+skew,bytes,ref));
     delay.active=1; delay.expected=ref; delay.tail=n%32; delay.visits=0;
@@ -707,11 +711,45 @@ static void check_tail(unsigned k,unsigned n,unsigned m,unsigned skew) {
     qx_row_cache_free(&cache);
     printf("PASS parallel tail k=%u n=%u m=%u offset=%u\n",k,n,m,skew);
 }
+static void check_segments(void) {
+    enum { N=64,K=512,M=24,S=67 };
+    static uint8_t w[N*K*2+128] __attribute__((aligned(128)));
+    static float y[M*S],ref[M*S],x[M*K] __attribute__((aligned(128)));
+    static qx_int_row rows[M] __attribute__((aligned(128)));
+    uint32_t state=29;
+    int_inputs(&state,K,input);
+    for (unsigned i=INT_INPUTS;i<M;i+=INT_INPUTS) int_inputs(&state,K,input+i*K);
+    for (unsigned j=0;j<M;++j) {
+        assert(!qx_int_quantize(input+j*K,K,rows+j));
+        qx_float_rows(input+j*K,K,x+j*K);
+    }
+    for (unsigned i=0;i<sizeof(w);++i) w[i]=lcg(&state)>>24;
+    for (unsigned t=0;t<5;++t) for (unsigned skew=0;skew<2;++skew) {
+        for (unsigned m=7;m<=M;++m) {
+            memset(y,0xa5,sizeof(y));
+            memset(ref,0xa5,sizeof(ref));
+            /* First the single-row oracle, then one dispatch with a padded output stride. */
+            for (unsigned j=0;j<=m;++j) {
+                unsigned r=j==m?m:1,first=j==m?0:j;
+                float *out=j==m?y:ref+j*S;
+                if (t==4) float_dot_matmul(30,N,K,w+skew,x+first*K,r,out,S);
+                else if (t==3) dense_int_matmul(8,N,K,w+skew,rows+first,r,out,S);
+                else k_tile_matmul(10+t,N,K,w+skew,rows+first,r,out,S);
+            }
+            assert(!memcmp(ref,y,sizeof(y)));
+        }
+    }
+    puts("PASS 7..24 K/Q8/BF16 batches match single rows and preserve guards");
+}
+
 int main(void) {
-    for (unsigned m=1;m<=6;++m) check_tail(512,68,m,m%2?0:3);
+    check_segments();
+    for (unsigned m=1;m<=24;++m) check_tail(512,68,m,m%2?0:3);
     check_tail(512,64,2,0);
     check_tail(256,65,3,0);
     check_tail(8192,260,6,0);
+    check_tail(8192,260,12,0);
+    check_tail(8192,260,24,0);
     check_activation(1,2048,8);
     check_activation(1,8192,8);
     check_activation(2,2304,3);
@@ -723,8 +761,8 @@ int main(void) {
     check_v5();
     check_pick();
     check_head_run();
-    check_six_rows();
-    puts("PASS six head and dense rows take the integer routes and equal one row each");
+    for (unsigned m=6;m<=24;++m) check_batch(m);
+    puts("PASS 6..24 head and dense rows take the integer routes and equal one row each");
     puts("PASS head window pick equals a scalar scan, with ties");
     check(13,QX_Q5_HEAD_K,2,13);
     check(8,MAX_K,3,0);

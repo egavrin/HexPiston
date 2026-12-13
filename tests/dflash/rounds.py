@@ -39,3 +39,20 @@ for before, after in [("anchor_only=1", ""), ("anchor_only=1", "anchor_only=2"),
         continue
     raise AssertionError((before, after))
 print("PASS adaptive anchor, verified prefix, rejection, tail and malformed records")
+
+header = "draft=dflash2_q4k max_verify_rows=24\n"
+copy24 = header + "dflash_round base=77 proposed=23 verified=24 accepted_draft=23 emitted=24 prefix_commit=0 replay_rows=0 draft_rows=0 draft_vocab=0 target_logits=5959680 lookup=1"
+wide_result = dict(prompt_tokens=77, decode_tokens=24)
+assert bench.draft_stats(copy24, wide_result)["verified_rows"] == 24
+copy6 = "dflash_round base=77 proposed=5 verified=6 accepted_draft=5 emitted=6 prefix_commit=0 replay_rows=0 draft_rows=0 draft_vocab=0 target_logits=1489920 lookup=1"
+two = copy6 + "\n" + copy6.replace("base=77", "base=83")
+for prefix in ("", header):
+    assert bench.draft_stats(prefix + two, dict(prompt_tokens=77, decode_tokens=12))["lookup_only"] == 2
+for s in (copy24.replace("lookup=1", "lookup=0"), copy24.replace("max_verify_rows=24", "max_verify_rows=6"),
+          copy24.replace("draft_rows=0 draft_vocab=0","draft_rows=24 draft_vocab=76288"),
+          copy24.replace("5959680", "5959679")):
+    try:
+        bench.draft_stats(s, wide_result)
+    except ValueError:
+        continue
+    raise AssertionError(s)

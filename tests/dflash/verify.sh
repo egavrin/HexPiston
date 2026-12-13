@@ -20,7 +20,7 @@ ids = [int(m[1]) for line in rows
 expected = [0] + list(range(4)) * 12 + [0]
 if len(rows) != len(expected) or ids != expected:
     sys.exit(f"expected {len(expected)} separate token records, saw {len(rows)} lines and {len(ids)} valid records")
-if any(lines.count(f"draft=dflash2_{kind} max_verify_rows=6") != 1 for kind in ("q8", "q4k")):
+if any(lines.count(f"draft=dflash2_{kind} max_verify_rows=24") != 1 for kind in ("q8", "q4k")):
     sys.exit("missing draft header or merged records")
 print("PASS CLI emitted 50 complete token records")
 PY

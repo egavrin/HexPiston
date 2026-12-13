@@ -36,6 +36,17 @@ static void seed_layer(delta_cache *s,unsigned layer) {
     s->memory[layer%32][layer][0]=0.05f*(float)layer;
     s->conv[2][layer]=-(float)layer;
 }
+static float ple_reference[9][QG_X],ple_weights[7*QG_X];
+static void ple_input(unsigned count) {
+    for (unsigned j=0;j<count;++j) {
+        for (unsigned i=0;i<QG_X;++i) {
+            rows[j].hyper[i]=((float)(i%117)-47)*.01f;
+            rows[j].up[i]=((float)((i+j)%97)-16)*.02f;
+        }
+        for (unsigned i=0;i<QG_H;++i)
+            rows[j].value[i]=((float)((i+31*j)%137)-38)*.03f;
+    }
+}
 static void exercise(unsigned base,unsigned count,unsigned used) {
     graph *g=&state;
     mtp_state *tx=g->mtp;
@@ -46,6 +57,15 @@ static void exercise(unsigned base,unsigned count,unsigned used) {
         seed_layer(g->delta[l],l);
         memset(tx->saved[l],0xff,sizeof(delta_cache));
     }
+    for (unsigned i=0;i<9;++i)
+        for (unsigned j=0;j<QG_X;++j) ple_history[i][j]=(float)(1+i+j%11)*0.125f;
+    for (unsigned i=0;i<7*QG_X;++i) ple_weights[i]=0.05f*(float)(i%19+1);
+    graph golden=*g;
+    memcpy(ple_reference,ple_history,sizeof(ple_history));
+    golden.ple_history=ple_reference;
+    golden.count=used;
+    ple_input(count);
+    if (used) assert(!ple(&golden,ple_weights));
     qg_request mark={.rows=count};
     unsigned long long start=TICKS();
     assert(!mtp_command(CTX,g,QG_VERIFY_MARK,&mark,NULL,0,0));
@@ -53,6 +73,8 @@ static void exercise(unsigned base,unsigned count,unsigned used) {
     tx->prefix=calloc(1,sizeof(mtp_prefix));
     assert(tx->prefix);
     g->running=QG_VERIFY_START;
+    ple_input(count);
+    assert(!ple(g,ple_weights));
     unsigned long long verified=0;
     for (unsigned l=0;l<40;++l) {
         if (l%4==3) { tx->prefix->layers|=UINT64_C(1)<<l; continue; }
@@ -98,6 +120,7 @@ static void exercise(unsigned base,unsigned count,unsigned used) {
     unsigned long long end=TICKS();
     assert(!mtp_command(CTX,g,op,&finish,NULL,0,0));
     unsigned long long committed=TICKS();
+    assert(!memcmp(ple_reference,ple_history,sizeof(ple_history)));
     assert(!tx->prefix && !tx->verifying && !tx->resident_verified && g->pos==base+used);
     for (unsigned l=0;l<40;++l) if (l%4!=3) {
         seed_layer(&expected,l);
@@ -146,9 +169,16 @@ int main(void) {
     int enabled=0;
     assert(!qx_dsp_gdn_workspace(CTX,&enabled) && enabled);
     memset(CTX->vtcm+QX_GDN_HMX_WORKSPACE-1,0x93,QX_WORKER_MAX*sizeof(initial.memory[0])+2);
+    exercise(4072,24,10);
+    exercise(3375,12,4);
     exercise(4090,6,3);
+    exercise(4084,12,0);
+    exercise(4072,24,23);
+    exercise(4084,12,12);
     assert(!qx_dsp_release(CTX));
 #else
+    exercise(4072,24,10);
+    exercise(3375,12,4);
     for (unsigned n=2;n<=QX_DF_VERIFY;++n)
         for (unsigned used=0;used<=n;++used) exercise(509+n+used,n,used);
 #endif

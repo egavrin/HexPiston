@@ -11,7 +11,7 @@ static unsigned calls,scored,fail_call;
 static const uint8_t *source;
 static int split;
 
-static unsigned winner(unsigned row) { return START+(row+1)*W+row; }
+static unsigned winner(unsigned row) { return START+(row%7+1)*W+row; }
 int qx_dsp_q5_head_matmul(qx_dsp_context *ctx,const qx_q5_head_window *w,unsigned m,
                            const uint16_t *in,const void *raw,size_t bytes,float *out,size_t len,
                            qx_activation_panel *panel,qx_q5_head_pick *pick) {
@@ -84,7 +84,7 @@ static void check(unsigned m,unsigned boundary,int reject,int fail) {
 }
 int main(void) {
     source=malloc((WINDOWS+1)*BYTES+128);assert(source);
-    for (unsigned m=1;m<=6;++m) {
+    for (unsigned m=1;m<=QX_DF_VERIFY;++m) {
         for (unsigned boundary=0;boundary<=2;++boundary) check(m,boundary,0,0);
         if (m>1) check(m,0,1,0);
         check(m,0,0,1);

@@ -26,7 +26,7 @@ static void oracle(unsigned m,unsigned side) {
 }
 int main(void) {
     sim_enable_hmx();
-    for (unsigned m=2;m<=QX_DF_VERIFY;++m) {
+    for (unsigned m=2;m<=QX_DF_PROPOSE;++m) {
         uint64_t cost=0;
         float worst=0;
         for (unsigned step=0;step<20;++step) {

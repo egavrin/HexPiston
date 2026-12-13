@@ -360,7 +360,7 @@ static void resident_embeddings(unsigned n,unsigned warm) {
 int main(void) {
     for (unsigned n=1;n<=QX_DF_VERIFY;++n) for (unsigned warm=0;warm<3;++warm)
         resident_embeddings(n,warm);
-    puts("PASS one resident PLE wait for 1..6 rows, scattered hits, EOS, stale tickets and short replies");
+    printf("PASS one resident PLE wait for 1..%u rows, scattered hits, EOS, stale tickets and short replies\n",QX_DF_VERIFY);
     for (unsigned i=0;i<sizeof(weights);++i) weights[i]=(uint8_t)(i*37+5);
     qg_bank_spec s=miss_spec();
     uint32_t n=RECORD;

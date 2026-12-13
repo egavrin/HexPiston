@@ -123,6 +123,8 @@ int main(void) {
     check(&ctx,2046,6);
     check(&ctx,4093,3);
     check(&ctx,3,6);
+    check(&ctx,4084,12);
+    check(&ctx,4072,24);
     /* First slab visit with unaligned ends, a warm prefix and more
        bitmap words than workers. The next position remains untouched. */
     static prefill_slab slab;

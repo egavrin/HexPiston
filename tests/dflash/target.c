@@ -10,7 +10,7 @@ static unsigned requested,trim,width,expected_used,commit_count,rewind_count,rep
 static unsigned history,conflict;
 static int prefix,eos,inject_error,decline,full_head,short_reply;
 static uint32_t expected_mask;
-static uint32_t input[8],answer[8];
+static uint32_t input[25],answer[25];
 static const qx_tensor embedding={.type=8,.dims={QG_H,QG_VOCAB},.rank=2,.row_bytes=2176};
 int target_embedding_read(const qx_weights *file,const qx_tensor *tensor,uint64_t off,void *out,size_t size) {
     assert(!file && tensor==&embedding && size==2176 && !(off%2176));
@@ -35,7 +35,7 @@ static int step(uint32_t op,const void *in,size_t ni,void *out,size_t no) {
     }
     if (op==QG_DF_DRAFT) {
         assert(p->start==current->position && primed==p->start && p->rows==requested);
-        assert(p->flag==expected_mask);
+        assert(p->flag==expected_mask && p->rows<=6);
         assert(no==sizeof(qg_df_reply) && bytes==2*QG_EMBED_BYTES);
         qg_df_reply *reply=out;memset(reply,0,sizeof(*reply));
         if (!decline) {
@@ -81,7 +81,7 @@ static void check(unsigned n,unsigned accepted,unsigned remaining,unsigned posit
     commit_count=rewind_count=replay_count=rounds=primed=0;
     qx_model *m=open_model();
     m->context=QG_CONTEXT;m->position=position;m->df=(void *)m;m->embedding=&embedding;
-    for (unsigned i=0;i<8;++i) { input[i]=100+i;answer[i]=101+i; }
+    for (unsigned i=0;i<25;++i) { input[i]=100+i;answer[i]=101+i; }
     // Include the anchor and last 95 inputs. Do not feed rejected suffix IDs
     // to the next draft. Always retain low token IDs and the short final band.
     input[0]=27*8192+3;
@@ -105,8 +105,9 @@ static void check(unsigned n,unsigned accepted,unsigned remaining,unsigned posit
         memcpy(m->draft_ids+history-1,input,n*4);
         if (conflict) ++m->draft_ids[history-1+conflict];
     }
-    unsigned got=0;uint32_t result[QX_DF_VERIFY]={0};
+    unsigned got=0;uint32_t result[QX_DF_VERIFY+1]={0}; result[QX_DF_VERIFY]=0xbabefa11;
     int rc=qx_model_dflash_step(m,input[0],remaining,eos,result,&got);
+    assert(result[QX_DF_VERIFY]==0xbabefa11);
     if (inject_error || short_reply>1) assert(rc && m->failed && !got && m->position==position);
     else {
         assert(!rc && got==accepted && !memcmp(answer,result,4*got));
@@ -123,8 +124,12 @@ static void check(unsigned n,unsigned accepted,unsigned remaining,unsigned posit
 }
 int main(void) {
     command_script=step;
+    assert(QX_DF_VERIFY==24);
+    assert(QG_VERIFY_LOGITS>QX_DF_VERIFY+2*QG_TIME_COUNT);
+    assert(QG_VERIFY_CAPABILITIES>QG_VERIFY_LOGITS && QG_VERIFY_CAPABILITIES<QG_REPLY_WORDS);
+    assert(QG_PREDICT_MAX==36 && QG_RESUME_REFS==44);
     for (prefix=0;prefix<=1;++prefix)
-        for (unsigned width=2;width<=QX_DF_VERIFY;++width)
+        for (unsigned width=2;width<=6;++width)
             for (unsigned used=1;used<=width;++used) check(width,used,width,617);
     // Shortening a six-row draft must shrink MARK, VERIFY, and the full
     // commit threshold. Cover a mismatch at every retained position.
@@ -150,6 +155,16 @@ int main(void) {
     full_head=1;check(6,2,10,2048);full_head=0;
     decline=1;check(6,1,22,15);decline=0;
     // The earliest possible match is far outside the draft head's last 96 IDs.
+    for (unsigned left=7;left<=18;++left) check(6,6,left,617);
+    history=12;
+    check(6,4,24,617);
+    history=24;
+    for (prefix=0;prefix<=1;++prefix) for (unsigned n=7;n<=24;++n) {
+        for (unsigned used=1;used<=n;++used) check(n,used,n,617);
+        check(n,n,31,QG_CONTEXT-n);
+    }
+    check(24,24,63,617);
+    eos=1;check(24,4,28,617);eos=0;
     history=12;
     check(6,6,6,617); check(2,2,9,QG_CONTEXT-2);
     prefix=0;check(6,3,6,617);

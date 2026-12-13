@@ -123,13 +123,12 @@ static void check(unsigned m,unsigned grant,unsigned gap) {
     assert(!cache.expert);
     assert(!qx_dsp_release(&ctx));
 }
-/* A union larger than the VTCM ring. Three experts share some
-   rows, while others are selected by just one of the six tokens. */
-static void check_union(unsigned grant,unsigned records,unsigned fail_after,int timeout) {
-    enum { M=6 };
+/* The expert union exceeds the VTCM ring. Route overlapping subsets
+   of the input rows, including a whole batch through eight experts. */
+static void check_union(unsigned M,unsigned grant,unsigned records,unsigned fail_after,int timeout) {
     assert(records>=QG_TOP && records<=13);
     available=grant;
-    qx_dsp_context ctx={0};
+    qx_dsp_context ctx={.verifying=M>6};
     setup(M,0);
     for (unsigned j=0;j<M;++j)
         for (unsigned i=0;i<QG_H;++i) rows[j].result[i]=(float)(1+j+i%7)*-0.03125f;
@@ -153,7 +152,7 @@ static void check_union(unsigned grant,unsigned records,unsigned fail_after,int 
         r->source=SIM_EXPERT_VA+(uint64_t)(i%N)*BYTES;
         r->length=BYTES;
     }
-    ctx=(qx_dsp_context){.expert_dma=&bulk,.stream_dma=stream,.stream_rows=counts};
+    ctx=(qx_dsp_context){.verifying=M>6,.expert_dma=&bulk,.stream_dma=stream,.stream_rows=counts};
     int enabled=0;
     assert(!qx_dsp_gdn_workspace(&ctx,&enabled) && enabled && ctx.vtcm_bytes==grant);
     sim_during_work=sim_largest_transfer=sim_transfers=sim_read=sim_overlap=sim_worker_runs=0;
@@ -439,15 +438,19 @@ int main(void) {
     verify_gate(3);
     route(&ctx,&g,router,0,NULL);
     assert(!batch.gate_state);
-    check_union(VTCM_BYTES,13,0,0);
-    check_union(VTCM_BYTES,13,5,0);
+    check_union(6,VTCM_BYTES,13,0,0);
+    check_union(6,VTCM_BYTES,13,5,0);
     worker_count=8;
-    check_union(VTCM_BYTES,11,0,0);
-    check_union(VTCM_BYTES,13,12,0);
+    check_union(6,VTCM_BYTES,11,0,0);
+    check_union(6,VTCM_BYTES,13,12,0);
+    check_union(24,VTCM_BYTES,8,0,0);
+    check_union(24,VTCM_BYTES,13,12,0);
     worker_count=4;
-    check_union(4u<<20,13,0,0);
-    check_union(4u<<20,8,3,0);
-    check_union(4u<<20,8,6,1);
+    check_union(6,4u<<20,13,0,0);
+    check_union(6,4u<<20,8,3,0);
+    check_union(6,4u<<20,8,6,1);
+    check_union(24,4u<<20,13,0,0);
+    check_union(24,4u<<20,8,6,1);
     worker_count=0;
     check(1,4u<<20,2);
     worker_count=4;

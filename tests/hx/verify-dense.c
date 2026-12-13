@@ -98,6 +98,11 @@ int main(void) {
     run(&ctx,2,QG_REPLAY_START,0);
     run(&ctx,4,QG_VERIFY_START,1);
     run(&ctx,6,QG_VERIFY_START,0);
+    ctx.verifying=1;
+    for (unsigned m=7;m<=24;++m) {
+        run(&ctx,m,QG_VERIFY_START,1);
+        run(&ctx,m,QG_VERIFY_START,0);
+    }
     assert(!qx_dsp_release(&ctx));
     puts("PASS resident dense allocation fallback, partial overwrites, resume and adjacent inputs");
     return 0;
