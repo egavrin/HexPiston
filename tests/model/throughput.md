@@ -19,6 +19,8 @@ The phone ran each text with 3,340 input tokens and 129 predictions. Decode coun
 | README | `0efc936` Q4_K | 297.44 / 281.87 / 296.15 | 23.05 / 23.60 / 22.73 |
 | README | `bd78c2c` target alone | 299.44 | 9.37 |
 | README | `bd78c2c` Q4_K | 306.88 / 296.70 | 24.49 / 23.69 |
+| README | `4ea1910` target alone | 296.93 | 8.81 |
+| README | `4ea1910` Q4_K | 310.75 | 24.42 |
 | Library log in Russian | `6b0dfd4` target alone | 292.32 | 9.31 |
 | Library log in Russian | `6b0dfd4` Q4_K | 298.38 / 300.04 | 11.19 / 11.45 |
 | Library log in Russian | `fa9c1af` Q4_K with lookup | 296.84 / 296.67 | 11.90 / 12.63 |
@@ -26,6 +28,8 @@ The phone ran each text with 3,340 input tokens and 129 predictions. Decode coun
 | Library log in Russian | `0efc936` Q4_K | 300.20 / 302.50 | 12.46 / 13.05 |
 | Library log in Russian | `bd78c2c` target alone | 301.84 | 9.82 |
 | Library log in Russian | `bd78c2c` Q4_K | 311.65 / 302.95 | 13.32 / 13.29 |
+| Library log in Russian | `4ea1910` target alone | 301.69 | 9.72 |
+| Library log in Russian | `4ea1910` Q4_K | 307.18 | 13.90 |
 
 On `bd78c2c` the draft and lookup together sped up generation by **2.53–2.61× on the README** and **1.35–1.36× on the library log** relative to the target alone on that revision. The model continues the README instead of summarizing it. The last 122 predictions repeat a passage from the prompt. The library task produces an original report. Repeats are listed in chronological order. Prefill varies with file cache and temperature. The lookup policy and Q8 scale change affect decode only.
 
@@ -33,8 +37,9 @@ On `bd78c2c` the draft and lookup together sped up generation by **2.53–2.61×
 - `fa9c1af` proposes from committed tokens when the last 12 tokens match. With a six-token match it requires agreement with the draft before extending it. The target still verifies every proposal. The README went from 97 accepted out of 104 proposals in 30 rounds to 101 of 102 in 26, with one final unassisted step in both cases. It used lookup 19 times and skipped the draft network 18 times. The library log went from 58 of 78 in 70 rounds to 65 of 89 in 63. Four rounds used lookup and one skipped the network. On the 1,224-token case lookup never fired, with 216.35 / 15.35 tokens/s and the same 76 accepted out of 97 in 52 rounds.
 - `9409a17` uses the same bounded HVX copy for the activation cache, the convolution ring and the PLE snapshots. `0efc936` broadcasts each FP16 scale of the four Q8 injection channels in HVX. On the README the 20 full-width rounds averaged 74.9 then 68.9 ms in dense projections and 234.0 then 229.3 ms in the complete target check. On the library log the 23 anchor-only rounds still pay for a draft and a regular decode.
 - `bd78c2c` schedules four independent residual channels per position on the existing workers. Six-position target verification on the README averaged 214.6 and 222.6 ms, down from 225.2–232.8 ms across three runs on `0efc936`. All 129 predictions, output bytes, draft decisions and prefix lengths matched on both long prompts. The v81 simulator also checked exact residuals after a yield and resume.
+- `4ea1910` runs the four final Q8 channels on the DSP caller while workers project the first 256. Average time in dense projections per step went from 59.95 to 58.97 ms on the README and from 46.32 to 42.65 ms on the library log compared with the first `bd78c2c` run. The README target-only control ran last and ended at a battery temperature of 39.1 °C. All runs started and ended at nominal thermal status.
 
-The 1,224-token case measured 205.06 / 14.30 tokens/s at `0efc936` and 207.76 / 15.27 at `bd78c2c`. The same 52 rounds spent 32.4 and 27.7 ms per round outside DSP calls, compared with 23.2 ms at `fa9c1af`, with about 130 MB read per round in all three. Comparisons between individual runs include storage variability.
+The 1,224-token case measured 205.06 / 14.30 tokens/s at `0efc936`, 207.76 / 15.27 at `bd78c2c` and 214.01 / 16.30 at `4ea1910`. The same 52 rounds spent 32.4, 27.7 and 23.4 ms per round outside DSP calls. All three runs read about 130 MB per round. Comparisons between individual runs include storage variability.
 
 A smaller cache can hide the kernel gain behind storage waits. At 3,440 MiB the README measured 299.32 / 17.13 tokens/s on `6b0dfd4` and 316.18 / 17.66, 305.63 / 17.49 and 301.63 / 17.26 on `5792ae3`. File-cache state and temperature varied. The change only affects decode.
 
