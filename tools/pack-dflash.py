@@ -36,7 +36,45 @@ def encode(rows, tiled):
     return packed.tobytes()
 
 
-def convert(src, output):
+def encode_q4_k(rows):
+    """Affine groups of 32 sharing two FP16 factors per 256 weights."""
+    n, k = rows.shape
+    x = rows.reshape(n, k // 256, 8, 32)
+    lo = np.minimum(x.min(axis=-1), 0)
+    hi = np.maximum(x.max(axis=-1), 0)
+
+    def factors(values):
+        d = values.max(axis=-1, keepdims=True) / np.float32(63)
+        ratio = np.divide(values, d, out=np.zeros_like(values), where=d != 0)
+        codes = np.rint(ratio).astype(np.uint8)
+        scale = d.astype("<f2")
+        if not np.isfinite(scale).all():
+            raise ValueError("non-finite Q4_K scale")
+        return scale, codes, (scale.astype(np.float32) * codes)[..., None]
+
+    d, scales, step = factors((hi - lo) / np.float32(15))
+    dmin, mins, bias = factors(-lo)
+    values = np.divide(x + bias, step, out=np.zeros_like(x), where=step != 0)
+    q = np.clip(np.rint(values), 0, 15).astype(np.uint8)
+    # Put the high two bits of groups 4..7 above groups 0..3.
+    meta = np.concatenate((scales[..., :4] | ((scales[..., 4:] >> 4) << 6),
+                           mins[..., :4] | ((mins[..., 4:] >> 4) << 6),
+                           (scales[..., 4:] & 15) | ((mins[..., 4:] & 15) << 4)), axis=-1)
+    low_high = q[..., 0::2, :] | (q[..., 1::2, :] << 4)
+    # qx_k_panel.h: 32 output channels per tile. The first vector has
+    # all d and dmin halves, then 3 metadata vectors and 32 code vectors.
+    shape = (n // 32, 32, k // 256)
+    tiles = np.empty((n // 32, k // 256, 4608), dtype="u1")
+    for start, field in ((0, d), (64, dmin)):
+        tiles[..., start:start+64] = field.view("u1").reshape(*shape, 2).transpose(0, 2, 1, 3).reshape(
+            n // 32, k // 256, 64)
+    for start, size, field in ((128, 384, meta), (512, 4096, low_high)):
+        tiles[..., start:start+size] = field.reshape(*shape, -1, 4).transpose(0, 2, 3, 1, 4).reshape(
+            n // 32, k // 256, size)
+    return tiles.tobytes()
+
+
+def convert(src, output, q4):
     with src.open("rb") as f:
         h = hashlib.sha256()
         for buf in iter(lambda: f.read(4 << 20), b""):
@@ -62,7 +100,10 @@ def convert(src, output):
             values = (raw[start:start + 512].astype("<u4") << 16).view("<f4")
             if not np.isfinite(values).all():
                 raise ValueError(f"non-finite source value in {name}")
-            chunk = encode(values, tile) if matrix else values.tobytes()
+            if matrix and q4 and name.startswith("layers."):
+                chunk = encode_q4_k(values)
+            else:
+                chunk = encode(values, tile) if matrix else values.tobytes()
             digest.update(chunk)
             output.write(chunk)
 
@@ -87,7 +128,7 @@ def convert(src, output):
         write(f"candidate_selector.{side}_codebook", matrix=True, tile=False)
     size = output.tell()
     output.seek(0)
-    output.write(HEADER.pack(b"QXDFL2\0\0", 1, size, bytes.fromhex(SOURCE), digest.digest()))
+    output.write(HEADER.pack(b"QXDFL2\0\0", 2 if q4 else 1, size, bytes.fromhex(SOURCE), digest.digest()))
     return size, digest.hexdigest()
 
 
@@ -95,6 +136,8 @@ def main():
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("safetensors", type=Path)
     ap.add_argument("output", type=Path, help="new file, destination must not exist")
+    ap.add_argument("--q4-k", action="store_true",
+                    help="use tiled Q4_K for the five draft layers (v2), preserving Q8 context and selector")
     args = ap.parse_args()
     if args.output.exists():
         ap.error(f"file already exists: {args.output}")
@@ -102,12 +145,12 @@ def main():
         path = Path(tmp) / "draft"
         with path.open("wb") as out:
             try:
-                size, checksum = convert(args.safetensors, out)
+                size, checksum = convert(args.safetensors, out, args.q4_k)
             except ValueError as exc:
                 ap.error(str(exc))
         # Publish complete bytes atomically without replacing an existing file.
         os.link(path, args.output)
-    print(f"version=1 bytes={size} payload_sha256={checksum}")
+    print(f"version={2 if args.q4_k else 1} bytes={size} payload_sha256={checksum}")
 
 
 if __name__ == "__main__":
