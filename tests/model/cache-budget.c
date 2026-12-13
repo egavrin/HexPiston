@@ -3,7 +3,9 @@
    failure deterministically without exhausting system memory.
    Check the 4 GiB boundary, the fallback for unavailable data, budget
    validation, complete rollback, exhausted retries, INIT failure and
-   exact-size unmap. Never change a live layer's extent. */
+   exact-size unmap. Exercise all total budgets, differing per-layer
+   capacities, a device that accepts only the equal split, and other
+   pack formats. Never change a live layer's extent. */
 #define _POSIX_C_SOURCE 200809L
 #include <assert.h>
 #include <stdio.h>
@@ -18,10 +20,10 @@ static FILE *memory_file(const char *name,const char *mode) {
 #undef fopen
 enum { MIB=1<<20, LAYERS=40 };
 static uint32_t live[LAYERS];
-static unsigned current,threshold,failures,init_error,init_calls;
+static unsigned current,threshold,failures,init_error,init_calls,other_pack;
 static char token;
 qx_weights *qx_pack_weights(const qx_pack *p) { return (qx_weights *)p; }
-const char *qx_pack_variant(const qx_pack *p) { (void)p;return "dense-q3k"; }
+const char *qx_pack_variant(const qx_pack *p) { (void)p;return other_pack?"dense":"dense-q3k"; }
 size_t qx_weights_count(const qx_weights *w) { (void)w;return QG_TENSORS; }
 void qx_weights_advise_ple_random(const qx_weights *w) { (void)w; }
 const qx_tensor *qx_weights_find(const qx_weights *w,const char *name) {
@@ -32,9 +34,8 @@ const qx_tensor *qx_weights_find(const qx_weights *w,const char *name) {
 }
 int qx_hmx_extended_alloc(qx_hmx *s,uint32_t n,void **ptr,int32_t *fd) {
     (void)s;
-    assert(n%MIB==0 && n<=144*MIB && current<LAYERS && !live[current]);
+    assert(n%MIB==0 && n>=18*MIB && n<=144*MIB && current<LAYERS && !live[current]);
     if (current==13 && n/MIB>threshold) { ++failures;return 12; }
-    if (current) assert(live[current-1]==n);
     *fd=current+31;*ptr=live+current;live[current++]=n;
     return 0;
 }
@@ -59,7 +60,21 @@ static void open_case(const char *limit,const char *meminfo,unsigned supported,u
     if (expected && !init) {
         assert(!rc && model && init_calls==1 && current==LAYERS);
         assert(model->cache.budget==(uint64_t)expected*LAYERS*MIB);
-        assert(routed_cache_share(&model->cache)==expected*MIB);
+        uint64_t bytes=0;
+        for (unsigned i=0;i<LAYERS;++i) {
+            size_t stride;unsigned slots;
+            assert(routed_cache_layer(&model->cache,i,1138688,&stride,&slots)==model->cache.arena[i]);
+            assert(stride==1138688+4096 && slots==live[i]/stride);
+            bytes+=live[i];
+            if (failures || other_pack || expected<=26 || expected==144) assert(live[i]==expected*MIB);
+        }
+        assert(bytes==model->cache.budget);
+        if (!other_pack && !failures && expected==112) {
+            assert(live[0]==144*MIB && live[19]==78*MIB && live[39]==144*MIB);
+        }
+        if (!other_pack && !failures && expected==72) {
+            assert(live[0]==118*MIB && live[24]==46*MIB && live[39]==82*MIB);
+        }
         assert(!qx_model_close(model));
     } else assert(rc && !model && init_calls==!!init);
     assert(!current);
@@ -74,6 +89,13 @@ int main(void) {
     open_case(NULL,NULL,144,51,0);
     open_case("2040",NULL,144,51,0);
     open_case("5760",NULL,144,144,0);
+    for (unsigned share=18;share<=144;++share) {
+        char mib[16];snprintf(mib,sizeof(mib),"%u",share*LAYERS);
+        open_case(mib,NULL,144,share,0);
+    }
+    other_pack=1;open_case("4480",NULL,144,112,0);other_pack=0;
+    open_case("4480",NULL,112,112,0);
+    assert(failures==1);
     open_case("4480",NULL,51,51,0);
     open_case("4480",NULL,17,0,0);
     open_case("2040",NULL,144,51,71);
