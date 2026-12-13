@@ -227,7 +227,7 @@ static void check_accumulation(qx_dsp_context *ctx,unsigned m,const uint32_t typ
     assert(qx_dsp_accumulate_expert(ctx,m,rows,weights,types)==1 && !pending);
     uint64_t elapsed=hexagon_sim_read_pcycles()-start;
     assert(!memcmp(want,actual,m*STRIDE*sizeof(float)) && !ctx->expert_heap_peak);
-    printf("PASS direct expert type=%u m=%u workers=%u serial=%llu callbacks=%llu\n",types[0],m,worker_count,
+    printf("PASS direct expert type=%u m=%u workers=%u serial=%llu callbacks=%llu\n",(unsigned)types[0],m,worker_count,
            (unsigned long long)elapsed,(unsigned long long)(worker_cycles-callbacks));
     free(want);free(actual);
 }

@@ -1,0 +1,123 @@
+/* Execute a resident projection through its DFlash capture and the next
+   missing bank. Compare with an independent, fully materialized mixer. */
+#define QX_SIM_HMX
+#define QX_SIM_TIME_WORKERS
+#define QG_CLOCK_US() UINT64_C(0)
+#include "standalone.inc"
+#include "../../model/graph_dsp.c"
+
+int qx_bank_release(qx_bank_lease *lease) { (void)lease;abort(); }
+int qx_bank_acquire(const qx_bank_span *span,qx_bank_lease *lease) { (void)span;(void)lease;abort(); }
+int HAP_mem_request(HAP_mem_req_payload_t *p) { (void)p;abort(); }
+static graph g;
+static prefill_slab s;
+static df_session df;
+static uint32_t seed=417;
+static unsigned sample(void) {
+    seed=seed*1664525+1013904223;
+    return seed>>24;
+}
+
+static void run(qx_dsp_context *ctx,unsigned panels,unsigned type,unsigned workers,unsigned fallback) {
+    unsigned m=panels*QG_CHUNK,bytes=QG_X*qx_dsp_row_bytes(type,256);
+    uint8_t *weights=memalign(128,bytes);
+    token_row *rows=malloc((size_t)m*sizeof(*rows));
+    float *expected=malloc(m*QG_H*sizeof(float));
+    assert(weights && rows && expected);
+    if (type==30) {
+        for (unsigned i=0;i<bytes/2;++i)
+            ((uint16_t *)weights)[i]=(uint16_t)((sample()&1?0x8000:0)|0x3b00|sample());
+    } else {
+        uint8_t *gguf=malloc(bytes);assert(gguf);
+        for (unsigned i=0;i<bytes;++i) gguf[i]=sample();
+        for (unsigned i=0;i<QG_X;++i) {
+            uint16_t scales[]={qx_half_bits(0.00013f),qx_half_bits(0.00027f)};
+            memcpy(gguf+i*144,scales,sizeof(scales));
+        }
+        qx_k_tile_rows(12,QG_X,256,weights,gguf,1);
+        free(gguf);
+    }
+    qg_instruction plan[]={
+        {.op=QG_COMPACT_MATRIX,.p={.layer=11,.src=DOWN,.dst=MIX_UP,.rows=QG_X,.cols=256}},
+        {.op=QG_HC_MIX,.p={.flag=1,.layer=20}},
+        {.op=QG_COMPACT_PARAM,.p={.src=QG_ROUTER,.layer=20,.start=77}}
+    };
+    if (fallback==1)
+        plan[2]=(qg_instruction){.op=QG_COMPACT_MATRIX,.p={.layer=77,.src=MIX_UP,.dst=RESULT,.rows=32,.cols=QG_X}};
+    memset(&g,0,sizeof(g));memset(&s,0,sizeof(s));memset(&df,0,sizeof(df));
+    g.slab=&s; g.rows=rows; g.count=QG_CHUNK; g.last=39; g.limit=QG_CONTEXT;
+    g.running=QG_SLAB_START; g.active=1; g.plan=plan; g.plan_count=3;
+    g.df=&df; df.windows=QX_DF_SECTIONS;
+    s.direct_rows=fallback!=2; s.phase=SLAB_PREFIX; s.stage=SLAB_PANEL_ACTIVE;
+    s.count=m; s.extra_rows=rows+QG_CHUNK; s.group_panels=panels; s.layer=20;
+    g.bank[0]=(compact_bank){.data=weights,.bytes=bytes,.spec={.kind=QG_BANK_MATRIX,.type={type},
+                              .key=11,.rows=QG_X,.cols=256}};
+    const float *down[QX_PREFILL_MAX_ROWS];
+    float *up[QX_PREFILL_MAX_ROWS];
+    for (unsigned r=0;r<m;++r) {
+        down[r]=rows[r].down; up[r]=rows[r].up;
+        for (unsigned i=0;i<256;++i) rows[r].down[i]=((int)sample()-128)*0.0061f;
+        for (unsigned i=0;i<QG_X;++i) rows[r].norm[i]=((int)sample()-128)*0.0125f;
+    }
+    worker_count=workers;
+    unsigned grant=ctx->vtcm_bytes;
+    if (fallback==3) {
+        ctx->vtcm_bytes=192u<<10;
+        memset(ctx->vtcm+ctx->vtcm_bytes,0x95,65536);
+    }
+    uint64_t t=hexagon_sim_read_pcycles(),ticks=worker_cycles;
+    assert(qx_dsp_tiled_rows(ctx,type,m,QG_X,256,down,weights,up)==1 && !pending);
+    for (unsigned r=0;r<m;++r)
+        hyper_mix(rows[r].up,rows[r].norm,expected+r*QG_H,QG_H);
+    uint64_t ref=hexagon_sim_read_pcycles()-t,ref_workers=worker_cycles-ticks;
+    for (unsigned r=0;r<m;++r) {
+        memset(rows[r].up,0x96,sizeof(rows[r].up));
+        memset(rows[r].mixed,0x95,sizeof(rows[r].mixed));
+    }
+    uint64_t macs=ctx->tiles;
+    qg_slab_reply reply={0};
+    t=hexagon_sim_read_pcycles();ticks=worker_cycles;
+    assert(!slab_step(ctx,&g,&reply) && !pending);
+    uint64_t cycles=hexagon_sim_read_pcycles()-t,callbacks=worker_cycles-ticks;
+    assert(reply.step.kind==QG_NEED_BANK && reply.step.pc==2 && reply.step.value[0]==77);
+    assert(ctx->tiles-macs==panels*(QG_X/32)*(256/32));
+    for (unsigned r=0;r<m;++r) {
+        unsigned page=r/QG_CHUNK,at=r%QG_CHUNK;
+        assert(!memcmp(rows[r].mixed,expected+r*QG_H,QG_H*sizeof(float)));
+        assert(df.valid[0][page]==UINT32_MAX);
+        for (unsigned i=0;i<QG_H;++i)
+            assert(df.tap[0][page][at*QG_H+i]==qx_half_bits(expected[r*QG_H+i]));
+        if (!fallback) {
+            for (unsigned i=0;i<sizeof(rows[r].up);++i) assert(((uint8_t *)up[r])[i]==0x96);
+        } else {
+            float mixed[QG_H];
+            hyper_mix(up[r],rows[r].norm,mixed,QG_H);
+            assert(!memcmp(mixed,expected+r*QG_H,sizeof(mixed)));
+        }
+    }
+    if (fallback==3)
+        for (unsigned i=0;i<65536;++i) assert(ctx->vtcm[ctx->vtcm_bytes+i]==0x95);
+    ctx->vtcm_bytes=grant;
+    for (unsigned p=0;p<panels;++p) free(df.tap[0][p]);
+    printf("PASS hyper mixer rows=%u type=%u workers=%u fallback=%u ref=%llu workers_ref=%llu graph=%llu workers_graph=%llu\n",
+           m,type,workers,fallback,(unsigned long long)ref,(unsigned long long)ref_workers,
+           (unsigned long long)cycles,(unsigned long long)callbacks);
+    fflush(stdout);
+    free(rows);free(expected);free(weights);
+}
+int main(void) {
+    sim_enable_hmx();
+    qx_dsp_context ctx={0};
+    int enabled=0;
+    assert(!qx_dsp_dense64_workspace(&ctx,256,&enabled) && enabled);
+    run(&ctx,2,30,8,0);
+    run(&ctx,4,QX_TYPE_Q4_K_TILED,4,0);
+    run(&ctx,8,30,8,0);
+    run(&ctx,2,QX_TYPE_Q4_K_TILED,0,0);
+    run(&ctx,2,30,4,1);
+    run(&ctx,2,30,4,2);
+    run(&ctx,2,30,4,3);
+    assert(!qx_dsp_release(&ctx));
+    puts("PASS direct HMX mixer, all taps, live intermediate and short workspace");
+    return 0;
+}
