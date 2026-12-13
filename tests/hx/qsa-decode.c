@@ -123,6 +123,22 @@ int main(void) {
     check(&ctx,2046,6);
     check(&ctx,4093,3);
     check(&ctx,3,6);
+    /* First slab visit with unaligned ends, a warm prefix and more
+       bitmap words than workers. The next position remains untouched. */
+    static prefill_slab slab;
+    slab.base=29; slab.count=513;
+    g.slab=&slab;
+    restore(slab.base,6,QG_SLAB_START);
+    memset(g.rotated,0,sizeof(g.rotated));
+    qsa_rotation ref;
+    qsa_angles(&g,&ref,30);
+    assert(!qsa(&ctx,&g,LAYER,gain));
+    for (unsigned i=slab.base;i<=slab.base+slab.count;++i) {
+        assert(((g.rotated[i/32]>>(i%32))&1)==(i<slab.base+slab.count));
+        if (i==slab.base+slab.count) break;
+        qsa_rotation_at(&ref,i);
+        assert(!memcmp(&ref,g.rotations+i,sizeof(ref)));
+    }
     puts("PASS single, verified and replay QSA produce identical outputs, K/V and saved tails");
     return 0;
 }
