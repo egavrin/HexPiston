@@ -102,7 +102,10 @@ static void check(unsigned type,unsigned k,unsigned m,unsigned skew) {
     int_inputs(&state,k,input);
     for (unsigned j=0;j<m;++j) assert(!qx_int_quantize(input+j*k,k,rows+j));
     source_begin=weights; source_end=weights+PANELS*panel_bytes;
-    /* Each half-slot holds two panels and 128 spare bytes. Five or six panels per worker leave a short last chunk. */
+    /* Each half-slot holds two panels plus alignment slack. Larger
+       panels travel one at a time. Fail the second transfer in both cases. */
+    unsigned burst=panel_bytes>16384?1:2;
+    unsigned descriptors=burst==1?PANELS:6;
     int_panels job={type,PANELS*32,k,weights,panel_bytes,rows,m,NULL,PANELS*32,NULL,NULL,WORKERS*(4*panel_bytes+256),0,0,
                     QX_INT_PANEL_ROWS,int_panels_matmul};
     ring_begin=ring; ring_end=ring+job.ring_bytes;
@@ -112,24 +115,24 @@ static void check(unsigned type,unsigned k,unsigned m,unsigned skew) {
 
     run(&job,1,0xff);
     assert(!memcmp(expected,actual,m*PANELS*32*sizeof(float)));
-    assert(job.streamed==PANELS && !job.direct && starts==6 && waits==6);
+    assert(job.streamed==PANELS && !job.direct && starts==descriptors && waits==descriptors);
 
     start_failure=2;
     run(&job,1,0xff);
     assert(!memcmp(expected,actual,m*PANELS*32*sizeof(float)));
-    assert(job.streamed==2+PANELS-PANELS/2 && job.direct==PANELS/2-2);
+    assert(job.streamed==burst+PANELS-PANELS/2 && job.direct==PANELS/2-burst);
     start_failure=0;
 
     /* The second wait drains the late transfer. Its slot stays unread. */
     wait_failure=2;
     run(&job,1,0xff);
     assert(!memcmp(expected,actual,m*PANELS*32*sizeof(float)));
-    assert(job.streamed==2+PANELS-PANELS/2 && job.direct==PANELS/2-2 && !dma[0].active && !dma[1].active);
+    assert(job.streamed==burst+PANELS-PANELS/2 && job.direct==PANELS/2-burst && !dma[0].active && !dma[1].active);
 
     persistent=1;
     run(&job,1,0xff);
     assert(!memcmp(expected,actual,m*PANELS*32*sizeof(float)));
-    assert(job.streamed==2 && job.direct==PANELS-2 && dma[0].active && dma[1].active);
+    assert(job.streamed==burst && job.direct==PANELS-burst && dma[0].active && dma[1].active);
     wait_failure=persistent=0;
 
     /* A descriptor that is still active keeps its worker on DDR. */
