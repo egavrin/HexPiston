@@ -4,6 +4,7 @@
    single HMX context, and no Android, QuRT scheduler or FastRPC service. */
 #define QX_SIM_HMX
 #define QX_SIM_EXTENDED
+#define QX_SIM_TIME_WORKERS
 #include "standalone.inc"
 #include "qx_k_panel.h"
 #include "activation.h"
@@ -145,7 +146,14 @@ static void projection(qx_dsp_context *ctx,unsigned base,unsigned m,unsigned n,u
     ctx->vtcm_bytes=prev_grant;
     for (unsigned i=0;i<(n+5)*m*4;++i) assert(((uint8_t *)dst)[i]==0xa5);
     before=ctx->tiles;
+    uint64_t callbacks=worker_cycles,started=hexagon_sim_read_pcycles();
     assert(qx_dsp_tiled_rows(ctx,type,m,n,k,sources,tiles+skew,outputs)==1 && !pending);
+    uint64_t elapsed=hexagon_sim_read_pcycles()-started;
+    callbacks=worker_cycles-callbacks;
+    assert(elapsed>=callbacks);
+    printf("scatter type=%u m=%u n=%u k=%u serial=%llu callbacks=%llu queue=%llu\\n",
+           base,m,n,k,(unsigned long long)elapsed,(unsigned long long)callbacks,
+           (unsigned long long)(elapsed-callbacks));
     assert(ctx->tiles-before==((m+31)/32)*((n+31)/32)*(k/32));
     for (unsigned i=0;i<m;++i) {
         assert(!memcmp(expected+i*n,outputs[i],4*n));
@@ -154,6 +162,20 @@ static void projection(qx_dsp_context *ctx,unsigned base,unsigned m,unsigned n,u
             memcpy(&bits,(j?outputs[i]+n+j-1:outputs[i]-1),4);
             assert(bits==0xa5a5a5a5u);
         }
+    }
+    if (m==65 && n==1060 && k==256) {
+        /* Leave exactly two weight stripes after the three input panels.
+           Poison the rest of VTCM as if it held a compressed expert. */
+        unsigned aligned=(((uintptr_t)ctx->vtcm+3*2048+16383)&~(uintptr_t)16383)-(uintptr_t)ctx->vtcm;
+        unsigned size=aligned+5*32*k*2;
+        assert(size+65536<=prev_grant);
+        ctx->vtcm_bytes=size;
+        memset(ctx->vtcm+size,0xa7,65536);
+        memset(dst,0xa5,(n+5)*m*sizeof(*dst));
+        assert(qx_dsp_tiled_rows(ctx,type,m,n,k,sources,tiles+skew,outputs)==1 && !pending);
+        for (unsigned i=0;i<m;++i) assert(!memcmp(expected+i*n,outputs[i],4*n));
+        for (unsigned i=0;i<65536;++i) assert(ctx->vtcm[size+i]==0xa7);
+        ctx->vtcm_bytes=prev_grant;
     }
     if (k>=n && m%64==0) {
         for (unsigned i=0;i<m;++i) outputs[i]=(float *)sources[i];
@@ -295,6 +317,11 @@ int main(void) {
     qx_dsp_context ctx={0};
     int enabled;
     assert(!qx_dsp_dense64_workspace(&ctx,2048,&enabled) && enabled && ctx.vtcm==vtcm);
+    /* Multiple full banks, a final four-channel tail, an odd last row,
+       a partial bank and a grant too small for extra output tiles. */
+    projection(&ctx,8,65,1060,256,8);
+    projection(&ctx,11,133,1568,512,4);
+    projection(&ctx,30,64,1056,256,0);
     projection(&ctx,30,64,260,8192,8);
     projection(&ctx,30,64,8192,256,8);
     projection(&ctx,30,32,512,2048,4);

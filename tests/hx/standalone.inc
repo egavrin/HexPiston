@@ -97,6 +97,10 @@ int qx_dma_start(qx_dma *d,const void *s,size_t sb,size_t so,void *v,size_t gb,s
 qx_compact_workers *qx_workers_for_matrix(qx_dsp_context *ctx,unsigned type,unsigned m,unsigned n,unsigned k) { return NULL; }
 /* In the projection test, defer writes until join. This checks bank lifetime
    and panel partitioning without relying on QuRT scheduling in the simulator. */
+#ifdef QX_SIM_TIME_WORKERS
+#include <hexagon_sim_timer.h>
+static uint64_t worker_cycles;
+#endif
 static unsigned worker_count;
 static qx_worker_job pending;
 static void *pending_arg;
@@ -106,7 +110,13 @@ void qx_workers_run(qx_dsp_context *ctx,qx_worker_job job,void *arg) {
     if (sim_pending) ++sim_overlap;
 #endif
     unsigned count=worker_count ? worker_count : 1;
+#ifdef QX_SIM_TIME_WORKERS
+    uint64_t start=hexagon_sim_read_pcycles();
+#endif
     for (unsigned i=count;i;--i) job(arg,i-1,count);
+#ifdef QX_SIM_TIME_WORKERS
+    if (worker_count) worker_cycles+=hexagon_sim_read_pcycles()-start;
+#endif
 }
 qx_compact_workers *qx_workers_for_dense(qx_dsp_context *ctx) {
     return worker_count ? (qx_compact_workers *)&worker_count : NULL;
@@ -117,7 +127,13 @@ void qx_workers_start_job(qx_compact_workers *p,qx_worker_job j,void *arg) {
 }
 void qx_workers_join_job(qx_compact_workers *p) {
     assert(pending);
+#ifdef QX_SIM_TIME_WORKERS
+    uint64_t start=hexagon_sim_read_pcycles();
+#endif
     for (unsigned i=worker_count;i;--i) pending(pending_arg,i-1,worker_count);
+#ifdef QX_SIM_TIME_WORKERS
+    if (worker_count) worker_cycles+=hexagon_sim_read_pcycles()-start;
+#endif
     pending=NULL;
     pending_arg=NULL;
 }
