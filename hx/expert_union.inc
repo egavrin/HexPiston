@@ -1,4 +1,4 @@
-/* Four records in flight. While DMA fills i+1, HVX projects gate/up for
+/* Up to four records in flight. While DMA fills i+1, HVX projects gate/up for
    i and down for i-2. The owner prepares the middle rows for i-1. No
    transfer has to finish in the short time it takes to apply SwiGLU. */
 enum {
@@ -79,11 +79,13 @@ int qx_dsp_expert_union(qx_dsp_context *ctx,const uint64_t *sources,unsigned n,u
     *done=0;
     qx_dma *dma=ctx->expert_dma;
     unsigned grant=ctx->vtcm_bytes;
-    if (n<4 || bytes!=UNION_BYTES || !prepared || !ctx->locked || !dma || !ctx->stream_dma ||
+    unsigned reserved=3*TILE+sizeof(union_scratch);
+    if (n<3 || bytes!=UNION_BYTES || !prepared || !ctx->locked || !dma || !ctx->stream_dma ||
         ctx->expert_pipeline_mode==QX_EXPERT_REFERENCE ||
-        grant<3*TILE+sizeof(union_scratch)+UNION_SLOTS*UNION_BYTES ||
+        grant<reserved+3*UNION_BYTES ||
         dma_busy(ctx) || qx_dma_open(dma)) return 0;
-    unsigned off=(grant-UNION_SLOTS*UNION_BYTES)&~127u;
+    unsigned slots=grant>=reserved+UNION_SLOTS*UNION_BYTES?UNION_SLOTS:3;
+    unsigned off=(grant-slots*UNION_BYTES)&~127u;
     union_scratch *s=(union_scratch *)(ctx->vtcm+3*TILE);
     uint8_t *ring=ctx->vtcm+off;
     qx_compact_workers *workers=qx_workers_for_dense(ctx);
@@ -97,30 +99,40 @@ int qx_dsp_expert_union(qx_dsp_context *ctx,const uint64_t *sources,unsigned n,u
         for (unsigned r=0;r<routes[e].count;++r) used|=1u<<routes[e].pick[r];
     for (unsigned r=0;r<QX_EXPERT_INPUTS;++r)
         if (used&(1u<<r)) memcpy(s->sum[r],output[r],sizeof(s->sum[r]));
-    for (unsigned i=0;i<n+2;++i) {
-        if (i<n && (rc=wait_record(ctx,dma))) return rc;
-        if (i+1<n) {
-            unsigned at=off+((i+1)%UNION_SLOTS)*bytes;
-            rc=qx_dma_start64(dma,sources[i+1],ctx->vtcm,grant,at,bytes);
+    /* Keep the four-phase clock even on a three-record grant. Skip
+       the fourth DMA, then reuse slot zero only after down has read it.
+       A missing phase propagates through all three compute stages. The
+       sentinel n denotes an idle stage, including during the drain. */
+    unsigned issued=1,gate=0,activate=n,down=n;
+    for (unsigned i=0;gate<n || activate<n || down<n;++i) {
+        if (gate<n && (rc=wait_record(ctx,dma))) return rc;
+        unsigned next=n,slot=(i+1)%UNION_SLOTS;
+        if (slot<slots && issued<n) {
+            next=issued++;
+            rc=qx_dma_start64(dma,sources[next],ctx->vtcm,grant,off+slot*bytes,bytes);
             if (rc) return rc;
         }
         expert_union_job j={.sum=s->sum,.kernel=int_panels_matmul};
-        if (i<n) {
+        if (gate<n) {
             j.gate=ring+(i%UNION_SLOTS)*bytes;
-            j.input=union_input(prepared,routes+i,s->gather);
-            j.count=routes[i].count;
+            j.input=union_input(prepared,routes+gate,s->gather);
+            j.count=routes[gate].count;
             j.pair=s->gate[i&1];
         }
-        if (i>=2) {
+        if (down<n) {
             j.down=ring+((i-2)%UNION_SLOTS)*bytes+UNION_GATE_BYTES;
             j.middle=s->middle[i&1];
-            j.route=routes+i-2;
+            j.route=routes+down;
         }
         uint64_t start=qx_dsp_ticks();
-        if (workers) qx_workers_start_job(workers,union_matrices,&j);
-        else qx_workers_run(ctx,union_matrices,&j);
-        int valid=!i || i>n || union_activate(s,(i-1)&1,routes[i-1].count);
-        if (workers) qx_workers_join_job(workers);
+        int project=j.gate || j.down;
+        if (project) {
+            if (workers) qx_workers_start_job(workers,union_matrices,&j);
+            else qx_workers_run(ctx,union_matrices,&j);
+        }
+        int valid=activate==n || union_activate(s,(i-1)&1,routes[activate].count);
+        if (project && workers) qx_workers_join_job(workers);
+        down=activate;activate=gate;gate=next;
         if (ctx->counters) {
             qx_kernel_counters *c=&ctx->counters->kernel[QX_KERNEL_EXPERT];
             uint64_t slowest=0;

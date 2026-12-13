@@ -414,7 +414,7 @@ static int stream_stage(qx_dsp_context *ctx,graph *g,routed_stage_record *first,
         if (s) rows+=s->counts[e];
         run.record[n]=r;run.id[n]=(uint8_t)e;sources[n++]=r->source;
     }
-    if (!s && n>=4) {
+    if (!s && n>=3) {
         int rc=run_expert_union(&run,sources,n,handled);
         if (rc || *handled) return rc;
     }
