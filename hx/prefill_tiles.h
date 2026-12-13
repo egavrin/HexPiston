@@ -131,11 +131,36 @@ static inline void qx_prefill_q4(const uint8_t *tile,HVX_Vector *out) {
     }
 }
 
+/* Raw v5 BF16 is row-major. Convert 64 adjacent depths per channel,
+   then transpose their 32 pairs into two consecutive HMX tiles. As in
+   the scalar packer, canonicalize NaNs while preserving the sign. */
+static inline __attribute__((always_inline)) void qx_prefill_bf16(
+        const uint8_t *src,unsigned rows,unsigned k,HVX_Vector *out) {
+    const HVX_Vector mask=Q6_V_vsplat_R(0xffff0000u);
+    for (unsigned i=0;i<k;i+=64) {
+        HVX_Vector lane[32];
+#pragma clang loop unroll(full)
+        for (unsigned r=0;r<32;++r) {
+            HVX_Vector x=r<rows?qx_int_load(src+2*((size_t)r*k+i)):Q6_V_vzero();
+            HVX_Vector a=Q6_Vw_vasl_VwR(x,16),b=Q6_V_vand_VV(x,mask);
+            HVX_Vector half=Q6_Vhf_vcvt_VsfVsf(a,b);
+            HVX_Vector magnitude=Q6_V_vand_VV(x,Q6_Vh_vsplat_R(0x7fff));
+            HVX_VectorPred is_nan=Q6_Q_vcmp_gt_VuhVuh(magnitude,Q6_Vh_vsplat_R(0x7f80));
+            HVX_Vector nan=Q6_V_vor_VV(Q6_V_vand_VV(x,Q6_Vh_vsplat_R(0x8000)),Q6_Vh_vsplat_R(0x7e00));
+            lane[r]=Q6_V_vmux_QVV(is_nan,nan,half);
+        }
+        qx_int_transpose(lane,5);
+#pragma clang loop unroll(full)
+        for (unsigned d=0;d<32;++d) out[i/2+d]=lane[d];
+    }
+}
+
 /* One complete 32-row panel. K is a multiple of 256. The input may be an
    unaligned staged record. The caller provides 32*k halfwords in VTCM. */
 static inline void qx_prefill_weights(unsigned base,const uint8_t *panel,unsigned k,uint16_t *dst) {
     HVX_Vector *out=(HVX_Vector *)dst;
-    if (base==8) {
+    if (base==30) qx_prefill_bf16(panel,32,k,out);
+    else if (base==8) {
         for (unsigned i=0;i<k/32;++i) qx_prefill_q8(panel+32*34*i,out+16*i);
     } else if (base==10) {
         for (unsigned b=0;b<k/256;++b) qx_prefill_q2(panel+QX_Q2_K_TILE_BYTES*b,out+128*b);

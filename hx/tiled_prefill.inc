@@ -31,9 +31,10 @@ static void expand_prefill_bank(void *arg,unsigned index,unsigned workers) {
         const uint8_t *src=job->src+p*job->panel_bytes;
         uint16_t *dst=job->dst+p*WIDTH*job->k;
         if (p+1==job->panels && job->last_lanes<WIDTH) {
-            /* The final Q8_0 panel is unpadded. Never load a full vector
-               from a short plane at the end of its mapping. */
-            expand_short_q8(src,job->last_lanes,job->k,dst);
+            /* Both injection matrices end in four unpadded channels.
+               Never read a plane or row beyond the mapped weights. */
+            if (job->base==30) qx_prefill_bf16(src,job->last_lanes,job->k,(HVX_Vector *)dst);
+            else expand_short_q8(src,job->last_lanes,job->k,dst);
         } else qx_prefill_weights(job->base,src,job->k,dst);
     }
 }
@@ -72,9 +73,9 @@ static void pack_expert_middle(void *arg,unsigned index,unsigned workers) {
 
 static int project_tiled(qx_dsp_context *ctx,unsigned type,unsigned m,unsigned n,unsigned k,
                          const uint16_t *input,const uint8_t *weights,float *out,enum prefill_stage stage) {
-    unsigned base=qx_k_tile_base(type);
+    unsigned base=type==30?30:qx_k_tile_base(type);
     if (!base || m<=QX_INT_MAX_ROWS || m>QX_PREFILL_MAX_ROWS || n<WIDTH || n>248320 ||
-        (base!=8 && n%WIDTH) || !k || k%256 || k>8192 ||
+        (base!=8 && base!=30 && n%WIDTH) || !k || k%256 || k>8192 ||
         !ctx || (!input && stage!=PREFILL_DOWN) || !weights || !out) return 0;
     unsigned panels=(m+WIDTH-1)/WIDTH,columns=(n+WIDTH-1)/WIDTH,depth=k/WIDTH;
     unsigned stripe_words=WIDTH*k,stripe_bytes=stripe_words*2;

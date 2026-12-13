@@ -271,7 +271,7 @@ extern "C" int qx_dsp_compact_matmul(qx_dsp_context *ctx,unsigned type,unsigned 
     /* The integer path reads the FP16 rows directly, so it runs before the HMX activation packing. */
     int rc=0;
     if (ctx && a && qx_dsp_int_matmul(ctx,type,m,n,k,a,raw,stride,y,&rc,nullptr)) return rc;
-    if (m<=32 && qx_k_tile_base(type)) {
+    if (m<=32 && (type==30 || qx_k_tile_base(type))) {
         int handled=qx_dsp_tiled_prefill(ctx,type,m,n,k,a,raw,y);
         if (handled) return handled<0?handled:0;
     }

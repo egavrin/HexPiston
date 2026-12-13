@@ -638,7 +638,7 @@ static int matrix(qx_dsp_context *ctx,graph *g,const qg_request *p,const void *w
         unsigned paired=g->running==QG_SLAB_START && g->slab->pair==SLAB_PAIR_PREFIX;
         if ((g->pos+m*(1+paired))/4<=512) return 0;
     }
-    if ((dense_version || qx_k_tile_base(type)) && !p->flag && m==QG_CHUNK && g->running==QG_SLAB_START &&
+    if ((dense_version || type==30 || qx_k_tile_base(type)) && !p->flag && m==QG_CHUNK && g->running==QG_SLAB_START &&
         (g->slab->pair==SLAB_PAIR_PREFIX || g->slab->pair==SLAB_PAIR_SUFFIX) &&
         g->rows!=g->slab->pair_rows) {
         int rc=matrix_dense_pair(ctx,g,p,weights,bytes,type,dense_version);
