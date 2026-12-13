@@ -1,6 +1,6 @@
-/* Up to four records in flight. While workers load i+1, HVX projects gate/up for
-   i and down for i-2. The owner prepares the middle rows for i-1. No
-   transfer has to finish in the short time it takes to apply SwiGLU. */
+/* Workers load record i on their own DMA channels while projecting
+   gate/up for i-1 and down for i-3. The owner prepares the middle
+   rows for i-2. A worker must drain its transfer before returning. */
 enum {
     UNION_SLOTS=4, UNION_GATE_TILE=WIDTH*672, UNION_DOWN_TILE=WIDTH*220,
     UNION_GATE_BYTES=1024*672, UNION_BYTES=UNION_GATE_BYTES+2048*220
@@ -35,8 +35,8 @@ static void union_matrices(void *arg,unsigned index,unsigned workers) {
         qx_dma *dma=j->dma+index;
         unsigned first=128*((UNION_BYTES/128)*index/workers);
         unsigned end=128*((UNION_BYTES/128)*(index+1)/workers);
-        int rc=qx_dma_open(dma);
-        if (!rc) rc=qx_dma_start64(dma,j->source+first,j->next,UNION_BYTES,first,end-first);
+        if (qx_dma_open(dma)) { j->status[index]=QX_TILE_FALLBACK;return; }
+        int rc=qx_dma_start64(dma,j->source+first,j->next,UNION_BYTES,first,end-first);
         if (rc) { j->status[index]=rc; return; }
     }
     uint64_t start=qx_dsp_ticks();
@@ -90,13 +90,11 @@ static const qx_int_row *union_input(const qx_int_row *rows,const qx_expert_rout
 int qx_dsp_expert_union(qx_dsp_context *ctx,const uint64_t *sources,unsigned n,unsigned bytes,
                         const qx_expert_route *routes,const void *prepared,float *const *output,unsigned *done) {
     *done=0;
-    qx_dma *dma=ctx->expert_dma;
     unsigned grant=ctx->vtcm_bytes;
     unsigned reserved=3*TILE+sizeof(union_scratch);
-    if (n<3 || bytes!=UNION_BYTES || !prepared || !ctx->locked || !dma || !ctx->stream_dma ||
+    if (n<3 || bytes!=UNION_BYTES || !prepared || !ctx->locked || !ctx->stream_dma ||
         ctx->expert_pipeline_mode==QX_EXPERT_REFERENCE ||
-        grant<reserved+3*UNION_BYTES ||
-        dma_busy(ctx) || qx_dma_open(dma)) return 0;
+        grant<reserved+3*UNION_BYTES || dma_busy(ctx)) return 0;
     unsigned slots=grant>=reserved+UNION_SLOTS*UNION_BYTES?UNION_SLOTS:3;
     unsigned off=(grant-slots*UNION_BYTES)&~127u;
     union_scratch *s=(union_scratch *)(ctx->vtcm+3*TILE);
@@ -105,52 +103,54 @@ int qx_dsp_expert_union(qx_dsp_context *ctx,const uint64_t *sources,unsigned n,u
     uint8_t *ring=ctx->vtcm+off;
     qx_compact_workers *workers=qx_workers_for_dense(ctx);
     ctx->expert_heap_peak=0;
-    int rc=qx_dma_start64(dma,sources[0],ctx->vtcm,grant,off,bytes);
-    if (rc) return rc;
     /* A later nonfinite middle row can decline this entire segment.
        Publish the running sum only after all jobs and DMA have drained. */
     unsigned used=0;
     for (unsigned e=0;e<n;++e)
         for (unsigned r=0;r<routes[e].count;++r) used|=1u<<routes[e].pick[r];
-    for (unsigned r=0;r<QX_EXPERT_INPUTS;++r)
-        if (used&(1u<<r)) memcpy(s->sum[r],output[r],sizeof(s->sum[r]));
-    /* The first transfer overlaps the sum copy. Later records are
-       complete when the workers join, before their gate can run. */
-    if ((rc=wait_record(ctx,dma))) return rc;
     /* Keep the four-phase clock even on a three-record grant. Skip
        the fourth DMA, then reuse slot zero only after down has read it.
        A missing phase propagates through all three compute stages. The
        sentinel n denotes an idle stage, including during the drain. */
-    unsigned issued=1,gate=0,activate=n,down=n;
-    for (unsigned i=0;gate<n || activate<n || down<n;++i) {
+    unsigned issued=0,gate=n,activate=n,down=n;
+    for (unsigned i=0;issued<n || gate<n || activate<n || down<n;++i) {
         expert_union_job j={.sum=s->sum,.kernel=int_panels_matmul,.dma=ctx->stream_dma};
-        unsigned next=n,slot=(i+1)%UNION_SLOTS;
+        unsigned next=n,slot=i%UNION_SLOTS;
         if (slot<slots && issued<n) {
             next=issued++;
             j.source=sources[next];
             j.next=ring+slot*bytes;
         }
         if (gate<n) {
-            j.gate=ring+(i%UNION_SLOTS)*bytes;
+            j.gate=ring+((i-1)%UNION_SLOTS)*bytes;
             j.input=union_input(prepared,routes+gate,rows->gather);
             j.count=routes[gate].count;
-            j.pair=s->gate[i&1];
+            j.pair=s->gate[(i-1)&1];
         }
         if (down<n) {
-            j.down=ring+((i-2)%UNION_SLOTS)*bytes+UNION_GATE_BYTES;
-            j.middle=rows->middle[i&1];
+            j.down=ring+((i-3)%UNION_SLOTS)*bytes+UNION_GATE_BYTES;
+            j.middle=rows->middle[(i-1)&1];
             j.route=routes+down;
         }
         uint64_t start=qx_dsp_ticks();
-        int project=j.gate || j.down;
+        int project=j.next || j.gate || j.down;
         if (project) {
             if (workers) qx_workers_start_job(workers,union_matrices,&j);
             else qx_workers_run(ctx,union_matrices,&j);
         }
-        unsigned bank=(i-1)&1;
+        if (!i) {
+            for (unsigned r=0;r<QX_EXPERT_INPUTS;++r)
+                if (used&(1u<<r)) memcpy(s->sum[r],output[r],sizeof(s->sum[r]));
+        }
+        unsigned bank=i&1;
         int valid=activate==n || union_activate(s->gate[bank],rows->middle[bank],routes[activate].count);
         if (project && workers) qx_workers_join_job(workers);
-        for (unsigned w=0;w<QX_WORKER_MAX;++w) if (j.status[w]) return j.status[w];
+        /* An unavailable channel declines the union. An actual transfer
+           failure takes precedence, since its source may still be live. */
+        for (unsigned w=0;w<QX_WORKER_MAX;++w) {
+            if (j.status[w]==QX_TILE_FALLBACK) valid=0;
+            else if (j.status[w]) return j.status[w];
+        }
         down=activate;activate=gate;gate=next;
         if (ctx->counters) {
             qx_kernel_counters *c=&ctx->counters->kernel[QX_KERNEL_EXPERT];

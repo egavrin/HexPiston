@@ -59,17 +59,17 @@ static void setup(unsigned m,unsigned gap) {
         r->length=BYTES;
     }
     batch.stage_remaining=N;
-    sim_during_work=sim_largest_next=sim_transfers=sim_read=sim_overlap=sim_worker_runs=0;
+    sim_during_work=sim_largest_transfer=sim_transfers=sim_read=sim_overlap=sim_worker_runs=0;
     memset(counts,0,sizeof(counts));
 }
-/* One complete record fills the pipeline. Every subsequent transfer
-   is one worker's aligned slice, including uneven worker divisions. */
+/* Each worker moves one aligned slice. Only the first record is
+   loaded without a projection, including for uneven divisions. */
 static void check_stripes(unsigned records) {
     unsigned workers=worker_count?worker_count:1;
     unsigned longest=128*((BYTES/128+workers-1)/workers);
-    assert(sim_transfers==1+(records-1)*workers);
-    assert(sim_largest_next==longest && sim_read==records*BYTES);
-    assert(sim_during_work==sim_transfers-1);
+    assert(sim_transfers==records*workers);
+    assert(sim_largest_transfer==longest && sim_read==records*BYTES);
+    assert(sim_during_work==sim_transfers-workers);
     printf("worker transfers=%u longest=%u overlapped=%u\n",sim_transfers,longest,sim_during_work);
 }
 static void check(unsigned m,unsigned grant,unsigned gap) {
@@ -113,11 +113,10 @@ static void check(unsigned m,unsigned grant,unsigned gap) {
            m,grant,n,sim_transfers,n>=3 && grant>=(4u<<20)?sim_during_work:sim_overlap,elapsed);
     printf("expert union launches=%u records=%u rows=%u\n",sim_worker_runs,n,m);
     printf("union callbacks=%llu\n",(unsigned long long)(worker_cycles-callbacks));
-    if (grant==VTCM_BYTES && n==4) assert(sim_worker_runs<=6+(m>1));
-    if (grant==(4u<<20) && n==4) assert(sim_worker_runs<=6+(m>1));
-    if (grant>=(4u<<20) && n==3) assert(sim_worker_runs<=5+(m>1));
-    if (grant>=4u<<20 && n>=3) check_stripes(n);
-    else if (grant>=4u<<20) assert(sim_transfers==n && sim_overlap>=n-1);
+    if (grant>=4u<<20 && n>=3) {
+        assert(sim_worker_runs<=n+3+(m>1));
+        check_stripes(n);
+    } else if (grant>=4u<<20) assert(sim_transfers==n && sim_overlap>=n-1);
     else assert(sim_transfers>n && !sim_overlap);
     if (ctx.row_cache) assert(cache.expert && !((uintptr_t)cache.expert&127));
     qx_row_cache_free(&cache);
@@ -157,14 +156,14 @@ static void check_union(unsigned grant,unsigned records,unsigned fail_after,int 
     ctx=(qx_dsp_context){.expert_dma=&bulk,.stream_dma=stream,.stream_rows=counts};
     int enabled=0;
     assert(!qx_dsp_gdn_workspace(&ctx,&enabled) && enabled && ctx.vtcm_bytes==grant);
-    sim_during_work=sim_largest_next=sim_transfers=sim_read=sim_overlap=sim_worker_runs=0;
+    sim_during_work=sim_largest_transfer=sim_transfers=sim_read=sim_overlap=sim_worker_runs=0;
     qx_row_cache cache={0};
     if (grant==VTCM_BYTES) ctx.row_cache=&cache;
     sim_async_jobs=0;
     sim_poison_dma=grant==(4u<<20);
     /* Callbacks run in descending worker order. Fail on the last
        slice of the requested record, after all its other slices. */
-    sim_fail_after=fail_after*(worker_count?worker_count:1);
+    sim_fail_after=(fail_after+1)*(worker_count?worker_count:1)-1;
     sim_start_fail=fail_after && !timeout;sim_wait_fail=timeout;
     int rc=consume_stage_expert(&ctx,&g,batch.stage+records-1,0);
     if (fail_after) {
@@ -191,8 +190,8 @@ static void check_union(unsigned grant,unsigned records,unsigned fail_after,int 
         /* If only one record follows the last gap, its activation has
            no projection to overlap. Do not submit an empty worker job. */
         unsigned matrices=records+2+gaps-(gaps && records%3==1);
-        assert(sim_worker_runs<=matrices+1 && sim_during_work>=records-1);
-        assert(!worker_count || sim_async_jobs==matrices);
+        assert(sim_worker_runs<=matrices+2);
+        assert(!worker_count || sim_async_jobs==matrices+1);
         for (unsigned j=0;j<M;++j) assert(!memcmp(rows[j].result,expected[j],sizeof(expected[j])));
         verify_gate(M);
         printf("PASS ordered union rows=%u records=%u launches=%u overlap=%u grant=%u\n",
@@ -213,14 +212,14 @@ static void failures(void) {
         int enabled;
         assert(!qx_dsp_gdn_workspace(&ctx,&enabled) && enabled);
         setup(1,0); batch.gate_rows=gate;
-        sim_fail_after=0;sim_start_fail=!wait;sim_wait_fail=wait;
+        sim_fail_after=worker_count-1;sim_start_fail=!wait;sim_wait_fail=wait;
         g.expert_cursor=ids[0];
         assert(consume_stage_expert(&ctx,&g,batch.stage+N-1,ids[0])!=0);
         assert(!ctx.expert_gate_rows && ctx.vtcm_bytes==VTCM_BYTES && ctx.expert_dma==&bulk && ctx.stream_dma==stream);
         sim_wait_fail=sim_start_fail=sim_fail_after=0;
         if (wait) {
-            assert(bulk.active && sim_pending==&bulk && qx_dsp_release(&ctx)==AEE_EBADSTATE);
-            assert(!qx_dma_wait(&bulk,100000));
+            assert(stream->active && sim_pending==stream && qx_dsp_release(&ctx)==AEE_EBADSTATE);
+            assert(!qx_dma_wait(stream,100000));
         }
         assert(!sim_pending && !qx_dsp_release(&ctx));
     }

@@ -90,7 +90,7 @@ static size_t sim_from,sim_length;
 #ifdef QX_SIM_TIME_WORKERS
 #include <hexagon_sim_timer.h>
 static uint64_t sim_dma_begin;
-static unsigned sim_during_work,sim_largest_next;
+static unsigned sim_during_work,sim_largest_transfer;
 #endif
 int qx_dma_start64(qx_dma *d,uint64_t s,void *v,size_t gb,size_t vo,size_t n) {
     assert(d && !d->active && sim_expert && s>=SIM_EXPERT_VA && s+n<=SIM_EXPERT_VA+sim_bytes);
@@ -107,7 +107,7 @@ int qx_dma_start64(qx_dma *d,uint64_t s,void *v,size_t gb,size_t vo,size_t n) {
     sim_length=n;
     d->active=1;
 #ifdef QX_SIM_TIME_WORKERS
-    if (sim_transfers>1 && n>sim_largest_next) sim_largest_next=n;
+    if (n>sim_largest_transfer) sim_largest_transfer=n;
     sim_dma_begin=hexagon_sim_read_pcycles();
 #endif
     return 0;
