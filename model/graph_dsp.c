@@ -171,6 +171,10 @@ typedef struct {
     };
     unsigned prepared,checked,ready_called,ready_mask,filled,group_end,head_next_pc;
     unsigned indexed;
+#ifdef __hexagon__
+    qx_int_row *gate_rows;
+    int gate_state;
+#endif
     uint8_t selected[QG_EXPERTS];
     routed_stage_record stage[QG_RESUME_REFS];
     unsigned stage_remaining;
@@ -241,7 +245,12 @@ static void *graph_malloc(graph *g,size_t bytes) {
 static uint64_t retained(const graph *g) {
     uint64_t bytes=(uint64_t)g->plan_count*sizeof(qg_instruction)+g->bank_bytes[0]+g->bank_bytes[1]-g->mapped_bytes+sizeof(*g)+(uint64_t)g->row_capacity*sizeof(token_row);
     if (g->slab) bytes+=g->slab->bytes;
-    if (g->batch) bytes+=sizeof(*g->batch);
+    if (g->batch) {
+        bytes+=sizeof(*g->batch);
+#ifdef __hexagon__
+        if (g->batch->gate_rows) bytes+=2*QG_MTP_RESIDENT_ROWS*sizeof(qx_int_row);
+#endif
+    }
     if (g->df) {
         bytes+=sizeof(*g->df)+(uint64_t)g->df->pages*QG_CHUNK*QG_H*2;
         if (g->df->state.work) bytes+=sizeof(qx_df_work);
@@ -374,6 +383,9 @@ int qx_dsp_graph_close(void *state) {
         mtp_release_prefix(g);
         free(g->attn[40].kv); free(g->attn[40].index); free(g->mtp);
     }
+#ifdef __hexagon__
+    if (g->batch) free(g->batch->gate_rows);
+#endif
     free_slab(g->slab); free(g->plan); free(g->batch);
 #ifdef QX_PREFILL_PROFILE
     free(g->capture);
@@ -1418,7 +1430,12 @@ static void route_scores(float *scores,const float *x,const void *w,int bf16) {
 /* Keep the aligned activation tile on the 256 KiB queue stack. A worker
    owns only its partition of the output and reads the same six rows. */
 static __attribute__((noinline)) void route(qx_dsp_context *ctx,graph *g,const void *w,int bf16,uint32_t *ids) {
-    if (g->batch) g->batch->indexed=g->batch->prepared=0;
+    if (g->batch) {
+        g->batch->indexed=g->batch->prepared=0;
+#ifdef __hexagon__
+        g->batch->gate_state=0;
+#endif
+    }
 #if defined(__HEXAGON_ARCH__) && __HEXAGON_ARCH__ >= 81
     float input[QX_INT_MAX_ROWS][QG_H] __attribute__((aligned(128)));
     float tile[QX_INT_MAX_ROWS][QG_EXPERTS+1];
@@ -1462,6 +1479,49 @@ static __attribute__((noinline)) void route(qx_dsp_context *ctx,graph *g,const v
         memset(r->result,0,sizeof(r->result));
     }
 }
+#ifdef __hexagon__
+/* Verification repeatedly selects subsets of the same router inputs.
+   Prepare each token once per layer, independently of expert order. */
+typedef struct {
+    routed_batch *batch;
+    unsigned count;
+    int failed[QG_MTP_RESIDENT_ROWS];
+} gate_job;
+static void prepare_gate_rows(void *arg,unsigned index,unsigned workers) {
+    gate_job *job=arg;
+    routed_batch *b=job->batch;
+    const uint16_t *in=job->count==1?b->input:b->converted;
+    for (unsigned j=index;j<job->count;j+=workers)
+        job->failed[j]=qx_int_quantize(in+j*QG_H,QG_H,b->gate_rows+j);
+}
+static const qx_int_row *prepared_gate(qx_dsp_context *ctx,routed_batch *b,unsigned count,
+                                       const unsigned *picked,unsigned m) {
+    if (!b->gate_rows || b->gate_state<0) return NULL;
+    if (!b->gate_state) {
+        gate_job job={.batch=b,.count=count};
+        if (count>1) qx_workers_run(ctx,prepare_gate_rows,&job);
+        else prepare_gate_rows(&job,0,1);
+        for (unsigned j=0;j<count;++j) if (job.failed[j]) {
+            b->gate_state=-1;
+            return NULL;
+        }
+        b->gate_state=1;
+    }
+    if (picked[m-1]-picked[0]+1==m) return b->gate_rows+picked[0];
+
+    /* A Q2_K panel uses natural word order, per-block scales and half
+       sums. Leave the other representations and quantizer scratch alone. */
+    qx_int_row *out=b->gate_rows+QG_MTP_RESIDENT_ROWS;
+    for (unsigned j=0;j<m;++j) {
+        const qx_int_row *in=b->gate_rows+picked[j];
+        graph_copy(out[j].q,in->q,QG_H);
+        graph_copy(out[j].uhalf,in->uhalf,QG_H/32*sizeof(*in->uhalf));
+        memcpy(out[j].scale,in->scale,QG_H/256*sizeof(float));
+    }
+    return out;
+}
+#endif
+
 /* With a nonzero source, the record is extended: length bytes at that DSP address, and w is unused. */
 static int expert(qx_dsp_context *ctx,graph *g,unsigned id,const uint8_t *w,const uint32_t *types,
                   uint64_t source,uint32_t length) {
@@ -1496,7 +1556,17 @@ static int expert(qx_dsp_context *ctx,graph *g,unsigned id,const uint8_t *w,cons
         if (!a || !y) { free(a);free(y);return -2; }
         for (unsigned j=0;j<m;++j) qx_half_rows(g->rows[picked[j]].mixed,QG_H,a+j*QG_H);
     }
+#ifdef __hexagon__
+    if (resident && types[0]==QX_TYPE_Q2_K_TILED && types[1]==types[0]) {
+        uint64_t start=qx_dsp_ticks();
+        ctx->expert_gate_rows=prepared_gate(ctx,b,g->count,picked,m);
+        qx_dsp_count_total(ctx,QX_KERNEL_EXPERT,start);
+    }
+#endif
     int rc=source ? qx_dsp_extended_expert(ctx,m,a,source,length,types,y) : qx_dsp_compact_expert(ctx,m,a,w,types,y);
+#ifdef __hexagon__
+    ctx->expert_gate_rows=NULL;
+#endif
     unsigned workspace=qx_dsp_workspace_bytes(ctx);
     if (workspace>g->peak_vtcm) g->peak_vtcm=workspace;
     if (!rc) {

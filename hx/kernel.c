@@ -866,8 +866,14 @@ static int expert_impl(qx_dsp_context *ctx, uint32_t m, uint32_t h, uint32_t f,
     unsigned stride=types?qx_dsp_row_bytes(types[0],h):0;
     int fused=0;
     ctx->stream_expert=1;
-    if (!rc && types && types[0]==types[1] && stride && (const uint8_t *)up==(const uint8_t *)gate+(size_t)f*stride)
-        fused=qx_dsp_int_matmul(ctx,types[0],m,2*f,h,x,(const uint8_t *)gate,stride,g,&rc,NULL);
+    if (!rc && types && types[0]==types[1] && stride && (const uint8_t *)up==(const uint8_t *)gate+(size_t)f*stride) {
+        if (ctx->expert_gate_rows && tiled_int && types[0]==QX_TYPE_Q2_K_TILED) {
+            uint64_t start=qx_dsp_ticks();
+            rc=qx_dsp_int_tiles(ctx,types[0],2*f,h,(const uint8_t *)gate,stride,ctx->expert_gate_rows,m,g);
+            qx_dsp_count_total(ctx,QX_KERNEL_EXPERT,start);
+            fused=1;
+        } else fused=qx_dsp_int_matmul(ctx,types[0],m,2*f,h,x,(const uint8_t *)gate,stride,g,&rc,NULL);
+    }
     /* Only the integer path reads tiled weights. The caller converts them back to GGUF rows for the other paths. */
     int tiled=types && qx_k_tile_base(types[0]);
     if (!rc && !fused && tiled) rc=QX_TILE_FALLBACK;

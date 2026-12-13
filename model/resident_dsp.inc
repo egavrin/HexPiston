@@ -32,6 +32,10 @@ static int install_plan(graph *g,qg_request p,const uint8_t *data,size_t bytes) 
     }
     if (layer!=40 || head_rows!=QG_VOCAB) goto invalid;
     if (!(g->batch=calloc(1,sizeof(*g->batch)))) { free(plan); return -2; }
+#ifdef __hexagon__
+    /* Optional. Allocation failure retains the ordinary prepared-row cache. */
+    g->batch->gate_rows=memalign(128,2*QG_MTP_RESIDENT_ROWS*sizeof(qx_int_row));
+#endif
     g->plan=plan; g->plan_count=p.rows; g->trunk_count=trunk_count; g->epoch=p.id; record_peak(g,0); return 0;
 invalid:
     free(plan); return -1;
