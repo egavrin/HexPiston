@@ -353,7 +353,7 @@ static int consume_record(void *owner,unsigned i,const uint8_t *data) {
     int rc;
     if (g->running==QG_SLAB_START) {
         if (g->slab->expert!=run->id[i]) return -1;
-        /* One staged record covers every wide batch and the integer tail. */
+        /* One staged record covers the full expert, including its final tile. */
         rc=slab_apply_expert(run->ctx,g,run->id[i],data,r->spec.type,QG_SLAB_MAX,NULL);
     } else rc=expert(run->ctx,g,run->id[i],data,r->spec.type,0,r->length);
     if (!rc) rc=stage_consumed(run->ctx,g,r);

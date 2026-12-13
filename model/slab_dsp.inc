@@ -238,7 +238,7 @@ static int slab_groups(prefill_slab *s,void *output) {
     if (s->starts[QG_EXPERTS]!=s->count*QG_TOP) return -1;
     for (unsigned row=0;row<s->count;++row) {
         if (row==QG_SLAB_FALLBACK) {
-            /* An expert's last one to six rows use quantized activations.
+            /* The materialized fallback quantizes the last one to six rows.
                Combining both halves must neither add nor remove such rows.
                Keep one member list and one weight read in either case. */
             for (unsigned e=0;e<QG_EXPERTS;++e) {
@@ -282,12 +282,10 @@ static unsigned slab_expert_width(unsigned rows,unsigned e,const uint32_t types[
     }
     return rows<QG_CHUNK?rows:QG_CHUNK;
 }
-/* Only the direct HMX path can reuse an expansion across more rows.
-   The materialized fallback has room for at most QX_PREFILL_MAX_ROWS.
-   Preserve any final quantized rows on each side of the split. */
-static inline unsigned slab_scatter_width(unsigned rows,unsigned fallback) {
-    if (fallback<QX_PREFILL_MAX_ROWS) return fallback;
-    return rows>=QX_GRAPH_MAX_ROWS?QX_GRAPH_MAX_ROWS:rows-slab_integer_tail(rows);
+/* HMX pads the last tile. A direct write needs no materialized batch,
+   so neither its size nor the fallback slab boundary splits the input. */
+static inline unsigned slab_scatter_width(unsigned rows) {
+    return rows<QX_GRAPH_MAX_ROWS?rows:QX_GRAPH_MAX_ROWS;
 }
 typedef struct {
     const qx_expert_row *rows;
@@ -324,8 +322,8 @@ static int slab_apply_expert(qx_dsp_context *ctx,graph *g,unsigned e,const uint8
 #ifdef __hexagon__
         /* The current record may live in the DMA ring. Finish all
            contributions, including the last stripe, before it is reused. */
-        if (weights && n>QX_INT_MAX_ROWS) {
-            unsigned count=slab_scatter_width(stop-offset,n);
+        if (weights) {
+            unsigned count=slab_scatter_width(end-offset);
             direct=qx_dsp_accumulate_expert(ctx,count,rows,weights,types);
             if (direct>0) n=count;
             else if (!direct && count>n) direct=qx_dsp_accumulate_expert(ctx,n,rows,weights,types);

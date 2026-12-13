@@ -85,7 +85,7 @@ int qx_dsp_tiled_rows(qx_dsp_context *ctx,unsigned type,unsigned m,unsigned n,un
    Normalized inputs, outputs and weights must be disjoint. */
 int qx_dsp_tiled_mix(qx_dsp_context *ctx,unsigned type,unsigned m,const float *const *down,
                      const uint8_t *weights,const float *const *norm,float *const *mixed);
-/* Up to QX_GRAPH_MAX_ROWS disjoint 2048-element accumulators. A return
+/* One to QX_GRAPH_MAX_ROWS disjoint 2048-element accumulators. A return
    of zero leaves all results untouched for a smaller batch or fallback. */
 typedef struct { const uint16_t *input; float *result; float scale; } qx_expert_row;
 int qx_dsp_accumulate_expert(qx_dsp_context *ctx,unsigned m,const qx_expert_row *rows,

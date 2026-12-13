@@ -353,7 +353,8 @@ static int project_tiled(qx_dsp_context *ctx,unsigned type,unsigned m,unsigned n
                          const uint16_t *input,const uint8_t *weights,float *out,enum prefill_stage stage,const prefill_rows *rows) {
     unsigned base=type==30?30:qx_k_tile_base(type);
     unsigned limit=rows?QX_GRAPH_MAX_ROWS:QX_PREFILL_MAX_ROWS;
-    if (!base || m<=QX_INT_MAX_ROWS || m>limit || n<WIDTH || n>248320 ||
+    if (!base || !m || m>limit || n<WIDTH || n>248320 ||
+        (m<=QX_INT_MAX_ROWS && !(rows && rows->expert)) ||
         (base!=8 && base!=30 && n%WIDTH) || !k || k%256 || k>8192 ||
         !ctx || !weights || (!rows && ((!input && stage!=PREFILL_DOWN) || !out))) return 0;
     const qx_expert_row *expert=rows?rows->expert:NULL;
@@ -526,7 +527,7 @@ int qx_dsp_tiled_mix(qx_dsp_context *ctx,unsigned type,unsigned m,const float *c
 
 int qx_dsp_accumulate_expert(qx_dsp_context *ctx,unsigned m,const qx_expert_row *rows,
                              const uint8_t *weights,const uint32_t types[3]) {
-    if (!ctx || !rows || !weights || !types || m<=QX_INT_MAX_ROWS || m>QX_GRAPH_MAX_ROWS ||
+    if (!ctx || !rows || !weights || !types || !m || m>QX_GRAPH_MAX_ROWS ||
         types[0]!=types[1] || !qx_k_tile_base(types[0]) || !qx_k_tile_base(types[2])) return 0;
     for (unsigned i=0;i<m;++i) if (!rows[i].input || !rows[i].result) return 0;
     const uint8_t *down=weights+2*EXPERT_F*qx_dsp_row_bytes(types[0],EXPERT_H);
