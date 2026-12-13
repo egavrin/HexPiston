@@ -99,6 +99,60 @@ static void failures(void) {
         assert(!sim_pending && !qx_dsp_release(&ctx));
     }
 }
+/* A 33- or 257-row expert runs through HMX and then one integer row.
+   Hold the packed data across that boundary. An expert above 64 rows
+   also has to work when the wide heap allocation is unavailable. */
+static void check_slab(unsigned grant,int wide) {
+    enum { M=257 };
+    static const unsigned lengths[N]={33,71,137,M};
+    static prefill_slab slab;
+    static slab_row tokens[M];
+    static float golden[M][QG_H];
+    available=grant;
+    qx_dsp_context ctx={0};
+    setup(1,0);
+    g.running=QG_SLAB_START;
+    g.slab=&slab;
+    memset(&slab,0,sizeof(slab));
+    slab.count=slab.cursor=M;slab.layer=LAYER;slab.stage=SLAB_GROUPED;
+    if (wide) assert((slab.wide=malloc(QX_PREFILL_MAX_ROWS*QG_H*6)));
+    for (unsigned j=0;j<M;++j) {
+        if (!(j%QG_CHUNK)) slab.pages[j/QG_CHUNK]=tokens+j;
+        memset(tokens[j].result,0,sizeof(tokens[j].result));
+        for (unsigned k=0;k<QG_H;++k)
+            tokens[j].input[k]=qx_half_bits(((int)((j*31+k)*451%317)-158)*0.002f);
+    }
+    unsigned at=0;
+    for (unsigned i=0;i<N;++i) {
+        slab.starts[ids[i]]=at;slab.counts[ids[i]]=lengths[i];
+        for (unsigned j=0;j<lengths[i];++j) {
+            tokens[j].route[i]=0.11f*(i+1);
+            slab.members[at++]=j*QG_TOP+i;
+        }
+    }
+    slab.counts[QG_EXPERTS]=M;slab.expert=ids[0];
+    for (unsigned i=0;i<N;++i)
+        assert(!slab_apply_expert(&ctx,&g,ids[i],weights[i],types,QG_SLAB_MAX,NULL));
+    for (unsigned j=0;j<M;++j) {
+        memcpy(golden[j],tokens[j].result,sizeof(golden[j]));
+        assert(isfinite(golden[j][0]) && golden[j][0]!=0);
+        memset(tokens[j].result,0,sizeof(tokens[j].result));
+    }
+    slab.expert=ids[0];slab.expert_offset=0;
+    ctx.expert_dma=&bulk;ctx.stream_dma=stream;
+    qg_slab_reply reply={0};
+    uint64_t start=hexagon_sim_read_pcycles();
+    assert(!slab_step(&ctx,&g,&reply));
+    uint64_t cycles=hexagon_sim_read_pcycles()-start;
+    assert(reply.step.kind==QG_NEED_BANK && reply.step.value[0]==qg_expert_key(LAYER,QG_EXPERTS));
+    assert(!batch.stage_remaining && g.resident_experts==N && slab.expert==QG_EXPERTS && !slab.expert_offset);
+    for (unsigned j=0;j<M;++j) assert(!memcmp(golden[j],tokens[j].result,sizeof(golden[j])));
+    assert(!sim_pending && ctx.vtcm_bytes==grant && !qx_dsp_release(&ctx));
+    printf("slab_stream wide=%u grant=%u records=%u transfers=%u bytes=%u overlap=%u cycles=%llu\n",
+           wide,grant,N,sim_transfers,(unsigned)sim_read,sim_overlap,cycles);
+    assert(sim_read==N*BYTES && sim_transfers==N && sim_overlap>=N-1);
+    free(slab.wide);
+}
 int main(void) {
     sim_enable_hmx();worker_count=4;
     uint32_t seed=54839;
@@ -116,6 +170,8 @@ int main(void) {
     check(3,VTCM_BYTES,1);
     check(1,3u<<20,0);
     failures();
+    check_slab(VTCM_BYTES,1);
+    check_slab(4u<<20,0);
     puts("PASS record overlap, mixed routing, ordered accumulation, small grant, gap and failure ownership");
     return 0;
 }
