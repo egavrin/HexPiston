@@ -7,7 +7,7 @@
 #undef qx_weights_raw
 
 static unsigned requested,trim,width,expected_used,commit_count,rewind_count,replay_count,primed,rounds;
-static int prefix,eos,inject_error,decline,full_head;
+static int prefix,eos,inject_error,decline,full_head,short_reply;
 static uint32_t expected_mask;
 static uint32_t input[8],answer[8];
 static const qx_tensor embedding={.type=8,.dims={QG_H,QG_VOCAB},.rank=2,.row_bytes=2176};
@@ -54,6 +54,11 @@ static int step(uint32_t op,const void *in,size_t ni,void *out,size_t no) {
         if (inject_error) return -41;
         qg_reply *r=out;
         *r=(qg_reply){.kind=QG_DONE,.count=op==QG_REPLAY_START?0:rows};
+        if (op==QG_VERIFY_START && short_reply) {
+            /* A partial reply is safe only when its last scored row
+               explicitly disproves the next proposal. */
+            r->count=short_reply==1?expected_used:short_reply==2?0:expected_used-1;
+        }
         if (op==QG_REPLAY_START) ++replay_count;
         memcpy(r->value,answer,4*r->count);
         r->value[r->count+2*QG_TIME_COUNT]=40*9;
@@ -91,7 +96,7 @@ static void check(unsigned n,unsigned accepted,unsigned remaining,unsigned posit
     if (eos) input[accepted]=QG_EOS;
     unsigned got=0;uint32_t result[QX_DF_VERIFY]={0};
     int rc=qx_model_dflash_step(m,input[0],remaining,eos,result,&got);
-    if (inject_error) assert(rc && m->failed && !got && m->position==position);
+    if (inject_error || short_reply>1) assert(rc && m->failed && !got && m->position==position);
     else {
         assert(!rc && got==accepted && !memcmp(answer,result,4*got));
         assert(m->position==position+accepted);
@@ -115,6 +120,12 @@ int main(void) {
         for (trim=2;trim<6;++trim)
             for (unsigned used=1;used<=trim;++used) check(6,used,6,617);
     trim=0;
+    short_reply=1;
+    for (prefix=0;prefix<=1;++prefix)
+        for (unsigned used=1;used<=6;++used) check(6,used,6,617);
+    short_reply=2;check(6,3,6,617);
+    short_reply=3;check(6,3,6,617);
+    short_reply=0;
     prefix=1;eos=1;check(6,2,9,10);eos=0;
     check(1,1,1,500); check(2,1,20,4094); check(1,1,20,4095);
     full_head=1;check(6,2,10,2048);full_head=0;
