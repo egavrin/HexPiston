@@ -9,3 +9,5 @@ for input in taps embeddings hidden feature; do cp "$2/$input" "$work/$input"; d
 cd "$(dirname "$0")/../.."
 test_name=dflash-core
 source tests/hx/hmx-test.inc
+# Identical inputs must produce the same bytes across scheduling changes.
+(cd "$work" && sha256sum verified.bin)

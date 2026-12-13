@@ -10,7 +10,7 @@ typedef int (*gemm_fn)(unsigned,unsigned,unsigned,const void *,const void *,floa
 static gemm_fn gemm;
 int qx_dsp_dense_matmul(qx_dsp_context *ctx,unsigned version,unsigned type,unsigned m,unsigned n,unsigned k,
                         const uint16_t *input,const void *encoded,size_t bytes,float *out) {
-    assert(ctx && type==8 && version==1 && m && m<=32 && k<=8192 && n<=6144);
+    assert(ctx && type==8 && version==1 && m && m<=32 && k<=8192 && (n<=6144 || n==2*6144));
     assert(bytes==(size_t)n*(k/32)*34);
     return gemm(m,n,k,input,encoded,out);
 }

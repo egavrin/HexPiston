@@ -57,6 +57,13 @@ int main(void) {
     printf("draft pcycles=%llu\n",(unsigned long long)(hexagon_sim_read_pcycles()-t1)); fflush(stdout);
     compare("hidden",hidden,(M-1)*DF_H);
     compare("feature",features,(M-1)*256);
+    FILE *capture=fopen("verified.bin","wb");
+    assert(capture);
+    for (unsigned l=0;l<DF_L;++l)
+        assert(fwrite(s.kv[l],2,s.limit*2*DF_K,capture)==s.limit*2*DF_K);
+    assert(fwrite(hidden,4,(M-1)*DF_H,capture)==(M-1)*DF_H);
+    assert(fwrite(features,4,(M-1)*256,capture)==(M-1)*256);
+    assert(!fclose(capture));
     puts("PASS five layers and selector projection with production Q8 kernels");
     return 0;
 }

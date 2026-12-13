@@ -145,19 +145,36 @@ def main():
             hidden = torch.full((n-1, H), float("nan"))
             feature = torch.full((n-1, 256), float("nan"))
 
+            calls = []
+
             @GEMM
             def project(m, out, k, a, w, y):
-                if w not in weights or weights[w].shape != (out, k):
-                    return -87
+                # Follow complete Q8 matrices in the actual pack. Evaluate
+                # the components separately to catch any wrong join or split.
+                parts = []
+                left = out
+                while left:
+                    if w not in weights or weights[w].shape[1] != k or weights[w].shape[0] > left:
+                        return -87
+                    t = weights[w]
+                    parts.append(t)
+                    w += t.numel() // 32 * 34
+                    left -= t.shape[0]
+                calls.append(tuple(t.shape[0] for t in parts))
                 x = np.ctypeslib.as_array((C.c_uint16 * (m*k)).from_address(a)).view(np.float16)
                 z = np.ctypeslib.as_array((C.c_float * (m*out)).from_address(y))
-                z[:] = linear(torch.from_numpy(x).reshape(m, k), weights[w]).numpy().ravel()
+                x = torch.from_numpy(x).reshape(m, k)
+                z[:] = torch.cat([linear(x, t) for t in parts], dim=1).numpy().ravel()
                 return 0
 
             inputs = [data.ctypes.data, start, count, n, taps.data_ptr(), embeds.data_ptr(),
                       kv.data_ptr(), hidden.data_ptr(), feature.data_ptr()]
             assert native(GEMM(lambda *a: -9), *inputs) != 0
             assert native(project, *inputs) == 0
+            expected_calls = ([(H,)] * 5 + [(KV, KV)] * 5
+                              + [(512,), (H, KV, KV), (H,), (512,), (FF, FF), (H,)] * 5
+                              + [(256,)])
+            assert calls == expected_calls, f"expected 41 projections, got {len(calls)}"
             ref_h, ref_p = reference(model, start, taps, embeds, expected, n)
             compare("KV", kv[:, start:base+n], expected[:, start:base+n])
             compare("hidden", hidden, ref_h)
@@ -166,7 +183,7 @@ def main():
                 args.sim_inputs.mkdir(parents=True, exist_ok=True)
                 for name, v in (("taps", taps), ("embeddings", embeds), ("hidden", ref_h), ("feature", ref_p)):
                     v.numpy().tofile(args.sim_inputs / name)
-            print(f"PASS draft context={base} append={count} rows={n}")
+            print(f"PASS draft context={base} append={count} rows={n} projections={len(calls)}")
 
 
 if __name__ == "__main__":
