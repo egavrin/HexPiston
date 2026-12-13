@@ -43,7 +43,7 @@ enum { EXPERT_H=2048, EXPERT_F=512 };
 typedef struct {
     const HVX_Vector *pairs;
     HVX_Vector *out;
-    unsigned panels;
+    unsigned rows;
 } swiglu_tiles;
 
 /* A pair of FP16 HMX output tiles already interleaves adjacent token
@@ -51,16 +51,22 @@ typedef struct {
    halves to FP32 for SwiGLU, then round once back into that same order. */
 static void pack_expert_middle(void *arg,unsigned index,unsigned workers) {
     const swiglu_tiles *job=arg;
-    enum { VECTORS=EXPERT_F*WIDTH/64 };
-    for (unsigned p=0;p<job->panels;++p) {
-        const HVX_Vector *gate=job->pairs+p*2*VECTORS;
-        for (unsigned i=index;i<VECTORS;i+=workers) {
+    enum { COLUMNS=EXPERT_F/WIDTH, VECTORS=WIDTH/2 };
+    unsigned panels=(job->rows+WIDTH-1)/WIDTH;
+    for (unsigned tile=index;tile<panels*COLUMNS;tile+=workers) {
+        unsigned p=tile/COLUMNS;
+        const HVX_Vector *gate=job->pairs+(tile+p*COLUMNS)*VECTORS;
+        HVX_Vector *out=job->out+tile*VECTORS;
+        /* Skip padded row pairs at the end of the last activation tile. */
+        unsigned pairs=(span(job->rows-p*WIDTH)+1)/2,i=0;
+        for (;i<pairs;++i) {
             HVX_VectorPair g=Q6_Wsf_vcvt_Vhf(gate[i]);
-            HVX_VectorPair u=Q6_Wsf_vcvt_Vhf(gate[i+VECTORS]);
+            HVX_VectorPair u=Q6_Wsf_vcvt_Vhf(gate[i+COLUMNS*VECTORS]);
             HVX_Vector a=Q6_Vsf_vmpy_VsfVsf(qx_silu_hvx(Q6_V_lo_W(g)),Q6_V_lo_W(u));
             HVX_Vector b=Q6_Vsf_vmpy_VsfVsf(qx_silu_hvx(Q6_V_hi_W(g)),Q6_V_hi_W(u));
-            job->out[p*VECTORS+i]=Q6_Vhf_vcvt_VsfVsf(a,b);
+            out[i]=Q6_Vhf_vcvt_VsfVsf(a,b);
         }
+        for (;i<VECTORS;++i) out[i]=Q6_V_vzero();
     }
 }
 
@@ -89,7 +95,7 @@ static int project_tiled(qx_dsp_context *ctx,unsigned type,unsigned m,unsigned n
     uint16_t *pairs=stage==PREFILL_LINEAR?NULL:a+panels*WIDTH*EXPERT_H;
     QX_PROFILE_START(ctx,pack);
     if (stage==PREFILL_DOWN) {
-        swiglu_tiles job={(const HVX_Vector *)pairs,(HVX_Vector *)a,panels};
+        swiglu_tiles job={(const HVX_Vector *)pairs,(HVX_Vector *)a,m};
         qx_workers_run(ctx,pack_expert_middle,&job);
     } else for (unsigned p=0;p<panels;++p)
         qx_pack_prefill_input(a+p*stripe_words,input+p*stripe_words,span(m-p*WIDTH),k);
