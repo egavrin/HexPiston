@@ -6,13 +6,20 @@ The acceptance targets on the OPPO Find N6 are 30 committed decode tokens/s and 
 
 Use the [build, deployment and benchmark instructions](../../README.md#build-and-run-the-text-graph). Deploy the baseline (`8738cd4`) and the candidate in separate directories. Use the same v5 pack and tokenizer throughout. Keep each executable with its own DSP library. The fixed-count driver also accepts `--revision 8738cd4` for a deployed baseline.
 
-Run the following from a checkout with the baseline in its history. The longer prompts use a byte range from that revision's README so that later edits do not change the task. These are local prompts with fixed lengths. They do not reproduce another runtime's input text.
+Run the following from a checkout with the baseline in its history. Set `base_dir` and `adir` to the **remote** directories containing the two pairs and their tokenizers. Set `draft` to the filename copied into `adir`. The driver reads the device and writes local evidence. It does not install software or purge caches.
 
 ```bash
-python3 tests/model/throughput-prompts.py /tmp/qx-inputs
+python3 tests/model/oppo-compare.py --transport "$ANDROID_TRANSPORT_ID" \
+  --baseline "$base_dir" --candidate "$adir" --draft "$adir/$draft" \
+  --pack /data/local/tmp/qwen4-hexagon-weights/Qwen4-35B-A3B-device-v5-q3k.qxpack \
+  --count 33 --repeat 2 --out /tmp/qx-oppo-33
 ```
 
-For each of `p77.txt`, `p1224.txt` and `p3340.txt` use `--count 33`, then repeat with `--count 129`. Run the baseline, the new target alone and the new target with the draft. Pass the **new target** result as `--golden` to each speculative run. Also record any baseline-to-candidate token changes. Changes in attention arithmetic can change an argmax near a tie. Confirm reported prompt lengths of 77, 1,224 and 3,340. Compare the actually allocated cache size, report first-run and repeat results separately, and alternate run order. Capture battery and thermal state alongside repeated runs. No page-cache purge is performed.
+The first pass runs the baseline, the new target alone and the new target with the draft on 77, 1,224 and 3,340 tokens. The second pass reverses the mode order. Repeat with `--count 129` and a fresh directory. For a quick check use `--lengths 77 --repeat 1`. The default budget matches the baseline's 2,040 MiB. An explicit `--cache-mib 4480` changes only the two candidate runs and marks the comparison as unequal. An allocation below the requested budget fails that run.
+
+`comparison.json` records raw rates, repeat numbers and speedups over the baseline. Each subdirectory holds the exact command, device and binary details, raw bytes, logs, timestamps, IDs and battery and thermal snapshots when available. A successful comparison requires matching output IDs and bytes between the **new target** and its speculative run. Baseline differences are recorded separately because attention arithmetic can change an argmax near a tie. The pass flag covers correctness and capture integrity. Check the two throughput flags separately.
+
+For individual runs, create the same inputs with `python3 tests/model/throughput-prompts.py /tmp/qx-inputs`. The longer prompts use a byte range from the baseline README so that later edits do not change the task. These are local prompts with fixed lengths. They do not reproduce another runtime's input text.
 
 The first prediction follows prefill. Count it once. For 33 predictions, decode throughput is `32 / (time[32] - time[0])`. This charges the engine for rejected work, read misses, draft inference and prefix recovery. Report prefill as `prompt_tokens / prefill_wall_s` together with startup and time to first prediction. Record failed runs and mismatches. A matched run below either threshold still reports its measured rates and separate goal flags in `result.json`.
 

@@ -3,6 +3,7 @@
 import argparse
 import hashlib
 import json
+import math
 import os
 from pathlib import Path
 import re
@@ -24,12 +25,18 @@ def capture(log, count):
         return matches[0]
 
     prompt = list(map(int, field(r"^prompt_ids=([0-9,]+)\s*$").split(",")))
+    startup = float(field(r"^model_open_s=[\d.]+ startup_s=([\d.]+)\s*$"))
     prefill = float(field(r"^phase=prefill step=0 wall_s=([\d.]+) "))
     rows = re.findall(r"^generated\[(\d+)\]=(\d+) elapsed_s=([\d.]+)", log, re.MULTILINE)
     if [int(i) for i, _, _ in rows] != list(range(count)):
         raise ValueError(f"expected {count} consecutive IDs, got {len(rows)}")
+    ids = [int(i) for _, i, _ in rows]
+    if len(prompt) + count > 4096 or max(prompt + ids) >= 248320:
+        raise ValueError("invalid context length or token ID")
     times = [float(t) for _, _, t in rows]
-    if any(t < s for s, t in zip(times, times[1:])) or prefill <= 0:
+    # Several committed IDs can legitimately share a timestamp.
+    if (not all(map(math.isfinite, [startup, prefill, *times])) or prefill <= 0
+            or times[0] < startup or any(t < s for s, t in zip(times, times[1:]))):
         raise ValueError("invalid phone timestamps")
     # ID 0 belongs to prefill. Include verification, rejected drafts, I/O and logging
     # between it and the final committed prediction in the measured decode interval.
@@ -40,12 +47,20 @@ def capture(log, count):
     caches = re.findall(r"^expert_cache_mib=(\d+) ", log, re.MULTILINE)
     if caches:
         metrics["cache_mib"] = int(field(r"^expert_cache_mib=(\d+) "))
+    if re.search(r"^expert_cache_mib=.* split=", log, re.MULTILINE):
+        metrics["cache_split"] = field(r"^expert_cache_mib=.* split=(profiled|equal)\s*$")
+    # The original OPPO runtime logs only the budget of each decode step.
+    budgets = {int(x) for x in re.findall(r"^expert_cache_pos=\d+ budget_bytes=(\d+) ", log, re.MULTILINE)}
+    if budgets:
+        budget = budgets.pop()
+        if budgets or budget % (1 << 20) or metrics.setdefault("cache_mib", budget >> 20) != budget >> 20:
+            raise ValueError("inconsistent expert cache allocation")
     reads = re.findall(r"^resident_profile .*? routed_source_bytes=(\d+)", log, re.MULTILINE)
     if reads:
         metrics["decode_expert_bytes"] = sum(map(int, reads))
-    return dict(prompt_ids=prompt, prompt_tokens=len(prompt), prefill_s=prefill,
+    return dict(prompt_ids=prompt, prompt_tokens=len(prompt), startup_s=startup, prefill_s=prefill,
                 prefill_tps=len(prompt) / prefill, first_prediction_s=times[0],
-                output_ids=[int(i) for _, i, _ in rows], decode_tokens=count - 1,
+                output_ids=ids, decode_tokens=count - 1,
                 decode_s=seconds, decode_tps=(count - 1) / seconds if seconds else None, **metrics)
 
 
@@ -105,7 +120,7 @@ def main():
     ap.add_argument("--count", type=int, default=33, help="total predictions, including the one from prefill")
     ap.add_argument("--out", required=True, type=Path)
     ap.add_argument("--revision", help="git revision of the deployed pair, defaults to HEAD")
-    ap.add_argument("--golden", type=Path, help="compare all prompt and generated IDs to an earlier result.json")
+    ap.add_argument("--golden", type=Path, help="compare prompt and output IDs and bytes to an earlier result.json")
     args = ap.parse_args()
     if not 1 <= args.count <= 4095:
         ap.error("--count must be between 1 and 4095")
@@ -130,8 +145,9 @@ def main():
     (args.out / "prompt.txt").write_bytes(prompt)
     (args.out / "run.sh").write_text(command + "\n")
     result = dict(revision=run("git", "rev-parse", "--verify", (args.revision or "HEAD") + "^{commit}"),
-                  model=model, command=command, driver=shlex.join(sys.argv),
+                  model=model, command=command, driver=shlex.join(sys.argv), passed=False,
                   expected=dict(predictions=args.count, decode_tps=30, prefill_tps=500,
+                                cache_mib=args.cache_mib,
                                 golden=str(args.golden) if args.golden else None),
                   prompt_sha256=hashlib.sha256(prompt).hexdigest(),
                   binaries=run(*adb, "shell", f"cd {cwd} && sha256sum qx-run libqx_rpc_skel.so tiktoken.model"),
@@ -146,14 +162,15 @@ def main():
     with (args.out / "stdout.bin").open("wb") as out, (args.out / "stderr.log").open("wb") as err:
         # Avoid Android's short adb command-line limit on long prompts.
         p = subprocess.run([*adb, "shell", "-T", "sh"], input=(command + "\n").encode(), stdout=out, stderr=err)
-    result.update(exit_code=p.returncode, host_wall_s=time.monotonic() - start)
+    result.update(exit_code=p.returncode, host_wall_s=time.monotonic() - start,
+                  output_sha256=hashlib.sha256((args.out / "stdout.bin").read_bytes()).hexdigest())
     try:
         if p.returncode:
             sys.exit(f"qx-run failed ({p.returncode}), see {args.out}/stderr.log")
         log = (args.out / "stderr.log").read_text()
         result.update(capture(log, args.count))
-        if args.cache_mib and "cache_mib" not in result:
-            sys.exit("deployed runtime did not report the selected cache budget")
+        if args.cache_mib and result.get("cache_mib") != args.cache_mib:
+            sys.exit(f"requested {args.cache_mib} MiB cache, observed {result.get('cache_mib')} MiB")
         if args.draft:
             result.update(draft_stats(log, result, args.fixed_draft, args.full_draft_head))
         result["meets_prefill_target"] = result["prefill_tps"] >= 500
@@ -161,9 +178,15 @@ def main():
                                           if result["decode_tokens"] else None)
         if args.golden:
             expected = json.loads(args.golden.read_text())
-            result["matches_golden"] = all(result[k] == expected[k] for k in ("prompt_ids", "output_ids"))
+            if not expected.get("passed", True) or expected.get("exit_code") != 0:
+                sys.exit(f"failed or incomplete golden run in {args.golden}")
+            if "output_sha256" not in expected:
+                expected["output_sha256"] = hashlib.sha256(args.golden.with_name("stdout.bin").read_bytes()).hexdigest()
+            result["matches_golden"] = all(result[k] == expected[k] for k in
+                                           ("prompt_ids", "output_ids", "prompt_sha256", "output_sha256"))
             if not result["matches_golden"]:
-                sys.exit(f"token mismatch against {args.golden}")
+                sys.exit(f"token or byte mismatch against {args.golden}")
+        result["passed"] = True
     finally:
         report.write_text(json.dumps(result, indent=2) + "\n")
     print(json.dumps({k: v for k, v in result.items() if k.endswith(("_tps", "_tokens", "_s"))}))
