@@ -14,7 +14,10 @@
    The v81 simulator runs the integer kernel and checks each row by relative L2 error.
    Q8_0 has 4 more rows in a partial final panel (as the 260-row hyperconnection projections), which
    dense_int_tail computes. */
-enum { N=64, TAIL=4, Q8_N=N+TAIL, K=512, INPUTS=INT_INPUTS, Q8_BYTES=Q8_N*(K/32)*34, IQ4_BYTES=N*(K/256)*136 };
+#ifndef QX_DENSE_INT_K
+#define QX_DENSE_INT_K 512
+#endif
+enum { N=64, TAIL=4, Q8_N=N+TAIL, K=QX_DENSE_INT_K, INPUTS=INT_INPUTS, Q8_BYTES=Q8_N*(K/32)*34, IQ4_BYTES=N*(K/256)*136 };
 
 typedef struct {
     uint8_t q8[Q8_BYTES], iq4[IQ4_BYTES];
@@ -130,17 +133,27 @@ int main(int argc,char **argv) {
         dense_int_tail_scalar(TAIL,K,panel,f.input,1,sink,TAIL);
         hexagon_sim_end_timer(); printf("tail_scalar rows=1 k=%u ",K); hexagon_sim_show_timer(stdout);
     }
-    /* Each row count gives the values of its rows in the six-row call. Q8_0 groups alternate in alignment, so
-       the kernel takes unaligned loads. */
+    /* Check that row count, the alternating 64-byte offset of Q8 blocks,
+       and unaligned DMA fringes never change any dot product. Include the
+       -128 weights and outlier rows from the independent reference above. */
     for (unsigned t=0;t<2;++t) {
         unsigned n_out=t?N:Q8_N,same=1;
         static float six[INPUTS*Q8_N],part[INPUTS*Q8_N];
+        static uint8_t copy[Q8_BYTES+128] __attribute__((aligned(128)));
         dense_int_matmul(types[t],N,K,t?f.iq4:f.q8,rows,INPUTS,six,n_out);
-        for (unsigned m=1;m<INPUTS;++m) {
-            dense_int_matmul(types[t],N,K,t?f.iq4:f.q8,rows,m,part,n_out);
-            for (unsigned j=0;j<m;++j) same&=!memcmp(part+j*n_out,six+j*n_out,N*sizeof(float));
+        uint32_t hash=2166136261u;
+        for (unsigned j=0;j<INPUTS;++j) for (unsigned i=0;i<N*sizeof(float);++i)
+            hash=(hash^((uint8_t *)(six+j*n_out))[i])*16777619u;
+        const unsigned offsets[]={0,3,64};
+        for (unsigned s=0;s<3;++s) {
+            uint8_t *at=copy+offsets[s];
+            memcpy(at,t?f.iq4:f.q8,t?IQ4_BYTES:Q8_BYTES);
+            for (unsigned m=1;m<=INPUTS;++m) {
+                dense_int_matmul(types[t],N,K,at,rows,m,part,n_out);
+                for (unsigned j=0;j<m;++j) same&=!memcmp(part+j*n_out,six+j*n_out,N*sizeof(float));
+            }
         }
-        printf("dense_int type=%u rows_1_to_5_equal_six=%u\n",types[t],same);
+        printf("dense_int type=%u rows_1_to_6_aligned_and_skewed_equal_six=%u hash=%08x\n",types[t],same,hash);
         failures+=!same;
     }
     /* Counts cover one weight pass for m rows. */
