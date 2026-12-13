@@ -443,7 +443,7 @@ static unsigned dense_panel_matmul(qx_dsp_context *ctx,const qx_activation_panel
 /* Without VTCM or the session DMA descriptors, the workers read all weights from DDR.
    A VTCM resource that failed its HMX lock fails the command, as in the HMX paths. */
 _Static_assert(QX_WORKER_MAX<=sizeof(((int_panels *)0)->busy)/sizeof(uint64_t),"one busy time per worker");
-static int run_int_panels(qx_dsp_context *ctx,int_panels *job) {
+static int run_int_panels(qx_dsp_context *ctx,int_panels *job,const uint16_t *tail) {
     if (!ctx->resource) {
         uint64_t start=qx_dsp_ticks();
         /* The same request as prepare_panel, so that a later HMX path in this command gets its workspace. */
@@ -460,7 +460,16 @@ static int run_int_panels(qx_dsp_context *ctx,int_panels *job) {
         job->ring_bytes=ctx->vtcm_bytes-HMX_WORKSPACE;
     } else if (job->extended) return AEE_EUNSUPPORTED;
     uint64_t start=qx_dsp_ticks();
-    qx_workers_run(ctx,int_panels_job,job);
+    /* A partial Q8 panel uses the original FP16 input. The owner
+       writes its final columns while the workers project whole panels. */
+    qx_compact_workers *pool=tail?qx_workers_for_dense(ctx):NULL;
+    if (pool) qx_workers_start_job(pool,int_panels_job,job);
+    else qx_workers_run(ctx,int_panels_job,job);
+    if (tail) {
+        const uint8_t *panel=job->encoded+(job->n/WIDTH)*job->unit_bytes;
+        dense_int_tail(job->stride-job->n,job->k,panel,tail,job->m,job->out+job->n,job->stride);
+    }
+    if (pool) qx_workers_join_job(pool);
     if (ctx->counters) {
         qx_kernel_counters *c=&ctx->counters->kernel[job->kind];
         uint64_t slowest=0;
@@ -485,14 +494,14 @@ int qx_dsp_int_rows(qx_dsp_context *ctx,unsigned type,unsigned n,unsigned k,cons
                     const void *rows,unsigned m,float *y) {
     int_panels job={type,n,k,raw,row_bytes,rows,m,y,n,.dma=NULL,.unit_rows=1,.kernel=qx_int_rows_matmul,
                     .kind=ctx->stream_expert?QX_KERNEL_EXPERT:QX_KERNEL_DENSE};
-    return run_int_panels(ctx,&job);
+    return run_int_panels(ctx,&job,NULL);
 }
 
 int qx_dsp_int_tiles(qx_dsp_context *ctx,unsigned type,unsigned n,unsigned k,const uint8_t *tiles,size_t row_bytes,
                      const void *rows,unsigned m,float *y) {
     int_panels job={type,n,k,tiles,QX_K_TILE_ROWS*row_bytes,rows,m,y,n,.dma=NULL,.unit_rows=QX_K_TILE_ROWS,
                     .kernel=int_panels_matmul,.kind=ctx->stream_expert?QX_KERNEL_EXPERT:QX_KERNEL_DENSE};
-    return run_int_panels(ctx,&job);
+    return run_int_panels(ctx,&job,NULL);
 }
 
 typedef struct {
@@ -546,8 +555,7 @@ static int dense_int_route(qx_dsp_context *ctx,unsigned type,unsigned m,unsigned
     if (prepared) {
         int_panels job={type,n-tail,k,encoded,qx_dense_bytes(QX_DENSE_V1,type,WIDTH,k),rows,m,out,n,.dma=NULL,
                         .unit_rows=WIDTH,.kernel=int_panels_matmul,.kind=QX_KERNEL_DENSE};
-        *rc=run_int_panels(ctx,&job);
-        if (tail) dense_int_tail(tail,k,(const uint8_t *)encoded+(size_t)(n-tail)/WIDTH*job.unit_bytes,input,m,out+n-tail,n);
+        *rc=run_int_panels(ctx,&job,tail?input:NULL);
     }
     qx_rows_release(ctx->row_cache,rows,prepared);
     if (prepared) qx_dsp_count_total(ctx,QX_KERNEL_DENSE,start);
@@ -806,7 +814,7 @@ int qx_dsp_q5_head_matmul(qx_dsp_context *ctx, const qx_q5_head_window *window,
         int_panels job={13,window->rows,QX_Q5_HEAD_K,encoded,WIDTH*QX_Q5_HEAD_ROW_BYTES,rows,m,
                         window_logits,window->rows,.dma=NULL,.unit_rows=WIDTH,.kernel=int_panels_matmul,
                         .kind=QX_KERNEL_HEAD};
-        rc=run_int_panels(ctx,&job);
+        rc=run_int_panels(ctx,&job,NULL);
     }
     if (prepared && pick && !rc) rc=pick_window(window_logits,window->rows,window->first_row,pick);
     if (rows) qx_rows_release(ctx->row_cache,rows,prepared);
