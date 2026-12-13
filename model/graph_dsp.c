@@ -99,7 +99,7 @@ typedef struct {
 } prefill_slab;
 
 enum { QG_MTP_RESIDENT_ROWS=QX_DF_VERIFY, MTP_PREFIX_ROWS=QG_MTP_RESIDENT_ROWS-1 };
-_Static_assert(QG_MTP_RESIDENT_ROWS+2*QG_TIME_COUNT<QG_VERIFY_CAPABILITIES,"Verify reply fields overlap");
+_Static_assert(QG_MTP_RESIDENT_ROWS+2*QG_TIME_COUNT<QG_VERIFY_LOGITS,"Verify reply fields overlap");
 /* A verified row updates S as decay*S + key*delta. Keep those exact
    operands, so accepting a prefix needs neither a second dot product
    nor a live reference to an evictable GDN weight bank. */
@@ -128,6 +128,7 @@ typedef struct {
     float ple[9][QG_X], tails[40][128], draft_tail[128], chain[QG_X];
     unsigned mark_pos,previous[2],draft_mark,anchor_pages;
     unsigned drafting,marked,verifying,resident_verified,replay_limit;
+    unsigned head_rows,head_logits;
     uint32_t picks[QG_MTP_RESIDENT_ROWS]; float best[QG_MTP_RESIDENT_ROWS];
 } mtp_state;
 typedef struct {
@@ -149,13 +150,15 @@ typedef struct {
        gather area for rows that selected the same expert. Both layouts
        retain the converted input until the next router resets prepared. */
     union {
+        /* The final head runs after every routed group has finished. */
+        struct { uint16_t head_input[QG_MTP_RESIDENT_ROWS*QG_H]; float logits[QG_MTP_RESIDENT_ROWS*QG_HEAD_ROWS]; };
         struct { float ready[QG_TOP+1][QG_H],single[QG_H]; uint16_t input[QG_H]; };
         struct {
             uint16_t converted[QG_MTP_RESIDENT_ROWS*QG_H],gathered[QG_MTP_RESIDENT_ROWS*QG_H];
             float output[QG_MTP_RESIDENT_ROWS*QG_H];
         };
     };
-    unsigned prepared,checked,ready_called,ready_mask,filled,group_end;
+    unsigned prepared,checked,ready_called,ready_mask,filled,group_end,head_next_pc;
     unsigned indexed;
     uint8_t selected[QG_EXPERTS];
     routed_stage_record stage[QG_RESUME_REFS];
@@ -617,18 +620,24 @@ static int matrix(qx_dsp_context *ctx,graph *g,const qg_request *p,const void *w
     }
     prefill_slab *slab=head && p->flag && !batch && g->running==QG_SLAB_START &&
                         g->slab->stage==SLAB_OUTPUT ? g->slab : NULL;
-    int reuse_input=slab && slab->head_next_pc && slab->head_next_pc==g->pc;
+    int verify=batch && g->df && g->running==QG_VERIFY_START;
+    if (verify && g->mtp->head_rows) m=g->mtp->head_rows;
+    routed_batch *scratch=head && p->flag && p->src==MIXED && k==QG_H && n<=QG_HEAD_ROWS &&
+                         (g->running==QG_DECODE_START || g->running==QG_VERIFY_START)?g->batch:NULL;
+    int reuse_input=(slab && slab->head_next_pc && slab->head_next_pc==g->pc) ||
+                    (scratch && p->start && scratch->head_next_pc==g->pc);
     int reduce_head=head && p->flag==2 && !batch && !(g->mtp && g->mtp->drafting);
 #ifdef QX_PREFILL_PROFILE
     if (g->capture && slab) reduce_head=0;
 #endif
     qx_q5_head_pick pick;
-    unsigned input_bytes=slab || (qsa && qsa->input) ? 0 : 2*m*k;
-    uint16_t *a=slab?slab->head_input:qsa && qsa->input?qsa->input:graph_malloc(g,input_bytes);
-    float *y=reduce_head?NULL:graph_malloc(g,4*m*n);
+    unsigned input_bytes=slab || scratch || (qsa && qsa->input) ? 0 : 2*m*k;
+    uint16_t *a=slab?slab->head_input:scratch?scratch->head_input:
+                qsa && qsa->input?qsa->input:graph_malloc(g,input_bytes);
+    float *y=reduce_head?NULL:scratch?scratch->logits:graph_malloc(g,4*m*n);
     int rc=-2;
     if (a && (y || reduce_head)) {
-        record_peak(g,input_bytes+(reduce_head?0:m*n*4u)+(!head && !dense_version ? 32*k*2 : 0));
+        record_peak(g,input_bytes+(reduce_head || scratch?0:m*n*4u)+(!head && !dense_version ? 32*k*2 : 0));
         rc=0;
         if (!reuse_input && (!qsa || !qsa->input)) {
             if (slab) slab->head_panel.input=NULL;
@@ -647,6 +656,7 @@ static int matrix(qx_dsp_context *ctx,graph *g,const qg_request *p,const void *w
                 rc=qx_dsp_q5_head_matmul(ctx,head,m,a,weights,bytes,y,y?(size_t)m*n:0,
                                           slab?&slab->head_panel:NULL,reduce_head?&pick:NULL);
                 if (!rc && slab) slab->head_next_pc=g->pc+1;
+                if (!rc && scratch) scratch->head_next_pc=g->pc+1;
             } else if (dense_version) rc=qx_dsp_dense_matmul(ctx,dense_version,type,m,n,k,a,weights,bytes,y);
             else rc=qx_dsp_compact_matmul(ctx,type,m,n,k,a,weights,y);
         }
@@ -669,12 +679,28 @@ static int matrix(qx_dsp_context *ctx,graph *g,const qg_request *p,const void *w
                     memcpy(g->capture->logits+p->start,y,n*sizeof(*y));
 #endif
                 g->logit_rows+=n;
+                if (verify) {
+                    mtp_state *s=g->mtp;
+                    s->head_rows=m;
+                    s->head_logits+=m*n;
+                    /* Once a proposal's own window has been scored and
+                       another token wins, it can never regain the lead.
+                       Complete this row and every earlier one, but no
+                       subsequent row can contribute a committed token. */
+                    for (unsigned r=0;r+1<m;++r) {
+                        uint32_t proposal=g->rows[r+1].token;
+                        if (proposal<g->logit_rows && s->picks[r]!=proposal) {
+                            s->head_rows=r+1;
+                            break;
+                        }
+                    }
+                }
             }
         }
         if (!rc && !p->flag) matrix_output(ctx,g->rows,p,m,y);
     }
-    if (!slab && (!qsa || !qsa->input)) free(a);
-    free(y);
+    if (!slab && !scratch && (!qsa || !qsa->input)) free(a);
+    if (!scratch) free(y);
     return rc;
 }
 

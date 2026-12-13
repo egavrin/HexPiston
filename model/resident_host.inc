@@ -65,7 +65,14 @@ static int resident_plan(qx_model *m,unsigned start,const uint32_t *ids,unsigned
             /* Each layer runs at least eight routed experts and one shared expert. */
             enum { MIN_EXPERTS=40*(QG_TOP+1) };
             unsigned picks=start==QG_REPLAY_START?0:count;
-            if (reply.count!=picks) return -1;
+            if (reply.count!=picks) {
+                /* The proof also guarantees verified_prefix stops before
+                   reading the unscored suffix of the output array. */
+                if (start!=QG_VERIFY_START || !m->df || !reply.count || reply.count>=picks ||
+                    reply.value[reply.count-1]==ids[reply.count]) return -1;
+                picks=reply.count;
+            }
+            if (start==QG_VERIFY_START && m->df) m->df_target_logits=reply.value[QG_VERIFY_LOGITS];
             unsigned experts=ordinary?MIN_EXPERTS:reply.value[picks+2*QG_TIME_COUNT];
             if (experts<MIN_EXPERTS) return -1;
             for (unsigned i=0;i<picks;++i) if (reply.value[i]>=QG_VOCAB) return -1;

@@ -222,8 +222,9 @@ static int step_plan(qx_dsp_context *ctx,graph *g,qg_reply *reply,qsa_input *qsa
         reply->value[0]=g->next_token;
     } else if (g->running==QG_VERIFY_START) {
         g->mtp->resident_verified=1;
-        reply->count=g->count;
-        memcpy(reply->value,g->mtp->picks,g->count*sizeof(*g->mtp->picks));
+        reply->count=g->mtp->head_rows?g->mtp->head_rows:g->count;
+        memcpy(reply->value,g->mtp->picks,reply->count*sizeof(*g->mtp->picks));
+        reply->value[QG_VERIFY_LOGITS]=g->mtp->head_logits;
         if (mtp_prefix_available(g)) reply->value[QG_VERIFY_CAPABILITIES]=QG_VERIFY_CAN_COMMIT_PREFIX;
         else mtp_release_prefix(g);
     }

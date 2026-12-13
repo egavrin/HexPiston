@@ -108,9 +108,9 @@ static int df_round(qx_model *m,uint32_t anchor,unsigned n,int stop,uint32_t *ou
     memcpy(out,picks,used*sizeof(*out));
     *emitted=used;
     fprintf(stderr,"dflash_round base=%u proposed=%u verified=%u accepted_draft=%u emitted=%u"
-            " prefix_commit=%u replay_rows=%u draft_us=%.0f verify_us=%.0f commit_us=%.0f draft_rows=%u draft_vocab=%u\n",
+            " prefix_commit=%u replay_rows=%u draft_us=%.0f verify_us=%.0f commit_us=%.0f draft_rows=%u draft_vocab=%u target_logits=%u\n",
             base,n-1,n,used-1,used,(unsigned)(used<n && prefix),used<n && !prefix?used:0,
-            1e6*(verify-start),1e6*(commit-verify),1e6*(now()-commit),draft.count+1,qg_df_head_rows(mask));
+            1e6*(verify-start),1e6*(commit-verify),1e6*(now()-commit),draft.count+1,qg_df_head_rows(mask),m->df_target_logits);
     return 0;
 }
 int qx_model_dflash_step(qx_model *m,uint32_t anchor,unsigned remaining,int stop_at_eos,

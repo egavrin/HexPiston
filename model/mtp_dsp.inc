@@ -172,6 +172,7 @@ static int mtp_command(qx_dsp_context *ctx,graph *g,unsigned op,const qg_request
     if (op==QG_VERIFY_MARK) {
         const unsigned max_rows=g->df?QX_DF_VERIFY:QX_OPPO_MTP_WIDTH+1;
         if (s->marked || s->verifying || !p->rows || p->rows>max_rows || p->rows>g->limit-g->pos) return -1;
+        s->head_rows=s->head_logits=0;
         s->mark_pos=g->pos;memcpy(s->previous,g->previous,sizeof(s->previous));
         for (unsigned l=0;l<40;++l) {
             if (l%4==3) memcpy(s->tails[l],g->attn[l].tail,sizeof(s->tails[l]));
@@ -185,6 +186,8 @@ static int mtp_command(qx_dsp_context *ctx,graph *g,unsigned op,const qg_request
         memcpy(s->ple,g->ple_history,sizeof(s->ple));s->verifying=p->rows;return 0;
     }
     if (!s->verifying || g->pos!=s->mark_pos+s->verifying) return -1;
+    if (s->head_rows && s->head_rows<s->verifying &&
+        (op==QG_VERIFY_COMMIT || (op==QG_VERIFY_PREFIX_COMMIT && p->rows>s->head_rows))) return -1;
     if (op==QG_VERIFY_PREFIX_COMMIT) {
         if (!s->resident_verified || !s->prefix || p->layer!=g->epoch ||
             p->start!=s->mark_pos || !p->rows || p->rows>=s->verifying) return -1;

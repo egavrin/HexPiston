@@ -54,7 +54,7 @@ def draft_stats(log, result, fixed, full_head):
     total = result["decode_tokens"]
     if "dflash_unavailable" in log:
         raise ValueError("draft was requested but unavailable")
-    rows = verified = accepted = emitted = vocabulary = rounds = 0
+    rows = verified = accepted = emitted = vocabulary = rounds = target_logits = 0
     for line in log.splitlines():
         if not line.startswith("dflash_round "):
             continue
@@ -73,6 +73,11 @@ def draft_stats(log, result, fixed, full_head):
             raise ValueError(f"invalid verification record: {line}")
         if (prefix, replay) not in ([(0, 0)] if used == n else [(1, 0), (0, used)]):
             raise ValueError(f"invalid prefix commit: {line}")
+        # Older recordings predate suffix pruning and scored every row.
+        work = fields.get("target_logits", n * 248320)
+        if not used * 248320 <= work <= n * 248320:
+            raise ValueError(f"invalid target vocabulary work: {line}")
+        target_logits += work
         rows += size
         verified += n
         accepted += chosen
@@ -83,7 +88,7 @@ def draft_stats(log, result, fixed, full_head):
         raise ValueError(f"draft rounds accounted for {emitted} of {total} decode steps")
     return dict(draft_rounds=rounds, draft_rows=rows, draft_proposals=verified-rounds,
                 verified_rows=verified, draft_accepted=accepted, draft_vocab_rows=vocabulary,
-                single_tail=total-emitted)
+                target_logits=target_logits, single_tail=total-emitted)
 
 
 def main():

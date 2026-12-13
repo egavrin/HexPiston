@@ -81,8 +81,10 @@ enum { QG_PLAN_LIMIT=4096, QG_TOKEN_CACHE=64, QG_PLE_CACHE=512 };
 typedef struct { uint32_t op; qg_request p; } qg_instruction;
 /* A completion reply carries count greedy IDs followed by these 64-bit microsecond totals.
    Verify and replay append the expert execution count. Replay returns zero IDs.
-   Verify can set capability bits in the last value word. */
-enum { QG_VERIFY_CAPABILITIES=19, QG_VERIFY_CAN_COMMIT_PREFIX=1 };
+   A DFlash verifier can return fewer picks than input rows only when
+   its last pick differs from the following proposed ID. The last two
+   words record target logits evaluated and prefix commit capability. */
+enum { QG_VERIFY_LOGITS=18, QG_VERIFY_CAPABILITIES=19, QG_VERIFY_CAN_COMMIT_PREFIX=1 };
 enum { QG_TIME_HEAD,QG_TIME_DENSE,QG_TIME_MOE,QG_TIME_GDN,QG_TIME_QSA,QG_TIME_COUNT };
 enum { QG_DONE, QG_NEED_TOKEN, QG_NEED_PLE, QG_NEED_BANK, QG_YIELD, QG_NEED_EXPERTS };
 /* A reply PC carries the held bit while the DSP holds the routed stage lease.
