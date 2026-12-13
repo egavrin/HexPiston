@@ -7,7 +7,7 @@
 #define QX_SIM_HMX
 #include "standalone.inc"
 
-enum { MAX=256, N=4096, Q=8192, O=4096, PAD=32 };
+enum { MAX=512, N=4096, Q=8192, O=4096, PAD=32 };
 static uint16_t kv[N][1024];
 static float q[MAX][Q],out[MAX][O+PAD],ref[MAX][O+PAD];
 static uint8_t keep[MAX][N/4];
@@ -65,7 +65,8 @@ static void compare(qx_dsp_context *ctx,unsigned count,unsigned total,unsigned w
     rows[32].pos=rows[31].pos;
     assert(!qx_dsp_qsa_prefill(ctx,&kv[0][0],rows,count));
     rows[32].pos=saved;
-    assert(!qx_dsp_qsa_prefill(ctx,&kv[0][0],rows,MAX+32));
+    assert(!qx_dsp_qsa_prefill(ctx,&kv[0][0],rows,288));
+    assert(!qx_dsp_qsa_prefill(ctx,&kv[0][0],rows,MAX+64));
     assert(!qx_dsp_qsa_prefill(ctx,&kv[0][0],rows,33));
     for (unsigned i=0;i<sizeof(out);++i) assert(((const uint8_t *)out)[i]==0xa5);
     begin=ctx->tiles;
@@ -94,6 +95,7 @@ int main(void) {
     qx_dsp_context ctx={0};
     int enabled;
     assert(!qx_dsp_dense64_workspace(&ctx,2048,&enabled) && enabled && ctx.vtcm==vtcm);
+    compare(&ctx,512,519,8);
     compare(&ctx,64,257,8);
     compare(&ctx,192,224,0);
     compare(&ctx,128,2063,4);

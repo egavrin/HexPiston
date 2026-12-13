@@ -10,6 +10,8 @@
 int qx_bank_release(qx_bank_lease *lease) { (void)lease;abort(); }
 int qx_bank_acquire(const qx_bank_span *span,qx_bank_lease *lease) { (void)span;(void)lease;abort(); }
 int HAP_mem_request(HAP_mem_req_payload_t *p) { (void)p;abort(); }
+enum { LONG_ROWS=512 };
+static token_row rows[LONG_ROWS];
 static graph g;
 static prefill_slab s;
 static df_session df;
@@ -22,10 +24,8 @@ static unsigned sample(void) {
 static void run(qx_dsp_context *ctx,unsigned panels,unsigned type,unsigned workers,unsigned fallback) {
     unsigned m=panels*QG_CHUNK,bytes=QG_X*qx_dsp_row_bytes(type,256);
     uint8_t *weights=memalign(128,bytes);
-    /* The standalone simulator heap cannot hold 256 complete graph rows. */
-    static token_row rows[QX_PREFILL_MAX_ROWS];
     float *expected=malloc(m*QG_H*sizeof(float));
-    assert(weights && expected && m<=QX_PREFILL_MAX_ROWS);
+    assert(weights && expected && m<=LONG_ROWS);
     if (type==30) {
         for (unsigned i=0;i<bytes/2;++i)
             ((uint16_t *)weights)[i]=(uint16_t)((sample()&1?0x8000:0)|0x3b00|sample());
@@ -54,8 +54,8 @@ static void run(qx_dsp_context *ctx,unsigned panels,unsigned type,unsigned worke
     s.count=m; s.extra_rows=rows+QG_CHUNK; s.group_panels=panels; s.layer=20;
     g.bank[0]=(compact_bank){.data=weights,.bytes=bytes,.spec={.kind=QG_BANK_MATRIX,.type={type},
                               .key=11,.rows=QG_X,.cols=256}};
-    const float *down[QX_PREFILL_MAX_ROWS];
-    float *up[QX_PREFILL_MAX_ROWS];
+    const float *down[LONG_ROWS];
+    float *up[LONG_ROWS];
     for (unsigned r=0;r<m;++r) {
         down[r]=rows[r].down; up[r]=rows[r].up;
         for (unsigned i=0;i<256;++i) rows[r].down[i]=((int)sample()-128)*0.0061f;
@@ -107,6 +107,40 @@ static void run(qx_dsp_context *ctx,unsigned panels,unsigned type,unsigned worke
     fflush(stdout);
     free(expected);free(weights);
 }
+/* One 8192-wide input group would exhaust the full 8 MiB grant.
+   Compare the graph with two explicit complete projections, including
+   the last four unpadded injection channels. */
+static void check_injection(qx_dsp_context *ctx) {
+    enum { W=260, H=QG_X };
+    unsigned bytes=W*qx_dsp_row_bytes(30,H);
+    uint16_t *weights=memalign(128,bytes);
+    const float *x[LONG_ROWS];
+    float *y[LONG_ROWS];
+    float (*expected)[W]=malloc(LONG_ROWS*sizeof(*expected));
+    assert(weights && expected);
+    for (unsigned i=0;i<bytes/2;++i)
+        weights[i]=(uint16_t)((sample()&1?0x8000:0)|0x3b00|sample());
+    for (unsigned j=0;j<LONG_ROWS;++j) {
+        for (unsigned c=0;c<H;++c) rows[j].norm[c]=((int)sample()-128)*0.0031f;
+        x[j]=rows[j].norm;y[j]=expected[j];
+        memset(rows[j].down,0x59,sizeof(rows[j].down));
+        rows[j].up[0]=-11;
+    }
+    worker_count=8;
+    for (unsigned j=0;j<LONG_ROWS;j+=256)
+        assert(qx_dsp_tiled_rows(ctx,30,256,W,H,x+j,(uint8_t *)weights,y+j)==1 && !pending);
+    memset(&g,0,sizeof(g));memset(&s,0,sizeof(s));
+    g.rows=rows;g.slab=&s;g.count=QG_CHUNK;
+    s.group_panels=LONG_ROWS/QG_CHUNK;s.extra_rows=rows+QG_CHUNK;
+    qg_request request={.src=NORMAL,.dst=DOWN,.rows=W,.cols=H};
+    assert(!matrix_dense_group(ctx,&g,&request,weights,bytes,30,0));
+    assert(s.group_done && !pending);
+    for (unsigned j=0;j<LONG_ROWS;++j)
+        assert(!memcmp(expected[j],rows[j].down,sizeof(expected[j])) && rows[j].up[0]==-11);
+    free(weights);free(expected);
+    puts("PASS complete 512x8192 injection with unpadded tail");
+}
+
 int main(void) {
     sim_enable_hmx();
     qx_dsp_context ctx={0};
@@ -117,6 +151,8 @@ int main(void) {
     run(&ctx,2,30,8,0);
     run(&ctx,4,QX_TYPE_Q4_K_TILED,4,0);
     run(&ctx,8,30,8,0);
+    run(&ctx,16,30,8,0);
+    check_injection(&ctx);
     run(&ctx,2,QX_TYPE_Q4_K_TILED,0,0);
     run(&ctx,2,30,4,1);
     run(&ctx,2,30,4,2);
