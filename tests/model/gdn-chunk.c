@@ -314,6 +314,58 @@ void qx_workers_run(qx_dsp_context *ctx,qx_worker_job job,void *arg) {
     ++parallel_panels;
     for (unsigned i=QX_WORKER_MAX;i;--i) job(arg,i-1,QX_WORKER_MAX);
 }
+/* Projection sizes, retry when a smaller grant is available, and no
+   partial scatter after a failing second batch. The fake backend checks
+   the first and last packed element of every row. */
+static void check_grouped_projection(void) {
+    graph *g=calloc(1,sizeof(*g));
+    assert(g && !prepare_rows(g,QG_CHUNK));
+    g->limit=QG_CONTEXT;g->last=39;
+    uint64_t bytes=0;
+    assert(!slab_open(g,&(qg_request){.rows=256},&bytes));
+    prefill_slab *s=g->slab;
+    assert(s->extra_rows && s->group_capacity==8);
+    g->running=QG_SLAB_START; g->count=QG_CHUNK;
+    qg_request q={.src=MIXED,.dst=QKV,.rows=64,.cols=QG_H,.start=32};
+    const uint8_t raw=1;
+    unsigned type=QX_TYPE_Q3_K_TILED;
+    for (unsigned panels=2;panels<=8;panels+=2) for (unsigned mode=0;mode<5;++mode) {
+        s->phase=mode%2?SLAB_PREFIX:SLAB_SUFFIX;
+        s->group_panels=panels; s->dense_done=0;
+        for (unsigned p=0;p<panels;++p) {
+            token_row *a=p?s->extra_rows+(p-1)*QG_CHUNK:g->rows;
+            memset(a,0,QG_CHUNK*sizeof(*a));
+            for (unsigned j=0;j<QG_CHUNK;++j) {
+                a[j].mixed[0]=1+j+QG_CHUNK*p;
+                a[j].mixed[QG_H-1]=2+j+QG_CHUNK*p;
+                for (unsigned i=31;i<=96;++i) a[j].qkv[i]=-17;
+            }
+        }
+        group_next=group_calls=0;
+        group_limit=(unsigned[]){256,128,64,0,64}[mode];
+        group_failure=mode==4 && panels>2 ? 2:0;
+        int rc=matrix(NULL,g,&q,&raw,(size_t)q.rows*qx_dsp_row_bytes(type,QG_H),type,NULL,0,NULL);
+        assert(rc==(!group_limit?-7:group_failure?-13:0));
+        assert(s->dense_done==!rc);
+        if (!rc) {
+            assert(group_next==QG_CHUNK*panels);
+            if (group_limit==256) assert(group_calls==1);
+            if (group_limit==64) assert(group_calls==panels/2);
+        }
+        for (unsigned p=0;p<panels;++p) {
+            token_row *a=p?s->extra_rows+(p-1)*QG_CHUNK:g->rows;
+            for (unsigned j=0;j<QG_CHUNK;++j) {
+                assert(a[j].qkv[31]==-17 && a[j].qkv[96]==-17);
+                for (unsigned i=0;i<64;++i)
+                    assert(a[j].qkv[32+i]==(rc?-17.f:(float)(1000*(j+QG_CHUNK*p)+i)));
+            }
+        }
+    }
+    group_limit=group_failure=0;
+    assert(!qx_dsp_graph_close(g));
+    puts("PASS dense groups of 2/4/6/8 panels, reduced grant, zero grant and second batch failure");
+}
+
 static void check_index_projection(void) {
     /* The fixture projection returns -7 on use. The first indexed query
        needs 513 complete groups. No later row may consume an omitted key. */
@@ -581,6 +633,7 @@ int main(void) {
     check_schedule(64,QX_GDN_HMX_WORKSPACE,0,1,0);
     check_schedule(64,QX_GDN_HMX_WORKSPACE,0,2,0);
     check_schedule(64,QX_GDN_HMX_WORKSPACE,1,0,1);
+    check_grouped_projection();
     check_index_projection();
     check_qsa_schedule(2019,66);
     check_qsa_schedule(1921,129);

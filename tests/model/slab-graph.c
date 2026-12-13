@@ -77,8 +77,23 @@ int qx_dsp_compact_matmul(qx_dsp_context *ctx,unsigned type,unsigned m,unsigned 
     (void)ctx; (void)type; (void)m; (void)n; (void)k; (void)input; (void)weights; (void)out;
     return -7;
 }
+static unsigned group_limit,group_calls,group_next,group_failure;
 int qx_dsp_dense64_workspace(qx_dsp_context *ctx,unsigned k,int *enabled) {
-    (void)ctx; (void)k; *enabled=0; return 0;
+    (void)ctx; (void)k; *enabled=group_limit!=0; return 0;
+}
+int qx_dsp_tiled_prefill(qx_dsp_context *ctx,unsigned type,unsigned m,unsigned n,unsigned k,
+                         const uint16_t *input,const uint8_t *weights,float *out) {
+    (void)ctx;
+    assert(type==QX_TYPE_Q3_K_TILED && weights && n==64 && k==QG_H);
+    assert(m>=64 && m%64==0 && m<=256);
+    if (m>group_limit) return 0;
+    if (++group_calls==group_failure) return -13;
+    for (unsigned r=0;r<m;++r,++group_next) {
+        assert(input[r*k]==qx_half_bits(1+group_next));
+        assert(input[(r+1)*k-1]==qx_half_bits(2+group_next));
+        for (unsigned j=0;j<n;++j) out[r*n+j]=1000*group_next+j;
+    }
+    return 1;
 }
 int qx_dsp_dense_matmul(qx_dsp_context *ctx,unsigned version,unsigned type,unsigned m,unsigned n,
                         unsigned k,const uint16_t *input,const void *weights,size_t bytes,float *out) {
