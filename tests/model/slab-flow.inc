@@ -29,7 +29,7 @@ static void check_slab_flow(unsigned fallback) {
     s->stage=SLAB_PANELS;
     if (fallback!=5) start_plan(g,QG_SLAB_START);
     assert(!prepare_rows(g,QG_CHUNK));
-    qx_dsp_context ctx={0};
+    qx_dsp_context *ctx=NULL;
     float norm[QG_X];
     for (unsigned i=0;i<QG_X;++i) norm[i]=0.375f;
     for (unsigned offset=0;offset<65;offset+=QG_CHUNK) {
@@ -42,7 +42,7 @@ static void check_slab_flow(unsigned fallback) {
             g->rows[j].hyper[0]=-123456;
             g->rows[j].core[0]=-654321;
         }
-        assert(!slab_panel(&ctx,g,&(qg_request){.start=offset,.rows=count}));
+        assert(!slab_panel(ctx,g,&(qg_request){.start=offset,.rows=count}));
         for (unsigned j=0;j<count;++j) {
             token_row *r=g->rows+j;
             assert(r->token==4095-offset-j);
@@ -54,16 +54,16 @@ static void check_slab_flow(unsigned fallback) {
             r->shared=0.75f;
             memset(r->mixed,0,sizeof(r->mixed));
         }
-        assert(!slab_instruction(&ctx,g,QG_INJECT,&(qg_request){0},g->rows));
+        assert(!slab_instruction(ctx,g,QG_INJECT,&(qg_request){0},g->rows));
         void *state=g;
-        assert(command_impl(&ctx,&state,QG_HC_NORM,&(qg_request){0},sizeof(qg_request),NULL,0,NULL)==-1); /* Missing RMS weights must be rejected. */
+        assert(command_impl(ctx,&state,QG_HC_NORM,&(qg_request){0},sizeof(qg_request),NULL,0,NULL)==-1); /* Missing RMS weights must be rejected. */
         struct { qg_request p; float w[QG_X]; } *cmd=calloc(1,sizeof(*cmd));
         assert(cmd);
         memcpy(cmd->w,norm,sizeof(norm));
-        assert(!command_impl(&ctx,&state,QG_HC_NORM,cmd,sizeof(*cmd),NULL,0,NULL));
+        assert(!command_impl(ctx,&state,QG_HC_NORM,cmd,sizeof(*cmd),NULL,0,NULL));
         free(cmd);
         s->stage=SLAB_ROUTED; g->indexed[0]=offset+count;
-        assert(!slab_save(&ctx,g));
+        assert(!slab_save(ctx,g));
         for (unsigned j=0;j<count;++j) {
             slab_row *r=slab_at(s,offset+j);
             for (unsigned i=0;i<QG_X;++i)
