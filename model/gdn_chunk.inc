@@ -1,192 +1,78 @@
 enum { GDN_TOKENS=QX_GDN_TOKENS, GDN_WIDTH=QX_GDN_WIDTH };
 _Static_assert(GDN_TOKENS==2*QG_CHUNK,"GDN chunk must contain two graph panels");
 typedef struct {
-    /* Heads g and g+16 read the same q, k and two Gram matrices.
-       Keep these immutable until both value heads finish. */
-    float q[GDN_TOKENS][GDN_WIDTH],k[GDN_TOKENS][GDN_WIDTH],kt[GDN_WIDTH][GDN_TOKENS];
-    float kk[GDN_TOKENS][GDN_TOKENS],qk[GDN_TOKENS][GDN_TOKENS];
-    float beta[32][GDN_TOKENS],decay[32][GDN_TOKENS];
-    float delta[GDN_TOKENS][GDN_WIDTH];
-    union { float out[GDN_TOKENS][GDN_WIDTH],scaled[GDN_WIDTH][GDN_TOKENS]; };
+    /* The state update runs after the final use of q and k. */
     union {
-        struct { float causal[GDN_TOKENS][GDN_TOKENS],readout[GDN_TOKENS][GDN_WIDTH]; };
+        struct { float q[GDN_TOKENS][GDN_WIDTH],k[GDN_TOKENS][GDN_WIDTH]; };
         float update[GDN_WIDTH][GDN_WIDTH];
     };
+    float kt[GDN_WIDTH][GDN_TOKENS];
+    float kk[GDN_TOKENS][GDN_TOKENS],qk[GDN_TOKENS][GDN_TOKENS];
+    float shared_qk[GDN_TOKENS][GDN_TOKENS];
+    float delta[GDN_TOKENS][GDN_WIDTH],out[GDN_TOKENS][GDN_WIDTH];
 } gdn_chunk_scratch;
 
-typedef struct {
-    delta_cache *cache;
-    const float *w;
-    unsigned pos;
-    token_row **rows;
-    gdn_chunk_scratch *s;
-} gdn_chunk_job;
-
-static void gdn_prepare_chunk(void *arg,unsigned index,unsigned workers) {
-    const gdn_chunk_job *job=arg;
-    const float *a=job->w+8192*4,*dt=a+32;
-    for (unsigned g=index;g<16;g+=workers) {
-        /* A single worker owns all four convolution rings of this group.
-           The two panels need to advance those rings in causal order. */
-        for (unsigned j=0;j<GDN_TOKENS;j+=QG_CHUNK)
-            gdn_prepare_group(job->cache,job->w,job->pos+j,QG_CHUNK,job->rows[j],g);
-    }
-    /* Head groups write Q/K/V and do not modify the projected gate rows.
-       Distribute the 32-lane gate evaluation by time across the same job. */
-    for (unsigned j=index;j<GDN_TOKENS;j+=workers) {
-        token_row *r=job->rows[j];
-#if defined(__HVX__)
-        float alpha[32],decay[32],beta[32];
-        qx_hvx_store(alpha,Q6_Vsf_vadd_VsfVsf(qx_hvx_load(r->ba+32),qx_hvx_load(dt)));
-        gdn_factors(a,alpha,r->ba,decay,beta);
-        for (unsigned h=0;h<32;++h) {
-            job->s->decay[h][j]=decay[h];
-            job->s->beta[h][j]=beta[h];
-        }
-#else
-        for (unsigned h=0;h<32;++h) {
-            job->s->beta[h][j]=qx_sigmoid(r->ba[h]);
-            job->s->decay[h][j]=gdn_decay(a[h],r->ba[32+h]+dt[h]);
-        }
-#endif
-    }
+static void gdn_prepare(delta_cache *cache,const float *w,unsigned pos,unsigned count,token_row *rows) {
+    for (unsigned g=0; g<16; ++g) gdn_prepare_group(cache,w,pos,count,rows,g);
 }
 
-/* All rows are independent once every query has its unnormalized readout. */
-static void gdn_gate_chunk(void *arg,unsigned index,unsigned workers) {
-    const gdn_chunk_job *job=arg;
-    const float *norm=job->w+8192*4+64;
-    for (unsigned j=index;j<GDN_TOKENS;j+=workers)
-        for (unsigned h=0;h<32;++h)
-            gdn_gate(job->rows[j]->core+h*GDN_WIDTH,norm,job->rows[j]->qkv+8192+h*GDN_WIDTH);
-}
-
-static void gdn_transpose_keys(gdn_chunk_scratch *s) {
-#if defined(__HVX__)
-    for (unsigned j=0;j<GDN_TOKENS;j+=32) for (unsigned d=0;d<GDN_WIDTH;d+=32) {
-        HVX_Vector block[32];
-        for (unsigned i=0;i<32;++i) block[i]=qx_hvx_load(&s->k[j+i][d]);
-        qx_int_transpose(block,5);
-        for (unsigned i=0;i<32;++i) qx_hvx_store(&s->kt[d+i][j],block[i]);
-    }
-#else
-    for (unsigned d=0;d<GDN_WIDTH;++d)
-        for (unsigned j=0;j<GDN_TOKENS;++j) s->kt[d][j]=s->k[j][d];
-#endif
-}
-
-#if defined(__HVX__)
-/* Each lane i accumulates the product of decays after row i. Seed the
-   diagonal with one, leaving all future entries zero. Division by an
-   underflowed cumulative product is unsafe. The readout is dead here. */
-static void gdn_triangle(gdn_chunk_scratch *s,unsigned h) {
-    static const float diagonal[64]={[31]=1};
-    HVX_Vector lo=Q6_V_vzero(),hi=lo;
-    for (unsigned j=0;j<GDN_TOKENS;++j) {
-        HVX_Vector d=qx_hvx_float(s->decay[h][j]);
-        HVX_Vector one=qx_hvx_load(diagonal+31-(j&31));
-        lo=Q6_Vsf_vmpy_VsfVsf(lo,d);
-        hi=Q6_Vsf_vmpy_VsfVsf(hi,d);
-        if (j<32) lo=Q6_V_vor_VV(lo,one);
-        else hi=Q6_V_vor_VV(hi,one);
-        qx_hvx_store(s->causal[j],Q6_Vsf_vmpy_VsfVsf(lo,qx_hvx_load(s->qk[j])));
-        qx_hvx_store(s->causal[j]+32,Q6_Vsf_vmpy_VsfVsf(hi,qx_hvx_load(s->qk[j]+32)));
-        qx_hvx_store(s->readout[j],Q6_Vsf_vmpy_VsfVsf(lo,qx_hvx_load(s->kk[j])));
-        qx_hvx_store(s->readout[j]+32,Q6_Vsf_vmpy_VsfVsf(hi,qx_hvx_load(s->kk[j]+32)));
-    }
-}
-#endif
-
-/* The triangular solve is serial in time, independent in each of 128
-   channels. Preserve the reverse order of the earlier-delta corrections. */
-static void gdn_solve_row(gdn_chunk_scratch *s,unsigned h,unsigned j,const float *v,float prefix) {
-    float *delta=s->delta[j];
-#if defined(__HVX__)
-    HVX_Vector y[4],scale=qx_hvx_float(prefix);
-    for (unsigned d=0;d<4;++d) y[d]=Q6_Vsf_vsub_VsfVsf(qx_hvx_load(v+32*d),
-        Q6_Vsf_vmpy_VsfVsf(scale,qx_hvx_load(delta+32*d)));
-#pragma clang loop unroll_count(4)
-    for (unsigned i=j;i>0;--i) {
-        HVX_Vector c=qx_hvx_float(s->readout[j][i-1]);
-#pragma clang loop unroll(full)
-        for (unsigned d=0;d<4;++d)
-            y[d]=Q6_Vsf_vsub_VsfVsf(y[d],Q6_Vsf_vmpy_VsfVsf(c,qx_hvx_load(s->delta[i-1]+32*d)));
-    }
-    HVX_Vector beta=qx_hvx_float(s->beta[h][j]);
-    for (unsigned d=0;d<4;++d) qx_hvx_store(delta+32*d,Q6_Vsf_vmpy_VsfVsf(y[d],beta));
-#else
-    float *causal=s->causal[j];
-    for (unsigned d=0;d<GDN_WIDTH;++d) delta[d]=v[d]-prefix*delta[d];
-    float between=1;
-    for (unsigned i=j;i>0;--i) {
-        between*=s->decay[h][i];
-        float coefficient=between*s->kk[j][i-1];
-        for (unsigned d=0;d<GDN_WIDTH;++d) delta[d]-=coefficient*s->delta[i-1][d];
-        causal[i-1]=s->qk[j][i-1]*between;
-    }
-    causal[j]=s->qk[j][j];
-    memset(causal+j+1,0,(GDN_TOKENS-j-1)*sizeof(float));
-    for (unsigned d=0;d<GDN_WIDTH;++d) delta[d]*=s->beta[h][j];
-#endif
-}
-
-static void gdn_scaled_sum(float *dst,const float *x,float scale,const float *y,unsigned n) {
-#if defined(__HVX__)
-    HVX_Vector mul=qx_hvx_float(scale);
-    for (unsigned i=0;i<n;i+=32) qx_hvx_store(dst+i,
-        Q6_Vsf_vadd_VsfVsf(Q6_Vsf_vmpy_VsfVsf(mul,qx_hvx_load(x+i)),qx_hvx_load(y+i)));
-#else
-    for (unsigned i=0;i<n;++i) dst[i]=scale*x[i]+y[i];
-#endif
-}
-
-/* Keep the recurrent state in FP32. The chunk formulation follows
-   MobiInfer e5ecac58707e3ba709070632a5fe7495dff0f381. */
+/* The chunk form follows MobiInfer e5ecac58707e3ba709070632a5fe7495dff0f381.
+   Use a forward solve for the causal delta system and keep the state in FP32. */
 static void gdn_update_chunk(delta_cache *cache,const float *w,unsigned pos,token_row *first,
                              token_row *second,gdn_chunk_scratch *s,qx_dsp_context *ctx) {
+    const float *a=w+8192*4,*dt=a+32,*norm=dt+32;
     token_row *rows[GDN_TOKENS];
-    for (unsigned j=0;j<QG_CHUNK;++j) { rows[j]=first+j;rows[QG_CHUNK+j]=second+j; }
-    gdn_chunk_job job={cache,w,pos,rows,s};
-    if (ctx) qx_workers_run(ctx,gdn_prepare_chunk,&job);
-    else gdn_prepare_chunk(&job,0,1);
-    for (unsigned g=0;g<16;++g) {
+    for (unsigned j=0;j<QG_CHUNK;++j) { rows[j]=first+j; rows[QG_CHUNK+j]=second+j; }
+    gdn_prepare(cache,w,pos,QG_CHUNK,first);
+    gdn_prepare(cache,w,pos+QG_CHUNK,QG_CHUNK,second);
+    /* Tiny grants cannot keep all heads resident. Reuse the Gram matrices
+       for both value heads and apply their different decay masks separately. */
+    for (unsigned g=0;g<16;++g) for (unsigned h=g;h<32;h+=16) {
+        float beta[GDN_TOKENS],decay[GDN_TOKENS],prefix[GDN_TOKENS];
+        float carry=1;
         for (unsigned j=0;j<GDN_TOKENS;++j) {
-            const float *q=rows[j]->qkv+g*GDN_WIDTH;
+            token_row *r=rows[j];
+            const float *q=r->qkv+g*GDN_WIDTH,*k=q+2048;
+            beta[j]=qx_sigmoid(r->ba[h]);
+            decay[j]=gdn_decay(a[h],r->ba[32+h]+dt[h]);
+            prefix[j]=(carry*=decay[j]);
             memcpy(s->q[j],q,sizeof(s->q[j]));
-            memcpy(s->k[j],q+2048,sizeof(s->k[j]));
+            memcpy(s->k[j],k,sizeof(s->k[j]));
+            for (unsigned d=0;d<GDN_WIDTH;++d) s->kt[d][j]=k[d];
         }
-        gdn_transpose_keys(s);
-        qx_dsp_gdn_matmul_pair(ctx,GDN_TOKENS,GDN_TOKENS,GDN_WIDTH,s->k[0],s->q[0],s->kt[0],s->kk[0],s->qk[0]);
-        for (unsigned h=g;h<32;h+=16) {
-            float prefix[GDN_TOKENS],suffix[GDN_TOKENS],carry=1;
-            float *state=cache->memory[h][0];
-            qx_dsp_gdn_matmul_pair(ctx,GDN_TOKENS,GDN_WIDTH,GDN_WIDTH,s->k[0],s->q[0],state,s->delta[0],s->out[0]);
-#if defined(__HVX__)
-            gdn_triangle(s,h);
-#endif
-            for (unsigned j=0;j<GDN_TOKENS;++j) {
-                prefix[j]=(carry*=s->decay[h][j]);
-                gdn_solve_row(s,h,j,rows[j]->qkv+4096+h*GDN_WIDTH,prefix[j]);
+        float *state=cache->memory[h][0];
+        if (h==g)
+            qx_dsp_gdn_matmul_pair(ctx,GDN_TOKENS,GDN_TOKENS,GDN_WIDTH,s->k[0],s->q[0],s->kt[0],s->kk[0],s->shared_qk[0]);
+        memcpy(s->qk,s->shared_qk,sizeof(s->qk));
+        qx_dsp_gdn_matmul_pair(ctx,GDN_TOKENS,GDN_WIDTH,GDN_WIDTH,s->k[0],s->q[0],state,s->delta[0],s->out[0]);
+        for (unsigned j=0;j<GDN_TOKENS;++j) {
+            const float *v=rows[j]->qkv+4096+h*GDN_WIDTH;
+            float *delta=s->delta[j];
+            for (unsigned d=0;d<GDN_WIDTH;++d) delta[d]=v[d]-prefix[j]*delta[d];
+            float between=1;
+            for (unsigned i=j;i>0;--i) {
+                between*=decay[i];
+                float coefficient=between*s->kk[j][i-1];
+                for (unsigned d=0;d<GDN_WIDTH;++d) delta[d]-=coefficient*s->delta[i-1][d];
+                s->qk[j][i-1]*=between;
             }
-            qx_dsp_gdn_matmul(ctx,GDN_TOKENS,GDN_WIDTH,GDN_TOKENS,s->causal[0],s->delta[0],s->readout[0]);
-            for (unsigned j=0;j<GDN_TOKENS;++j) {
-                float *out=rows[j]->core+h*GDN_WIDTH;
-                gdn_scaled_sum(out,s->out[j],prefix[j],s->readout[j],GDN_WIDTH);
-            }
-            carry=1;
-            for (unsigned j=GDN_TOKENS;j>0;--j) { suffix[j-1]=carry;carry*=s->decay[h][j-1]; }
-            for (unsigned d=0;d<GDN_WIDTH;++d) {
-#if defined(__HVX__)
-                for (unsigned j=0;j<GDN_TOKENS;j+=32) qx_hvx_store(s->scaled[d]+j,
-                    Q6_Vsf_vmpy_VsfVsf(qx_hvx_load(s->kt[d]+j),qx_hvx_load(suffix+j)));
-#else
-                for (unsigned j=0;j<GDN_TOKENS;++j) s->scaled[d][j]=s->kt[d][j]*suffix[j];
-#endif
-            }
-            qx_dsp_gdn_matmul(ctx,GDN_WIDTH,GDN_WIDTH,GDN_TOKENS,s->scaled[0],s->delta[0],s->update[0]);
-            gdn_scaled_sum(state,state,prefix[GDN_TOKENS-1],s->update[0],GDN_WIDTH*GDN_WIDTH);
+            for (unsigned i=j+1;i<GDN_TOKENS;++i) s->qk[j][i]=0;
+            for (unsigned d=0;d<GDN_WIDTH;++d) delta[d]*=beta[j];
         }
+        qx_dsp_gdn_matmul(ctx,GDN_TOKENS,GDN_WIDTH,GDN_TOKENS,s->qk[0],s->delta[0],s->q[0]);
+        for (unsigned j=0;j<GDN_TOKENS;++j) {
+            float *out=rows[j]->core+h*GDN_WIDTH;
+            const float *z=rows[j]->qkv+8192+h*GDN_WIDTH;
+            for (unsigned d=0;d<GDN_WIDTH;++d) out[d]=prefix[j]*s->out[j][d]+s->q[j][d];
+            gdn_gate(out,norm,z);
+        }
+        float suffix=1;
+        for (unsigned j=GDN_TOKENS;j>0;--j) {
+            for (unsigned d=0;d<GDN_WIDTH;++d) s->kt[d][j-1]*=suffix;
+            suffix*=decay[j-1];
+        }
+        qx_dsp_gdn_matmul(ctx,GDN_WIDTH,GDN_WIDTH,GDN_TOKENS,s->kt[0],s->delta[0],s->update[0]);
+        for (unsigned i=0;i<GDN_WIDTH;++i) for (unsigned d=0;d<GDN_WIDTH;++d)
+            cache->memory[h][i][d]=prefix[GDN_TOKENS-1]*cache->memory[h][i][d]+s->update[i][d];
     }
-    if (ctx) qx_workers_run(ctx,gdn_gate_chunk,&job);
-    else gdn_gate_chunk(&job,0,1);
 }
