@@ -35,7 +35,7 @@ with tempfile.TemporaryDirectory() as work:
             for trial, token in enumerate((0, 248319, 8343)):
                 path = []
                 survival = 1.0
-                width = 2
+                width = 1
                 f.write(np.array([token, n], "<u4").tobytes())
                 for i in range(n):
                     ids = rng.choice(vocab, 16, replace=False).astype("<u4")
@@ -51,7 +51,7 @@ with tempfile.TemporaryDirectory() as work:
                     logits = scores + 0.75 * transition
                     token = int(ids[np.argmax(logits)])
                     survival /= float(np.exp(logits - logits.max()).sum())
-                    if survival >= 0.40:
+                    if survival >= 0.50:
                         width = i + 2
                     path.append(token)
                 f.write(np.array(path + [width], "<u4").tobytes())

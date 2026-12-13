@@ -24,6 +24,7 @@ if any(lines.count(f"draft=dflash2_{kind} max_verify_rows=6") != 1 for kind in (
     sys.exit("missing draft header or merged records")
 print("PASS CLI emitted 50 complete token records")
 PY
+python3 -B tests/dflash/rounds.py
 clang++ -std=c++17 "$@" "${flags[@]}" -c weights/qx_weights.cpp -o "$work/weights.o"
 clang -std=gnu11 "$@" "${flags[@]}" -c weights/q5_head.c -o "$work/head.o"
 for src in tests/dflash/{target,resident}.c tests/model/head-dispatch.c tests/hx/gdn-verify.c; do

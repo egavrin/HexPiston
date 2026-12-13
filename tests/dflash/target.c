@@ -42,11 +42,11 @@ static int step(uint32_t op,const void *in,size_t ni,void *out,size_t no) {
         }
         ++rounds;return 0;
     }
-    if (op==QG_VERIFY_MARK) { assert(p->rows==width && !no && !bytes);return 0; }
+    if (op==QG_VERIFY_MARK) { assert(width>1 && p->rows==width && !no && !bytes);return 0; }
     if (op==QG_DECODE_START || op==QG_VERIFY_START || op==QG_REPLAY_START) {
         assert(p->start==current->position && p->layer==1 && no==sizeof(qg_reply));
         unsigned rows=op==QG_DECODE_START?1:op==QG_REPLAY_START?expected_used:width;
-        if (op==QG_DECODE_START) { assert(!bytes && p->id==input[0]); }
+        if (op==QG_DECODE_START) { assert((width==1 || decline) && !bytes && p->id==input[0]); }
         else {
             assert(p->rows==rows && bytes==rows*(4+QG_EMBED_BYTES));
             assert(!memcmp(data,input,rows*4));
@@ -103,7 +103,7 @@ static void check(unsigned n,unsigned accepted,unsigned remaining,unsigned posit
         assert(!memcmp(m->draft_ids+position,input,accepted*sizeof(*input)));
         if (position+accepted<QG_CONTEXT) assert(!m->draft_ids[position+accepted]);
         assert(rounds==(n>1));
-        assert(commit_count==(n>1 && !decline && (accepted==width || prefix)));
+        assert(commit_count==(width>1 && !decline && (accepted==width || prefix)));
         assert(rewind_count==(n>1 && !decline && accepted<width && !prefix));
         assert(replay_count==rewind_count);
     }
@@ -119,6 +119,13 @@ int main(void) {
     for (prefix=0;prefix<=1;++prefix)
         for (trim=2;trim<6;++trim)
             for (unsigned used=1;used<=trim;++used) check(6,used,6,617);
+    // A low-confidence first draft still went through PROJECT and DRAFT.
+    // Only the anchor enters the normal target, even on the last two slots.
+    trim=1;
+    for (unsigned n=2;n<=6;++n) check(n,1,n,617);
+    check(2,1,8,QG_CONTEXT-2);
+    eos=1;check(6,1,8,120);eos=0;
+    inject_error=1;check(6,1,8,120);inject_error=0;
     trim=0;
     short_reply=1;
     for (prefix=0;prefix<=1;++prefix)

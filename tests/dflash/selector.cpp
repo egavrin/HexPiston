@@ -46,11 +46,11 @@ int main(int argc,char **argv) {
             }
         }
         assert(!qx_df_select(file,0,rows,7,path,&width));
-        assert(width==(cut?cut+1:2));
+        assert(width==cut+1);
         for (unsigned j=0;j<7;++j) assert(path[j]==(j<cut));
     }
     // One certain position, then p=1/3, 2/5, or 1/2, followed by
-    // p=1/2. Width depends on cumulative survival. The 2/5 tie stays.
+    // p=1/2. Width depends on cumulative survival. Exactly 1/2 stays.
     for (unsigned trial=0;trial<3;++trial) {
         for (unsigned j=0;j<3;++j) {
             rows[j]={};
@@ -62,7 +62,7 @@ int main(int argc,char **argv) {
         rows[1].logits[1]=rows[2].logits[1]=0;
         if (trial<2) rows[1].logits[2]=trial?-std::log(2.0f):0.0f;
         assert(!qx_df_select(file,0,rows,3,path,&width));
-        assert(width==(trial?3u:2u));
+        assert(width==(trial==2?3u:2u));
         assert(path[0]==0 && path[1]==0 && path[2]==0);
         assert(!qx_df_select(file,0,rows,3,path,nullptr));
         assert(path[0]==0 && path[1]==0 && path[2]==0);
