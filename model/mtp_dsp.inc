@@ -53,6 +53,15 @@ static int mtp_prefix_available(const graph *g) {
     return 1;
 }
 
+/* Both buffers stay allocated for the life of the verifier. Mark makes
+   the committed state read-only. Verification writes the other buffer
+   directly, so a full commit needs no copy and a rewind just swaps back. */
+static void mtp_swap_gdn(graph *g,unsigned layer) {
+    delta_cache *tmp=g->delta[layer];
+    g->delta[layer]=g->mtp->saved[layer];
+    g->mtp->saved[layer]=tmp;
+}
+
 static void mtp_prefix_commit(qx_dsp_context *ctx,graph *g,unsigned used) {
     mtp_state *s=g->mtp;
     unsigned base=s->mark_pos;
@@ -62,7 +71,7 @@ static void mtp_prefix_commit(qx_dsp_context *ctx,graph *g,unsigned used) {
             memcpy(g->attn[l].tail,s->prefix->qsa_tail[l/4][used-1],sizeof(g->attn[l].tail));
         } else {
             const mtp_gdn_prefix *saved=&s->prefix->gdn[mtp_gdn_index(l)];
-            memcpy(g->delta[l],s->saved[l],sizeof(*g->delta[l]));
+            mtp_swap_gdn(g,l);
             for (unsigned j=0;j<used;++j) {
                 memcpy(g->rows[j].qkv,saved->row[j].qkv,sizeof(saved->row[j].qkv));
                 memcpy(g->rows[j].ba,saved->row[j].ba,sizeof(saved->row[j].ba));
@@ -140,7 +149,12 @@ static int mtp_command(qx_dsp_context *ctx,graph *g,unsigned op,const qg_request
         s->mark_pos=g->pos;memcpy(s->previous,g->previous,sizeof(s->previous));
         for (unsigned l=0;l<40;++l) {
             if (l%4==3) memcpy(s->tails[l],g->attn[l].tail,sizeof(s->tails[l]));
-            else memcpy(s->saved[l],g->delta[l],sizeof(delta_cache));
+            else {
+                mtp_swap_gdn(g,l);
+                /* The convolution ring is updated in place, unlike the
+                   recurrent matrix which is fully produced by row zero. */
+                memcpy(g->delta[l]->conv,s->saved[l]->conv,sizeof(g->delta[l]->conv));
+            }
         }
         memcpy(s->ple,g->ple_history,sizeof(s->ple));s->verifying=p->rows;return 0;
     }
@@ -158,7 +172,7 @@ static int mtp_command(qx_dsp_context *ctx,graph *g,unsigned op,const qg_request
         for (unsigned l=0;l<40;++l) {
             g->indexed[l]=g->pos;
             if (l%4==3) memcpy(g->attn[l].tail,s->tails[l],sizeof(s->tails[l]));
-            else memcpy(g->delta[l],s->saved[l],sizeof(delta_cache));
+            else mtp_swap_gdn(g,l);
         }
         memcpy(g->ple_history,s->ple,sizeof(s->ple));
     } else if (op!=QG_VERIFY_COMMIT) return -1;

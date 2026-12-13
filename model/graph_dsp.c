@@ -751,7 +751,13 @@ static __attribute__((noinline)) void gdn_gate(float *out,const float *norm,cons
 #endif
 }
 
-typedef struct { delta_cache *cache; const float *w; unsigned pos,count; token_row *rows; } gdn_job;
+typedef struct {
+    delta_cache *cache;
+    const float *w;
+    unsigned pos,count;
+    token_row *rows;
+    const delta_cache *first;
+} gdn_job;
 
 /* Each Q/K group owns its channels and two independent 64 KiB head states, so the groups run on any worker. */
 static void gdn_update_job(void *arg,unsigned index,unsigned workers) {
@@ -765,12 +771,15 @@ static void gdn_update_job(void *arg,unsigned index,unsigned workers) {
             float *z=v+4096, *out=r->core+h*128;
             float alpha=r->ba[32+h]+dt[h], beta=qx_sigmoid(r->ba[h]);
             float decay=gdn_decay(a[h],alpha);
+            const delta_cache *input=j==0 && job->first?job->first:job->cache;
 #ifdef QG_GDN_HVX
-            gdn_recurrence_hvx(job->cache->memory[h],q,k,v,beta,decay,out);
+            gdn_recurrence_from_hvx(job->cache->memory[h],input->memory[h],q,k,v,beta,decay,out);
 #else
             float delta[128]={0};
             for (unsigned i=0; i<128; ++i) for (unsigned d=0; d<128; ++d) {
-                float *s=&job->cache->memory[h][i][d]; *s*=decay; delta[d]+=k[i]*(*s);
+                float *s=&job->cache->memory[h][i][d];
+                *s=input->memory[h][i][d]*decay;
+                delta[d]+=k[i]*(*s);
             }
             for (unsigned d=0; d<128; ++d) { delta[d]=(v[d]-delta[d])*beta; out[d]=0; }
             for (unsigned i=0; i<128; ++i) for (unsigned d=0; d<128; ++d) {
@@ -783,14 +792,17 @@ static void gdn_update_job(void *arg,unsigned index,unsigned workers) {
 }
 
 /* Without a context (host fixtures), the step runs on the calling thread. */
-static void gdn_update(qx_dsp_context *ctx,delta_cache *cache,const float *w,unsigned pos,unsigned count,token_row *rows) {
-    gdn_job job={cache,w,pos,count,rows};
+static void gdn_run(qx_dsp_context *ctx,gdn_job job) {
 #ifdef __hexagon__
     if (ctx) { qx_workers_run(ctx,gdn_update_job,&job); return; }
 #else
     (void)ctx;
 #endif
     gdn_update_job(&job,0,1);
+}
+
+static void gdn_update(qx_dsp_context *ctx,delta_cache *cache,const float *w,unsigned pos,unsigned count,token_row *rows) {
+    gdn_run(ctx,(gdn_job){cache,w,pos,count,rows,NULL});
 }
 
 #ifdef QG_GDN_CHUNK
@@ -819,7 +831,8 @@ static int gdn_pair(qx_dsp_context *ctx,graph *g,unsigned layer,const float *w) 
 static int gdn(qx_dsp_context *ctx,graph *g,unsigned layer,const float *w) {
     if (prepare_cache(g,layer)) return -2;
     record_peak(g,0);
-    gdn_update(ctx,g->delta[layer],w,g->pos,g->count,g->rows);
+    const delta_cache *first=g->mtp && g->mtp->verifying?g->mtp->saved[layer]:NULL;
+    gdn_run(ctx,(gdn_job){g->delta[layer],w,g->pos,g->count,g->rows,first});
     return 0;
 }
 
