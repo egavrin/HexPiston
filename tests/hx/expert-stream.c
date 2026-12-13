@@ -242,7 +242,7 @@ static void check_slab(unsigned grant,int wide,unsigned m) {
         slab.starts[ids[i]]=at;slab.counts[ids[i]]=lengths[i];
         for (unsigned j=0;j<lengths[i];++j) {
             tokens[j].route[i]=0.11f*(i+1);
-            slab.members[at++]=j*QG_TOP+i;
+            slab.members[at++]=(qx_expert_row){tokens[j].input,tokens[j].result,tokens[j].route[i]};
         }
     }
     slab.counts[QG_EXPERTS]=m;slab.expert=ids[0];

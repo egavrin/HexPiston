@@ -1,4 +1,4 @@
-_Static_assert(QG_SLAB_MAX*QG_TOP-1<=UINT16_MAX,"slab member index overflow");
+_Static_assert(QG_SLAB_MAX<=UINT16_MAX,"slab count overflow");
 static slab_row *slab_at(prefill_slab *s,unsigned row) { return s->pages[row/QG_CHUNK]+row%QG_CHUNK; }
 
 static int slab_open(graph *g,const qg_request *p,uint64_t *allocated) {
@@ -248,7 +248,14 @@ static int slab_groups(prefill_slab *s,void *output) {
             }
         }
         slab_row *r=slab_at(s,row);
-        for (unsigned k=0;k<QG_TOP;++k) s->members[next[r->expert[k]]++]=row*QG_TOP+k;
+        /* Capture each row while its metadata is hot. The consumer now
+           walks consecutive descriptors for both routed and shared work. */
+        for (unsigned k=0;k<QG_TOP;++k) {
+            unsigned e=r->expert[k];
+            s->members[next[e]++]=(qx_expert_row){r->input,r->result,r->route[k]};
+            s->last[e]=row;
+        }
+        s->members[s->starts[QG_EXPERTS]+row]=(qx_expert_row){r->input,r->result,r->shared};
     }
     s->counts[QG_EXPERTS]=s->count;
     if (output) memcpy(output,s->counts,sizeof(s->counts));
@@ -259,8 +266,7 @@ static int slab_groups(prefill_slab *s,void *output) {
    occur often in the prompt, breaking ties by the last contributing row.
    Request and reduction order stay in ascending expert ID. */
 static unsigned slab_rank(const prefill_slab *s,unsigned e) {
-    unsigned n=s->counts[e],last=s->members[s->starts[e]+n-1]/QG_TOP;
-    return n*(s->count+1)+last+1;
+    return s->counts[e]*(s->count+1)+s->last[e]+1;
 }
 static unsigned slab_expert_width(unsigned rows,unsigned e,const uint32_t types[3]) {
     /* Preserve the integer path for the final one to six rows. */
@@ -312,27 +318,14 @@ static int slab_apply_expert(qx_dsp_context *ctx,graph *g,unsigned e,const uint8
         if (n>SLAB_EXPERT_ROWS && !s->wide) n=SLAB_EXPERT_ROWS;
         uint16_t *input=n>SLAB_EXPERT_ROWS ? s->wide : s->input;
         float *output=n>SLAB_EXPERT_ROWS ? (float *)(s->wide+n*QG_H) : s->output;
-        unsigned count=n;
-#ifdef __hexagon__
-        if (weights) count=slab_scatter_width(stop-offset,n);
-#endif
-        qx_expert_row rows[QX_GRAPH_MAX_ROWS];
-        QX_PROFILE_START(ctx,gather);
-        for (unsigned i=0;i<count;++i) {
-            unsigned row=offset+i,rank=0;
-            if (e<QG_EXPERTS) {
-                unsigned entry=s->members[s->starts[e]+row]; row=entry/QG_TOP; rank=entry%QG_TOP;
-            }
-            slab_row *r=slab_at(s,row);
-            rows[i]=(qx_expert_row){r->input,r->result,e==QG_EXPERTS?r->shared:r->route[rank]};
-        }
-        QX_PROFILE_END(ctx,gather,QX_DSP_ACTIVATION);
+        const qx_expert_row *rows=s->members+s->starts[e]+offset;
         int direct=0;
         uint32_t wide_tiles=0;
 #ifdef __hexagon__
         /* The current record may live in the DMA ring. Finish all
            contributions, including the last stripe, before it is reused. */
         if (weights && n>QX_INT_MAX_ROWS) {
+            unsigned count=slab_scatter_width(stop-offset,n);
             direct=qx_dsp_accumulate_expert(ctx,count,rows,weights,types);
             if (direct>0) n=count;
             else if (!direct && count>n) direct=qx_dsp_accumulate_expert(ctx,n,rows,weights,types);

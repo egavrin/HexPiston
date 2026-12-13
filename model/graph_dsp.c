@@ -113,7 +113,8 @@ typedef struct {
     qx_activation_panel head_panel;
     uint16_t head_input[QG_H];
     uint64_t bytes;
-    uint16_t counts[QG_EXPERTS+1],members[QG_SLAB_MAX*QG_TOP];
+    uint16_t counts[QG_EXPERTS+1],last[QG_EXPERTS];
+    qx_expert_row members[QG_SLAB_MAX*(QG_TOP+1)];
     uint16_t ple_slots[QG_CHUNK*16];
     uint32_t ple_keys[QG_CHUNK*16];
     unsigned starts[QG_EXPERTS+1];

@@ -206,8 +206,8 @@ static void check_yield_with_lease(int wide) {
     s->cursor=33; s->stage=SLAB_GROUPED;
     s->counts[0]=s->counts[QG_EXPERTS]=33;
     for (unsigned i=0;i<s->count;++i) {
-        s->members[i]=i*QG_TOP;
-        slab_at(s,i)->route[0]=1;
+        slab_row *r=slab_at(s,i);
+        s->members[i]=(qx_expert_row){r->input,r->result,1};
     }
     const uint8_t weights=0;
     g->batch->stage[0]=(routed_stage_record){.spec={.key=qg_expert_key(0,0),.type={wide?16:0,wide?16:0,wide?21:0}},
@@ -293,8 +293,8 @@ static void check_ref_resume(int fail) {
     s->cursor=s->count; s->stage=SLAB_GROUPED;
     s->counts[0]=s->counts[QG_EXPERTS]=s->count;
     for (unsigned i=0;i<s->count;++i) {
-        s->members[i]=i*QG_TOP;
-        slab_at(s,i)->route[0]=0.5f;
+        slab_row *r=slab_at(s,i);
+        s->members[i]=(qx_expert_row){r->input,r->result,0.5f};
     }
     g->running=QG_SLAB_START;
     g->wait=(qg_reply){.kind=QG_NEED_EXPERTS,.ticket=9,.count=1,.value={qg_expert_key(0,0)}};
@@ -336,8 +336,8 @@ static void check_large_group(int low_memory) {
     if (low_memory) { free(s->wide); s->wide=NULL; }
     s->stage=SLAB_GROUPED; s->expert=3; s->counts[3]=s->count;
     for (unsigned i=0;i<s->count;++i) {
-        s->members[i]=i*QG_TOP;
-        slab_at(s,i)->route[0]=(float)(i+1);
+        slab_row *r=slab_at(s,i);
+        s->members[i]=(qx_expert_row){r->input,r->result,(float)(i+1)};
     }
     const uint32_t tiled[]={110,110,111};
     const uint8_t weights=0;
@@ -386,6 +386,7 @@ static void check_expert_tails(int low_memory) {
         for (unsigned k=0;k<QG_TOP;++k) ++s->counts[row->expert[k]];
     }
     assert(!slab_groups(s,NULL));
+    unsigned next[2]={0,QG_SLAB_FALLBACK};
     mark_integer=run_expert=1;
     for (unsigned e=0;e<TESTS;++e) {
         marked_batches=0;
@@ -398,7 +399,10 @@ static void check_expert_tails(int low_memory) {
         for (unsigned part=0;part<2;++part) {
             unsigned n=counts[e][part],tail=n%QG_CHUNK;
             for (unsigned i=0;i<n;++i) {
-                unsigned row=s->members[member++]/QG_TOP;
+                unsigned row=next[part]++;
+                const qx_expert_row *picked=s->members+member++;
+                assert(picked->input==slab_at(s,row)->input && picked->scale==1);
+                assert(picked->result==slab_at(s,row)->result);
                 assert(row/QG_SLAB_FALLBACK==part);
                 float want=tail<=QX_INT_MAX_ROWS && i>=n-tail?2:1;
                 assert(slab_at(s,row)->result[0]==want && slab_at(s,row)->result[QG_H-1]==want);
@@ -536,18 +540,30 @@ static void check_full_slab(void) {
     s->stage=SLAB_PANELS;
     for (unsigned r=0;r<QG_CONTEXT;++r) {
         slab_row *row=slab_at(s,r);
+        row->shared=-(float)(r+1);
         for (unsigned k=0;k<QG_TOP;++k) {
             row->expert[k]=k;
+            row->route[k]=r*QG_TOP+k;
             ++s->counts[k];
         }
     }
     assert(!slab_groups(s,NULL));
     assert(s->counts[QG_EXPERTS]==QG_CONTEXT && s->counts[0]==QG_CONTEXT);
-    assert(s->members[QG_CONTEXT*QG_TOP-1]==QG_CONTEXT*QG_TOP-1);
+    for (unsigned r=0;r<QG_CONTEXT;++r) {
+        slab_row *row=slab_at(s,r);
+        for (unsigned k=0;k<=QG_TOP;++k) {
+            const qx_expert_row *member=s->members+k*QG_CONTEXT+r;
+            assert(member->input==row->input && member->result==row->result);
+            assert(member->scale==(k==QG_TOP?row->shared:row->route[k]));
+        }
+    }
     // Packing the rank must preserve frequency, even at the largest slab
     // and last expert selection. The latest matching row breaks ties.
     assert(slab_rank(s,7)==(QG_CONTEXT+1u)*(QG_CONTEXT+1u)-1u);
-    s->counts[7]--;
+    slab_at(s,QG_CONTEXT-1)->expert[7]=8;
+    --s->counts[7];++s->counts[8];
+    s->stage=SLAB_PANELS;
+    assert(!slab_groups(s,NULL));
     assert(slab_rank(s,7)==(QG_CONTEXT-1u)*(QG_CONTEXT+1u)+QG_CONTEXT-1u);
     assert(slab_rank(s,7)<slab_rank(s,6));
     assert(!qx_dsp_graph_close(g));
