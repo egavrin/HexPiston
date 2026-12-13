@@ -55,7 +55,6 @@ static void exercise(unsigned base,unsigned count,unsigned used) {
         if (l%4==3) { mtp.prefix->layers|=UINT64_C(1)<<l; continue; }
         memcpy(rows,raw,count*sizeof(*rows));
         unsigned long long t=TICKS();
-        mtp_capture_gdn(g,l,g->bank+l);
         assert(!gdn(CTX,g,l,weights));
         verified+=TICKS()-t;
         seed_layer(&expected,l);

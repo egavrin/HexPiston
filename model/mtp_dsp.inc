@@ -30,27 +30,9 @@ static int mtp_draft_attention(qx_dsp_context *ctx,graph *g,const qg_request *p,
     return 0;
 }
 
-static void mtp_capture_gdn(graph *g,unsigned layer,const compact_bank *bank) {
-    mtp_prefix *prefix=g->mtp->prefix;
-    mtp_gdn_prefix *capture=&prefix->gdn[mtp_gdn_index(layer)];
-    capture->slot=(unsigned)(bank-g->bank);
-    capture->bank_stamp=bank->used;
-    for (unsigned j=0;j+1<g->count;++j) {
-        memcpy(capture->row[j].qkv,g->rows[j].qkv,sizeof(capture->row[j].qkv));
-        memcpy(capture->row[j].ba,g->rows[j].ba,sizeof(capture->row[j].ba));
-    }
-    prefix->layers|=UINT64_C(1)<<layer;
-}
-
 static int mtp_prefix_available(const graph *g) {
     const mtp_prefix *prefix=g->mtp->prefix;
-    if (!prefix || prefix->layers!=(UINT64_C(1)<<40)-1) return 0;
-    for (unsigned l=0;l<40;++l) if (l%4!=3) {
-        const mtp_gdn_prefix *saved=&prefix->gdn[mtp_gdn_index(l)];
-        /* A bank can be evicted during verification. Its use stamp identifies the weights. */
-        if (g->bank[saved->slot].used!=saved->bank_stamp) return 0;
-    }
-    return 1;
+    return prefix && prefix->layers==(UINT64_C(1)<<40)-1;
 }
 
 /* Both buffers stay allocated for the life of the verifier. Mark makes
@@ -60,6 +42,42 @@ static void mtp_swap_gdn(graph *g,unsigned layer) {
     delta_cache *tmp=g->delta[layer];
     g->delta[layer]=g->mtp->saved[layer];
     g->mtp->saved[layer]=tmp;
+}
+
+typedef struct { graph *g; unsigned used; } mtp_commit_job;
+
+/* Replay just the accepted rank-one updates in token order. Accumulate
+   a state row in registers across the whole prefix. The operand order
+   matches gdn_recurrence_from_hvx, including the two separate products. */
+static void mtp_commit_states(void *arg,unsigned index,unsigned workers) {
+    const mtp_commit_job *job=arg;
+    graph *g=job->g;
+    for (unsigned l=0;l<40;++l) if (l%4!=3) {
+        const gdn_transition *step=g->mtp->prefix->gdn[mtp_gdn_index(l)].step;
+        for (unsigned h=index;h<32;h+=workers) for (unsigned i=0;i<128;++i) {
+            float *row=g->delta[l]->memory[h][i];
+#ifdef QG_GDN_HVX
+            HVX_Vector x[4];
+            for (unsigned d=0;d<4;++d) x[d]=((HVX_UVector *)row)[d];
+            for (unsigned j=0;j<job->used;++j) {
+                HVX_Vector decay=gdn_float(step[j].decay[h]),key=gdn_float(step[j].key[h%16][i]);
+                const HVX_UVector *v=(const HVX_UVector *)step[j].delta[h];
+#pragma clang loop unroll(full)
+                for (unsigned d=0;d<4;++d)
+                    x[d]=Q6_Vsf_vadd_VsfVsf(Q6_Vsf_vmpy_VsfVsf(x[d],decay),Q6_Vsf_vmpy_VsfVsf(v[d],key));
+            }
+            for (unsigned d=0;d<4;++d) ((HVX_UVector *)row)[d]=x[d];
+#else
+            for (unsigned j=0;j<job->used;++j) {
+                float decay=step[j].decay[h],key=step[j].key[h%16][i];
+                for (unsigned d=0;d<128;++d) {
+                    row[d]*=decay;
+                    row[d]+=key*step[j].delta[h][d];
+                }
+            }
+#endif
+        }
+    }
 }
 
 static void mtp_prefix_commit(qx_dsp_context *ctx,graph *g,unsigned used) {
@@ -72,14 +90,22 @@ static void mtp_prefix_commit(qx_dsp_context *ctx,graph *g,unsigned used) {
         } else {
             const mtp_gdn_prefix *saved=&s->prefix->gdn[mtp_gdn_index(l)];
             mtp_swap_gdn(g,l);
-            for (unsigned j=0;j<used;++j) {
-                memcpy(g->rows[j].qkv,saved->row[j].qkv,sizeof(saved->row[j].qkv));
-                memcpy(g->rows[j].ba,saved->row[j].ba,sizeof(saved->row[j].ba));
+            for (unsigned j=used>4?used-4:0;j<used;++j) {
+                unsigned slot=(base+j)%4;
+                const float *src=j+4<s->verifying?saved->overwritten[j]:s->saved[l]->conv[slot];
+                memcpy(g->delta[l]->conv[slot],src,sizeof(g->delta[l]->conv[slot]));
             }
-            gdn_update(ctx,g->delta[l],(const float *)g->bank[saved->slot].data,base,used,g->rows);
         }
         g->indexed[l]=base+used;
     }
+    mtp_commit_job job={g,used};
+#ifdef __hexagon__
+    if (ctx) qx_workers_run(ctx,mtp_commit_states,&job);
+    else mtp_commit_states(&job,0,1);
+#else
+    (void)ctx;
+    mtp_commit_states(&job,0,1);
+#endif
     for (unsigned j=used;j<s->verifying;++j) {
         unsigned p=(base+j)%9;
         memcpy(g->ple_history[p],s->ple[p],sizeof(s->ple[p]));
@@ -164,7 +190,6 @@ static int mtp_command(qx_dsp_context *ctx,graph *g,unsigned op,const qg_request
             p->start!=s->mark_pos || !p->rows || p->rows>=s->verifying) return -1;
         for (unsigned j=1;j<p->rows;++j)
             if (g->rows[j].token!=s->picks[j-1]) return -1;
-        /* Resident verification blocks bank changes until this transaction ends. */
         mtp_prefix_commit(ctx,g,p->rows);
     } else if (op==QG_VERIFY_REWIND) {
         if (s->resident_verified) s->replay_limit=s->verifying-1;

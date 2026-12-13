@@ -100,10 +100,16 @@ typedef struct {
 
 enum { QG_MTP_RESIDENT_ROWS=QX_DF_VERIFY, MTP_PREFIX_ROWS=QG_MTP_RESIDENT_ROWS-1 };
 _Static_assert(QG_MTP_RESIDENT_ROWS+2*QG_TIME_COUNT<QG_VERIFY_CAPABILITIES,"Verify reply fields overlap");
+/* A verified row updates S as decay*S + key*delta. Keep those exact
+   operands, so accepting a prefix needs neither a second dot product
+   nor a live reference to an evictable GDN weight bank. */
 typedef struct {
-    struct { float qkv[12288], ba[64]; } row[MTP_PREFIX_ROWS];
-    uint64_t bank_stamp;
-    unsigned slot;
+    float key[16][128],delta[32][128],decay[32];
+} gdn_transition;
+typedef struct {
+    gdn_transition step[MTP_PREFIX_ROWS];
+    /* The verified ring still contains the final four raw QKV rows. */
+    float overwritten[QG_MTP_RESIDENT_ROWS-4][8192];
 } mtp_gdn_prefix;
 typedef struct {
     mtp_gdn_prefix gdn[30];
@@ -757,6 +763,7 @@ typedef struct {
     unsigned pos,count;
     token_row *rows;
     const delta_cache *first;
+    mtp_gdn_prefix *prefix;
 } gdn_job;
 
 /* Each Q/K group owns its channels and two independent 64 KiB head states, so the groups run on any worker. */
@@ -772,8 +779,14 @@ static void gdn_update_job(void *arg,unsigned index,unsigned workers) {
             float alpha=r->ba[32+h]+dt[h], beta=qx_sigmoid(r->ba[h]);
             float decay=gdn_decay(a[h],alpha);
             const delta_cache *input=j==0 && job->first?job->first:job->cache;
+            gdn_transition *step=job->prefix && j+1<job->count?&job->prefix->step[j]:NULL;
+            if (step) {
+                if (h==g) memcpy(step->key[g],k,sizeof(step->key[g]));
+                step->decay[h]=decay;
+            }
 #ifdef QG_GDN_HVX
-            gdn_recurrence_from_hvx(job->cache->memory[h],input->memory[h],q,k,v,beta,decay,out);
+            gdn_recurrence_from_hvx(job->cache->memory[h],input->memory[h],q,k,v,beta,decay,out,
+                                    step?step->delta[h]:NULL);
 #else
             float delta[128]={0};
             for (unsigned i=0; i<128; ++i) for (unsigned d=0; d<128; ++d) {
@@ -782,6 +795,7 @@ static void gdn_update_job(void *arg,unsigned index,unsigned workers) {
                 delta[d]+=k[i]*(*s);
             }
             for (unsigned d=0; d<128; ++d) { delta[d]=(v[d]-delta[d])*beta; out[d]=0; }
+            if (step) memcpy(step->delta[h],delta,sizeof(delta));
             for (unsigned i=0; i<128; ++i) for (unsigned d=0; d<128; ++d) {
                 float *s=&job->cache->memory[h][i][d]; *s+=k[i]*delta[d]; out[d]+=q[i]*(*s);
             }
@@ -802,7 +816,7 @@ static void gdn_run(qx_dsp_context *ctx,gdn_job job) {
 }
 
 static void gdn_update(qx_dsp_context *ctx,delta_cache *cache,const float *w,unsigned pos,unsigned count,token_row *rows) {
-    gdn_run(ctx,(gdn_job){cache,w,pos,count,rows,NULL});
+    gdn_run(ctx,(gdn_job){cache,w,pos,count,rows,NULL,NULL});
 }
 
 #ifdef QG_GDN_CHUNK
@@ -832,7 +846,15 @@ static int gdn(qx_dsp_context *ctx,graph *g,unsigned layer,const float *w) {
     if (prepare_cache(g,layer)) return -2;
     record_peak(g,0);
     const delta_cache *first=g->mtp && g->mtp->verifying?g->mtp->saved[layer]:NULL;
-    gdn_run(ctx,(gdn_job){g->delta[layer],w,g->pos,g->count,g->rows,first});
+    mtp_prefix *prefix=g->running==QG_VERIFY_START?g->mtp->prefix:NULL;
+    mtp_gdn_prefix *log=NULL;
+    if (prefix) {
+        log=prefix->gdn+mtp_gdn_index(layer);
+        for (unsigned j=0;j+4<g->count;++j)
+            memcpy(log->overwritten[j],g->rows[j].qkv,sizeof(log->overwritten[j]));
+    }
+    gdn_run(ctx,(gdn_job){g->delta[layer],w,g->pos,g->count,g->rows,first,log});
+    if (prefix) prefix->layers|=UINT64_C(1)<<layer;
     return 0;
 }
 
@@ -1390,7 +1412,6 @@ static int command_impl(qx_dsp_context *ctx,void **state,uint32_t op,const void 
         uint32_t dropped[]={p.id,g->bank[p.id].spec.key};
         memcpy(output,dropped,sizeof(dropped)); p.start=dropped[1]; no=0;
     }
-    const compact_bank *param_bank=NULL;
     if (op==QG_COMPACT_MATRIX || op==QG_COMPACT_EXPERT || op==QG_COMPACT_PARAM || op==QG_COMPACT_DROP) {
         if (bytes || p.id>=QG_BANKS || !g->bank[p.id].data) return -1;
         compact_bank *b=&g->bank[p.id];
@@ -1417,7 +1438,6 @@ static int command_impl(qx_dsp_context *ctx,void **state,uint32_t op,const void 
             return expert(ctx,g,p.src,b->data,b->spec.type,0,0);
         }
         if (b->spec.kind!=QG_BANK_PARAM || b->spec.key!=p.start || b->spec.type[0]!=p.src) return -1;
-        param_bank=b;
         op=p.src; bytes=b->bytes; w=(const float *)b->data;
         if (op==QG_ROUTER) p.dst=qg_router_bf16(&b->spec)?QG_ROUTER_BF16:QG_ROUTER_FP32;
     }
@@ -1443,8 +1463,6 @@ static int command_impl(qx_dsp_context *ctx,void **state,uint32_t op,const void 
         if (op==QG_QSA && p.layer==40) return mtp_draft_attention(ctx,g,&p,w,bytes,no);
         if (no || p.layer<g->first || p.layer>g->last || g->indexed[p.layer]!=g->pos ||
             (op==QG_QSA && p.flag) || (op==QG_QSA)!=(p.layer%4==3) || bytes!=(op==QG_QSA ? 768u : (8192*4+32+32+128))*4u) return -1;
-        if (op==QG_GDN && g->running==QG_VERIFY_START && g->mtp->prefix && param_bank)
-            mtp_capture_gdn(g,p.layer,param_bank);
 #ifdef QG_GDN_CHUNK
         if (op==QG_GDN && g->running==QG_SLAB_START && g->slab->pair==SLAB_PAIR_PREFIX) {
             int rc=gdn_pair(ctx,g,p.layer,w);
