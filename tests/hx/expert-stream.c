@@ -20,6 +20,8 @@ static qx_dma bulk,stream[QX_WORKER_MAX];
 static qg_instruction plan={.op=QG_COMPACT_EXPERT,.p={.layer=LAYER}};
 static uint64_t counts[4];
 int qx_bank_release(qx_bank_lease *lease) { (void)lease;abort(); }
+int qx_bank_acquire(const qx_bank_span *span,qx_bank_lease *lease) { (void)span;(void)lease;abort(); }
+int HAP_mem_request(HAP_mem_req_payload_t *p) { (void)p;abort(); }
 static void setup(unsigned m,unsigned gap) {
     memset(&g,0,sizeof(g));memset(&batch,0,sizeof(batch));
     g.plan=&plan;g.plan_count=1;g.rows=rows;g.count=m;g.batch=&batch;
