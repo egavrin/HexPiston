@@ -454,6 +454,15 @@ static void check_next_group_and_order(void) {
     assert(reply.prefetch_count==2 && reply.prefetch[0]==qg_expert_key(0,40) &&
            reply.prefetch[1]==qg_expert_key(0,255));
 
+    const uint8_t *future=(const uint8_t *)(reply.step.value+QG_REPLY_PREDICT+1);
+    assert(reply.step.value[QG_REPLY_SAME_LAYER] && reply.step.value[QG_REPLY_PREDICT]==2);
+    assert(future[0]==40 && future[1]==255);
+    for (unsigned i=41;i<65;++i) s->counts[i]=1;
+    assert(!suspend_expert_group(g,0,&reply.step));
+    assert(reply.step.value[QG_REPLY_PREDICT]==2*QG_TOP && !reply.step.value[QG_SLAB_CAN_REF]);
+    for (unsigned i=0;i<2*QG_TOP;++i) assert(future[i]==40+i);
+    for (unsigned i=41;i<65;++i) s->counts[i]=0;
+
     check_order=run_expert=1;
     for (unsigned i=0;i<3;++i) {
         unsigned expert=s->expert;

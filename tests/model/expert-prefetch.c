@@ -200,7 +200,36 @@ static void token(qx_model *m) {
 }
 static void set_prediction(const uint8_t *ids,unsigned n) { memcpy(predict,ids,n); predicted=n; }
 
+static void check_slab_window(void) {
+    /* A freed entry at the front can belong to a later batch. */
+    routed_pool p={0};
+    routed_slot slot[2]={{.batch=9},{.batch=8}};
+    p.ahead[0]=(routed_ahead){.state=AHEAD_QUEUED,.bytes=RECORD,.slot=slot};
+    p.ahead[1]=(routed_ahead){.state=AHEAD_RUNNING,.bytes=RECORD,.slot=slot+1};
+    assert(next_ahead(&p)==p.ahead+1);
+    p.ahead[1].issued=RECORD;
+    assert(next_ahead(&p)==p.ahead);
+    qx_model *m=open_slots(48);
+    assert(open_routed_pool(m));
+    m->cache.batch=1;
+    queue_slab_head(m,77);
+    assert(!m->stats.prefetch_reads);
+    queue_slab_head(m,1224);
+    wait_reads_ahead(m);
+    assert(m->stats.prefetch_reads==QG_PREDICT_MAX);
+    for (unsigned i=0;i<QG_PREDICT_MAX;++i) assert(reads[1][i]==1);
+    qg_reply r={.kind=QG_NEED_EXPERTS,.pc=1,.count=QG_TOP};
+    for (unsigned i=0;i<QG_TOP;++i) r.value[i]=qg_expert_key(1,i);
+    settle_ahead(m,&r);
+    assert(m->stats.prefetch_used==QG_TOP && m->cache.read_bytes==QG_PREDICT_MAX*RECORD);
+    m->layer=39;
+    queue_slab_head(m,3340);
+    assert(m->stats.prefetch_reads==QG_PREDICT_MAX);
+    close_model(m);
+}
+
 int main(void) {
+    check_slab_window();
     /* A right prediction: only layer 0 reads on demand. Expert 12 is a wrong guess in each later layer. */
     qx_model *m=open_model();
     set_prediction((const uint8_t[]){10,11,12},3);
