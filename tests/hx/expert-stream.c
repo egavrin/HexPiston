@@ -4,8 +4,10 @@
    release or reuse of a still-active DMA source on failure. */
 #define QX_SIM_HMX
 #define QX_SIM_EXTENDED
+#define QX_SIM_TABLE_PAGES
 #include "standalone.inc"
 #include "qx_k_panel.h"
+#include "activation_table.h"
 #include "../../model/graph_dsp.c"
 
 enum { N=4,LAYER=7,BYTES=1138688,GATE_UP=1024*672 };
@@ -241,6 +243,8 @@ static void check_slab(unsigned grant,int wide) {
     slab.expert=ids[0];slab.expert_offset=0;
     ctx.expert_dma=&bulk;ctx.stream_dma=stream;
     qg_slab_reply reply={0};
+    HVX_Vector *top=(HVX_Vector *)(vtcm+grant-QX_GATE_TABLE_BYTES);
+    if (wide) memset(top,0xff,QX_GATE_TABLE_BYTES);
     uint64_t start=hexagon_sim_read_pcycles();
     assert(!slab_step(&ctx,&g,&reply));
     uint64_t cycles=hexagon_sim_read_pcycles()-start;
@@ -249,7 +253,15 @@ static void check_slab(unsigned grant,int wide) {
     for (unsigned j=0;j<M;++j) assert(!memcmp(golden[j],tokens[j].result,sizeof(golden[j])));
     if (wide) for (unsigned j=0;j<QX_PREFILL_MAX_ROWS*QG_H*6;++j)
         assert(((const uint8_t *)slab.wide)[j]==0x6d);
-    assert(!sim_pending && ctx.vtcm_bytes==grant && !qx_dsp_release(&ctx));
+    assert(!ctx.expert_silu && !pending && !sim_pending && ctx.vtcm_bytes==grant);
+    if (wide) {
+        /* The sources and both complete integer tails must leave the table intact. */
+        assert(ctx.vtcm_page>=QX_GATE_TABLE_BYTES);
+        HVX_Vector *ref=(HVX_Vector *)(vtcm+1048576);
+        qx_gate_table(ref,0,1,1);
+        assert(!memcmp(top,ref,QX_GATE_TABLE_BYTES));
+    } else assert(!ctx.vtcm_page);
+    assert(!qx_dsp_release(&ctx));
     printf("slab_stream wide=%u grant=%u records=%u transfers=%u bytes=%u overlap=%u cycles=%llu\n",
            wide,grant,N,sim_transfers,(unsigned)sim_read,sim_overlap,cycles);
     assert(sim_read==N*BYTES && sim_transfers==N && sim_overlap>=N-1);
