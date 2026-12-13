@@ -15,6 +15,7 @@ enum { LAYER=39 };
 
 static void check(unsigned op,unsigned m,unsigned cached) {
     g.running=op;g.count=m;g.batch=&batch;g.slab=&slab;g.rows=rows;
+    memset(&batch,0,sizeof(batch));
     g.bank_bytes[1]=0;
     memset(g.bank,0,sizeof(g.bank));
     memset(slab.counts,0,sizeof(slab.counts));
@@ -25,7 +26,7 @@ static void check(unsigned op,unsigned m,unsigned cached) {
         for (unsigned e=0;e<QG_EXPERTS;++e) slab.counts[e]=1;
     else
         for (unsigned j=0;j<m;++j) for (unsigned k=0;k<QG_TOP;++k) {
-            unsigned e=k ? ((k*37+j*53)%251) : 255;
+            unsigned e=k ? ((k*37+j*53+m*17)%251) : 255;
             rows[j].experts[k]=e;
             ++slab.counts[e];
         }
@@ -77,6 +78,7 @@ int main(void) {
         check(QG_SLAB_START,32,cached);
         for (unsigned m=1;m<=QX_INT_MAX_ROWS;++m)
             check(m==1?QG_REPLAY_START:QG_VERIFY_START,m,cached);
+        check(QG_REPLAY_START,1,cached);
     }
     puts("PASS routed IDs, resident skips, distinct requests and ordered lookahead");
     return 0;
