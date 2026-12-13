@@ -65,8 +65,8 @@ int qx_dsp_expert(qx_dsp_context *ctx, uint32_t m, uint32_t hidden, uint32_t int
                   const uint16_t *x, const uint16_t *gate, const uint16_t *up,
                   const uint16_t *down, float *y);
 
-/* The compressed expert and materialized APIs retain their own bounds.
-   Scattered projections share one expansion across more graph panels. */
+/* Materialized inputs and outputs retain their original bounds. Scattered
+   projections and expert reductions can use a larger grant without extra DDR. */
 enum { QX_PREFILL_MAX_ROWS=256, QX_GRAPH_MAX_ROWS=512 };
 /* Tiled Q8_0/K or raw BF16 weights. Return 1 after writing all m*n results,
    0 for the small-workspace fallback, or a negative workspace error.
@@ -82,8 +82,8 @@ int qx_dsp_tiled_rows(qx_dsp_context *ctx,unsigned type,unsigned m,unsigned n,un
    Normalized inputs, outputs and weights must be disjoint. */
 int qx_dsp_tiled_mix(qx_dsp_context *ctx,unsigned type,unsigned m,const float *const *down,
                      const uint8_t *weights,const float *const *norm,float *const *mixed);
-/* Each input and accumulator covers 2048 elements. Result rows must be
-   disjoint. A return of zero leaves them untouched for the fallback. */
+/* Up to QX_GRAPH_MAX_ROWS disjoint 2048-element accumulators. A return
+   of zero leaves all results untouched for a smaller batch or fallback. */
 typedef struct { const uint16_t *input; float *result; float scale; } qx_expert_row;
 int qx_dsp_accumulate_expert(qx_dsp_context *ctx,unsigned m,const qx_expert_row *rows,
                              const uint8_t *weights,const uint32_t types[3]);

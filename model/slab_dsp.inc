@@ -260,6 +260,13 @@ static unsigned slab_expert_width(unsigned rows,unsigned e,const uint32_t types[
     }
     return rows<QG_CHUNK?rows:QG_CHUNK;
 }
+/* Only the direct HMX path can reuse an expansion across more rows.
+   The materialized fallback has room for at most QX_PREFILL_MAX_ROWS.
+   Preserve any final quantized rows on each side of the split. */
+static inline unsigned slab_scatter_width(unsigned rows,unsigned fallback) {
+    if (fallback<QX_PREFILL_MAX_ROWS) return fallback;
+    return rows>=QX_GRAPH_MAX_ROWS?QX_GRAPH_MAX_ROWS:rows-slab_integer_tail(rows);
+}
 typedef struct {
     const qx_expert_row *rows;
     unsigned count;
@@ -289,9 +296,13 @@ static int slab_apply_expert(qx_dsp_context *ctx,graph *g,unsigned e,const uint8
         if (n>SLAB_EXPERT_ROWS && !s->wide) n=SLAB_EXPERT_ROWS;
         uint16_t *input=n>SLAB_EXPERT_ROWS ? s->wide : s->input;
         float *output=n>SLAB_EXPERT_ROWS ? (float *)(s->wide+n*QG_H) : s->output;
-        qx_expert_row rows[QX_PREFILL_MAX_ROWS];
+        unsigned count=n;
+#ifdef __hexagon__
+        if (weights) count=slab_scatter_width(stop-offset,n);
+#endif
+        qx_expert_row rows[QX_GRAPH_MAX_ROWS];
         QX_PROFILE_START(ctx,gather);
-        for (unsigned i=0;i<n;++i) {
+        for (unsigned i=0;i<count;++i) {
             unsigned row=offset+i,rank=0;
             if (e<QG_EXPERTS) {
                 unsigned entry=s->members[s->starts[e]+row]; row=entry/QG_TOP; rank=entry%QG_TOP;
@@ -306,7 +317,9 @@ static int slab_apply_expert(qx_dsp_context *ctx,graph *g,unsigned e,const uint8
         /* The current record may live in the DMA ring. Finish all
            contributions, including the last stripe, before it is reused. */
         if (weights && n>QX_INT_MAX_ROWS) {
-            direct=qx_dsp_accumulate_expert(ctx,n,rows,weights,types);
+            direct=qx_dsp_accumulate_expert(ctx,count,rows,weights,types);
+            if (direct>0) n=count;
+            else if (!direct && count>n) direct=qx_dsp_accumulate_expert(ctx,n,rows,weights,types);
             if (direct<0) return direct;
             if (direct && n>QG_CHUNK) wide_tiles=3*2048*512/(32*32);
         }
