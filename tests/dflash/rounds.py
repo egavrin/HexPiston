@@ -16,7 +16,12 @@ result = dict(prompt_tokens=77, decode_tokens=7)
 record = bench.draft_stats(log, result, False, False)
 assert record == dict(draft_rounds=3, draft_rows=14, draft_proposals=4, verified_rows=7,
                       draft_accepted=3, draft_vocab_rows=228864, target_logits=1490944,
-                      anchor_only=1, single_tail=1)
+                      anchor_only=1, single_tail=1, lookup_rounds=0, lookup_only=0)
+copied = log.replace("draft_rows=2 draft_vocab=76288", "draft_rows=0 draft_vocab=0 lookup=1")
+assert bench.draft_stats(copied, result) == dict(record, draft_rows=12, draft_vocab_rows=152576,
+                                                 lookup_rounds=1, lookup_only=1)
+extended = log.replace("draft_rows=2", "draft_rows=2 lookup=1")
+assert bench.draft_stats(extended, result) == dict(record, lookup_rounds=1)
 for before, after in [("anchor_only=1", ""), ("anchor_only=1", "anchor_only=2"),
                       ("target_logits=993280", "target_logits=993280 anchor_only=1"),
                       ("verified=1", "verified=0"), ("proposed=0", "proposed=1"),
@@ -24,6 +29,9 @@ for before, after in [("anchor_only=1", ""), ("anchor_only=1", "anchor_only=2"),
                       ("target_logits=248320", "target_logits=248321"), ("draft_rows=6", "draft_rows=1"),
                       ("emitted=1", "emitted=2"), ("accepted_draft=0", "accepted_draft=1"),
                       ("replay_rows=0", "replay_rows=1"), ("draft_vocab=76288", "draft_vocab=0"),
+                      ("draft_rows=2 draft_vocab=76288", "draft_rows=0 draft_vocab=0"),
+                      ("draft_rows=2", "draft_rows=0 lookup=1"), ("verified=1", "verified=1 lookup=1"),
+                      ("verified=4", "verified=4 lookup=1"), ("draft_rows=2", "draft_rows=2 lookup=2"),
                       ("", "")]:
     try:
         bench.draft_stats(log.replace(before, after, 1), result, not before, False)

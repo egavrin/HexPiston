@@ -7,6 +7,7 @@
 #undef qx_weights_raw
 
 static unsigned requested,trim,width,expected_used,commit_count,rewind_count,replay_count,primed,rounds;
+static unsigned history,conflict;
 static int prefix,eos,inject_error,decline,full_head,short_reply;
 static uint32_t expected_mask;
 static uint32_t input[8],answer[8];
@@ -17,8 +18,9 @@ int target_embedding_read(const qx_weights *file,const qx_tensor *tensor,uint64_
 }
 int qx_df_select(const qx_df_pack *pack,uint32_t anchor,const qx_df_candidates *rows,unsigned n,uint32_t *path,unsigned *verify) {
     assert(pack && anchor==input[0] && n+1==requested);
-    assert(verify); *verify=width;
+    assert(verify); *verify=trim?trim:width;
     for (unsigned j=0;j<n;++j) { assert(rows[j].ids[0]==input[j+1]);path[j]=rows[j].ids[0]; }
+    if (history && !conflict) path[n-1]=777;  // Check the verifier gets the copied suffix.
     return 0;
 }
 static int step(uint32_t op,const void *in,size_t ni,void *out,size_t no) {
@@ -75,7 +77,7 @@ static int step(uint32_t op,const void *in,size_t ni,void *out,size_t no) {
     return 0;
 }
 static void check(unsigned n,unsigned accepted,unsigned remaining,unsigned position) {
-    requested=n; width=trim?trim:n; expected_used=accepted;
+    requested=n; width=trim && (!history || conflict)?trim:n; expected_used=accepted;
     commit_count=rewind_count=replay_count=rounds=primed=0;
     qx_model *m=open_model();
     m->context=QG_CONTEXT;m->position=position;m->df=(void *)m;m->embedding=&embedding;
@@ -98,6 +100,11 @@ static void check(unsigned n,unsigned accepted,unsigned remaining,unsigned posit
     }
     answer[accepted-1]=eos?QG_EOS:701;
     if (eos) input[accepted]=QG_EOS;
+    if (history) {
+        memcpy(m->draft_ids,m->draft_ids+position-history+1,(history-1)*4);
+        memcpy(m->draft_ids+history-1,input,n*4);
+        if (conflict) ++m->draft_ids[history-1+conflict];
+    }
     unsigned got=0;uint32_t result[QX_DF_VERIFY]={0};
     int rc=qx_model_dflash_step(m,input[0],remaining,eos,result,&got);
     if (inject_error || short_reply>1) assert(rc && m->failed && !got && m->position==position);
@@ -106,7 +113,8 @@ static void check(unsigned n,unsigned accepted,unsigned remaining,unsigned posit
         assert(m->position==position+accepted);
         assert(!memcmp(m->draft_ids+position,input,accepted*sizeof(*input)));
         if (position+accepted<QG_CONTEXT) assert(!m->draft_ids[position+accepted]);
-        assert(rounds==(n>1));
+        assert(rounds==(n>1 && history<12));
+        if (history) assert(primed==position);
         assert(commit_count==(width>1 && !decline && (accepted==width || prefix)));
         assert(rewind_count==(n>1 && !decline && accepted<width && !prefix));
         assert(replay_count==rewind_count);
@@ -141,6 +149,16 @@ int main(void) {
     check(1,1,1,500); check(2,1,20,4094); check(1,1,20,4095);
     full_head=1;check(6,2,10,2048);full_head=0;
     decline=1;check(6,1,22,15);decline=0;
+    // The earliest possible match is far outside the draft head's last 96 IDs.
+    history=12;
+    check(6,6,6,617); check(2,2,9,QG_CONTEXT-2);
+    prefix=0;check(6,3,6,617);
+    prefix=1;eos=1;check(6,2,6,617);eos=0;
+    history=6;trim=1;check(6,5,6,617);
+    conflict=1;check(6,1,6,617);
+    trim=3;conflict=2;check(6,3,6,617);
+    conflict=0;check(6,4,6,617);
+    history=trim=0;
     inject_error=1;check(6,3,6,57);
     puts("PASS strict target verification: all prefixes, replay, EOS, budgets, missing head, failed target");
 }
