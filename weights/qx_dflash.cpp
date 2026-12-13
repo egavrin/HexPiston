@@ -66,6 +66,7 @@ int qx_df_select(const qx_df_pack *pack,uint32_t anchor,const qx_df_candidates *
                  unsigned count,uint32_t *path,unsigned *verify_rows) {
     if (!pack || !rows || !path || !count || count>=QX_DF_BLOCK || anchor>=QX_DF_VOCAB) return -1;
     const uint8_t *before=pack->base+QX_DF_BOOKS,*after=before+QX_DF_VOCAB*QX_DF_CODE_BYTES;
+    constexpr float keep=0.40f;
     float survival=1;
     unsigned width=2;
     for (unsigned j=0;j<count;++j) {
@@ -88,13 +89,14 @@ int qx_df_select(const qx_df_pack *pack,uint32_t anchor,const qx_df_candidates *
         }
         path[j]=anchor;
         // Approximate survival from the conditional top-16 distribution.
-        // Keep the anchor and at least one proposal. Below one in four,
-        // the extra expert reads rarely contribute a committed token.
-        if (verify_rows && survival>=0.25f) {
+        // Keep the anchor and at least one proposal. Stop extending the
+        // verification prefix when the cumulative confidence falls below
+        // the cutoff. Still validate every candidate and return its ID.
+        if (verify_rows && survival>=keep) {
             float mass=0;
             for (float score:scores) mass+=std::exp(score-best);
             survival/=mass;
-            if (survival>=0.25f) width=j+2;
+            if (survival>=keep) width=j+2;
         }
     }
     if (verify_rows) *verify_rows=width;
