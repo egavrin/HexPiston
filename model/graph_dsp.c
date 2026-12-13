@@ -582,6 +582,24 @@ static int begin(graph *g,const qg_request *p,const uint8_t *data,size_t bytes) 
     return 0;
 }
 
+/* Projection rows live at different offsets in each token. Use unaligned
+   HVX accesses and confine every load and store to the requested span. */
+static inline void graph_copy(void *dest,const void *source,size_t bytes) {
+    unsigned char *dst=dest;
+    const unsigned char *src=source;
+#if defined(__HVX__)
+    for (;bytes>=512;bytes-=512,src+=512,dst+=512) {
+        HVX_Vector a=qx_hvx_load(src),b=qx_hvx_load(src+128);
+        HVX_Vector c=qx_hvx_load(src+256),d=qx_hvx_load(src+384);
+        qx_hvx_store(dst,a); qx_hvx_store(dst+128,b);
+        qx_hvx_store(dst+256,c); qx_hvx_store(dst+384,d);
+    }
+    for (;bytes>=128;bytes-=128,src+=128,dst+=128)
+        qx_hvx_store(dst,qx_hvx_load(src));
+#endif
+    if (bytes) memcpy(dst,src,bytes);
+}
+
 /* Each job writes disjoint rows and joins before the graph advances.
    A one-row decode stays on the queue thread. */
 static inline void graph_rows_run(qx_dsp_context *ctx,unsigned count,qx_worker_job job,void *args) {
@@ -605,7 +623,7 @@ static void projection_rows(void *arg,unsigned index,unsigned workers) {
     const qg_request *p=j->p;
     unsigned first=j->count*index/workers,end=j->count*(index+1)/workers;
     for (unsigned i=first;i<end;++i) {
-        if (p) memcpy(reg(j->rows+i,p->dst)+p->start,j->y+i*p->rows,p->rows*sizeof(float));
+        if (p) graph_copy(reg(j->rows+i,p->dst)+p->start,j->y+i*p->rows,p->rows*sizeof(float));
         else qx_half_rows(reg(j->rows+i,j->src),j->k,j->a+i*j->k);
     }
 }
