@@ -270,18 +270,22 @@ static void check_accumulation(qx_dsp_context *ctx,unsigned m,const uint32_t typ
         watch_tiles=ctx;
         idle_dispatches=0;uncovered_cycles=0;
         unsigned jobs=sim_worker_runs;
-        uint64_t callbacks=worker_cycles,start=hexagon_sim_read_pcycles();
+        uint64_t longest=async_longest,callbacks=worker_cycles,start=hexagon_sim_read_pcycles();
         assert(qx_dsp_accumulate_expert(ctx,m,rows,weights,types)==1 && !pending);
         uint64_t elapsed=hexagon_sim_read_pcycles()-start;
         watch_tiles=NULL;
         assert(!memcmp(want,actual,m*STRIDE*sizeof(float)) && !ctx->expert_heap_peak);
         for (unsigned i=grants[t];i<grant;++i) assert(ctx->vtcm[i]==0xa5);
         printf("PASS direct expert type=%u m=%u workers=%u serial=%llu callbacks=%llu "
-               "grant=%u launches=%u idle=%u uncovered=%llu\n",(unsigned)types[0],m,worker_count,
+               "grant=%u launches=%u idle=%u uncovered=%llu longest=%llu\n",(unsigned)types[0],m,worker_count,
                (unsigned long long)elapsed,(unsigned long long)(worker_cycles-callbacks),
-               grants[t],sim_worker_runs-jobs,idle_dispatches,(unsigned long long)uncovered_cycles);
+               grants[t],sim_worker_runs-jobs,idle_dispatches,(unsigned long long)uncovered_cycles,
+               (unsigned long long)(async_longest-longest));
         fflush(stdout);
-        if (worker_count && grants[t]==VTCM_BYTES) assert(idle_dispatches==1);
+        if (worker_count && grants[t]==VTCM_BYTES) {
+            assert(idle_dispatches==1);
+            assert(sim_worker_runs-jobs<=7);
+        }
     }
     ctx->vtcm_bytes=grant;
     free(want);free(actual);
