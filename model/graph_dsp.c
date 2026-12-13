@@ -721,7 +721,10 @@ static float gdn_decay(float a,float alpha) {
     return expf(a*(fmaxf(alpha,0)+log1pf(expf(-fabsf(alpha)))));
 }
 
-static void gdn_gate(float *out,const float *norm,const float *z) {
+/* Keep a call boundary after recurrence stores. The v81 compiler otherwise
+   reuses stale lanes in the third HVX vector of the in-place RMS and gate.
+   tests/hx/gdn-chunk.sh compares every channel to the chunked schedule. */
+static __attribute__((noinline)) void gdn_gate(float *out,const float *norm,const float *z) {
     rms(out,out,norm,128);
 #if defined(__HEXAGON_ARCH__) && __HEXAGON_ARCH__ >= 81
     gdn_sigmoid_mul(out,z,128);
