@@ -516,7 +516,10 @@ static void check_full_slab(void) {
     puts("PASS full context, final route and allocation retry boundary");
 }
 
+#include "slab-flow.inc"
+
 int main(void) {
+    for (unsigned i=0;i<=5;++i) check_slab_flow(i);
     check_full_slab();
     check_partial_ple();
     check_expert_widths();
