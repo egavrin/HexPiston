@@ -219,14 +219,67 @@ static inline __attribute__((always_inline)) void qx_int_transpose(HVX_Vector *v
     }
 }
 
-/* qx_int_quantize_scalar for 32 groups (four blocks) at a time, bit for bit: lane g holds group g.
-   The units and divisions stay scalar. The values live in row->work: the RPC thread has a small stack. */
+/* 1016 / (block_peak * unit), rounded to binary32. Nonzero denominators
+   are positive normal floats in [2^-24, 65504*8]. Keep the division
+   exact: a one-ulp change can round a later activation to a different
+   code. One restoring division serves all 32 groups at once. */
+static inline HVX_Vector qx_int_inverse_hvx(HVX_Vector den) {
+    const HVX_Vector zero=Q6_V_vzero(),one=Q6_V_vsplat_R(1);
+    HVX_Vector d=Q6_V_vor_VV(Q6_V_vand_VV(den,Q6_V_vsplat_R(0x7fffff)),Q6_V_vsplat_R(0x800000));
+    /* 1016 = 0xfe0000 * 2^(9-23). Normalize the quotient into [1,2). */
+    HVX_Vector n=Q6_V_vsplat_R(0xfe0000);
+    HVX_VectorPred small=Q6_Q_vcmp_gt_VwVw(d,n);
+    HVX_Vector bits=Q6_Vw_vsub_VwVw(Q6_V_vsplat_R(127+136),Q6_Vuw_vlsr_VuwR(den,23));
+    bits=Q6_Vw_vsub_VwVw(bits,Q6_V_vand_QR(small,1));
+    HVX_Vector r=Q6_Vw_vsub_VwVw(Q6_V_vmux_QVV(small,Q6_Vw_vadd_VwVw(n,n),n),d);
+    for (unsigned i=0;i<23;++i) {
+        HVX_Vector twice=Q6_Vw_vadd_VwVw(r,r);
+        HVX_Vector diff=Q6_Vw_vsub_VwVw(twice,d);
+        HVX_VectorPred borrow=Q6_Q_vcmp_gt_VwVw(zero,diff);
+        r=Q6_V_vmux_QVV(borrow,twice,diff);
+        bits=Q6_V_vor_VV(Q6_Vw_vadd_VwVw(bits,bits),Q6_V_vmux_QVV(borrow,zero,one));
+    }
+    /* Nearest, ties to even. The increment can carry into the exponent. */
+    HVX_Vector last=Q6_Vw_vsub_VwVw(Q6_Vw_vadd_VwVw(r,r),d);
+    last=Q6_Vw_vadd_VwVw(last,Q6_V_vand_VV(bits,one));
+    bits=Q6_Vw_vadd_VwVw(bits,Q6_V_vand_QR(Q6_Q_vcmp_gt_VwVw(last,zero),1));
+    return Q6_V_vmux_QVV(Q6_Q_vcmp_gt_VwVw(den,zero),bits,zero);
+}
+
+/* Each consecutive eight lanes share a block peak. Half inputs have at
+   most eleven significant bits, so the comparisons with multiples of an
+   eighth are exact in float, including the smallest half subnormals. */
+static inline HVX_Vector qx_int_group_units(HVX_Vector peaks,HVX_Vector *block) {
+    HVX_Vector p=peaks;
+    for (unsigned step=4;step<=16;step*=2)
+        p=Q6_Vw_vmax_VwVw(p,Q6_V_vdelta_VV(p,Q6_V_vsplat_R(0x01010101*step)));
+    *block=p;
+    HVX_Vector left=Q6_Vsf_vmpy_VsfVsf(peaks,qx_int_splat(8));
+    HVX_Vector u=Q6_V_vsplat_R(1);
+    for (unsigned bit=4;bit;bit>>=1) {
+        HVX_Vector limit=Q6_Vsf_vmpy_VsfVsf(p,qx_int_splat((float)bit));
+        HVX_VectorPred above=Q6_Q_vcmp_gt_VwVw(left,limit);
+        left=Q6_V_vmux_QVV(above,Q6_Vsf_vsub_VsfVsf(left,limit),left);
+        u=Q6_Vw_vadd_VwVw(u,Q6_V_vand_QR(above,bit));
+    }
+    return u;
+}
+
+static inline void qx_int_pairs(int32_t (*out)[2],HVX_Vector unit,HVX_Vector sums) {
+    HVX_VectorPair pair=Q6_W_vshuff_VVR(sums,unit,-4);
+    HVX_Vector a=Q6_V_lo_W(pair),b=Q6_V_hi_W(pair);
+    memcpy(out,&a,128);memcpy(out+16,&b,128);
+}
+
+/* qx_int_quantize_scalar for 32 groups (four blocks) at a time, bit
+   for bit. All arrays in qx_int_row have room for the final padded
+   group. Only the active input groups are read. */
 static inline int qx_int_quantize(const uint16_t *input, unsigned k, qx_int_row *row) {
     const HVX_Vector zero = Q6_V_vzero(), magnitude = Q6_V_vsplat_R(0x7fffffff), byte = Q6_V_vsplat_R(255);
     const HVX_Vector exponent = Q6_Vh_vsplat_R(0x7c00), most = Q6_V_vsplat_R(127), least = Q6_V_vsplat_R(-127);
     const HVX_Vector up = qx_int_splat(0.5f), down = qx_int_splat(-0.5f);
     HVX_Vector *x = (HVX_Vector *)row->work, *words = x + 32;
-    float *peaks = row->work + 1280, *inverses = peaks + 32;
+    float *inverses = row->work + 1280;
     for (unsigned g0 = 0; g0 < k/32; g0 += 32) {
         unsigned groups = k/32 - g0 < 32 ? k/32 - g0 : 32;
         HVX_Vector bad = zero;
@@ -244,9 +297,16 @@ static inline int qx_int_quantize(const uint16_t *input, unsigned k, qx_int_row 
         qx_int_transpose(x, 5);
         HVX_Vector peak = zero, low = zero, high = zero;
         for (unsigned i = 0; i < 32; ++i) peak = Q6_Vw_vmax_VwVw(peak, Q6_V_vand_VV(x[i], magnitude));
-        memcpy(peaks, &peak, 128);
-        for (unsigned g = 0; g < groups; g += 8) qx_int_units(peaks + g, (g0+g)/8, groups-g < 8 ? groups-g : 8, row, inverses + g);
-        HVX_Vector inverse = qx_int_load(inverses);
+        HVX_Vector block;
+        HVX_Vector u=qx_int_group_units(peak,&block);
+        HVX_Vector scale=Q6_Vsf_vmpy_VsfVsf(block,qx_int_splat(1.0f/(127*QX_INT_UNIT)));
+        for (unsigned i=0;i<4;++i) {
+            int32_t bits=Q6_R_vextract_VR(scale,32*i);
+            memcpy(row->scale+g0/8+i,&bits,sizeof(bits));
+        }
+        HVX_Vector inverse=qx_int_inverse_hvx(Q6_Vsf_vmpy_VsfVsf(block,Q6_Vsf_equals_Vw(u)));
+        HVX_Vector unit=Q6_V_vor_VV(u,Q6_Vw_vasl_VwR(u,8));
+        unit=Q6_V_vor_VV(unit,Q6_Vw_vasl_VwR(unit,16));
         if (k==QX_INT_DRAFT_FFN) {
             HVX_Vector products=zero,squares=zero;
             for (unsigned i=0;i<32;++i) {
@@ -261,6 +321,8 @@ static inline int qx_int_quantize(const uint16_t *input, unsigned k, qx_int_row 
             float *p=row->work+1024;
             memcpy(p,&products,128);
             memcpy(p+32,&squares,128);
+            qx_int_pairs(row->usum+g0,unit,zero);
+            memcpy(inverses,&inverse,128);
             for (unsigned g=0;g<32;g+=8) qx_int_refit(row,(g0+g)/8,p+g,p+32+g,inverses+g);
             inverse=qx_int_load(inverses);
         }
@@ -275,12 +337,21 @@ static inline int qx_int_quantize(const uint16_t *input, unsigned k, qx_int_row 
             words[i/4] = i%4 ? Q6_V_vor_VV(words[i/4], part) : part;
         }
         qx_int_transpose(words, 3);
-        memcpy(row->q + 8*g0, words, 32*groups);
-        qx_int_planes(row, 8*g0, 8*groups);
-        int32_t *lows = (int32_t *)peaks, *highs = lows + 32;
-        memcpy(lows, &low, 128);
-        memcpy(highs, &high, 128);
-        for (unsigned g = 0; g < groups; ++g) qx_int_sums(row, g0+g, lows[g], highs[g]);
+        /* Deal even and odd bytes, then interleave their 32-bit words. */
+        for (unsigned i=0;i<8;i+=2) {
+            unsigned at=8*g0+32*i;
+            memcpy(row->q+at,words+i,256);
+            HVX_VectorPair eo=Q6_W_vdeal_VVR(words[i+1],words[i],-1);
+            HVX_VectorPair planes=Q6_W_vshuff_VVR(Q6_V_hi_W(eo),Q6_V_lo_W(eo),-4);
+            HVX_Vector a=Q6_V_lo_W(planes),b=Q6_V_hi_W(planes);
+            memcpy(row->qp+at,&a,128);memcpy(row->qp+at+32,&b,128);
+        }
+        HVX_Vector lo=Q6_Vw_vmpyie_VwVuh(low,u),hi=Q6_Vw_vmpyie_VwVuh(high,u);
+        HVX_Vector sum=Q6_Vw_vadd_VwVw(lo,hi);
+        HVX_Vector bias=Q6_Vw_vsub_VwVw(zero,Q6_Vw_vasl_VwR(Q6_Vw_vadd_VwVw(low,high),7));
+        qx_int_pairs(row->usum+g0,unit,Q6_Vh_vshuffe_VhVh(sum,sum));
+        qx_int_pairs(row->uhalf+g0,unit,Q6_Vh_vshuffe_VhVh(hi,lo));
+        qx_int_pairs(row->bias+g0,unit,bias);
     }
     return 0;
 }
