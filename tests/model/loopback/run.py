@@ -42,11 +42,8 @@ def run(args, binary, prompt, out, mode, golden, revision):
                     QX_EXPERT_CACHE_MIB=str(args.cache_mib))
     if args.target_routes:
         settings["QX_LOOPBACK_ROUTES"] = str(out / "routes.txt")
-    fixed = mode == "fixed"
-    full = fixed or mode == "full"
-    if mode != "target":
-        settings.update(QX_DFLASH_PACK=str(args.draft), QX_DFLASH_FIXED=str(int(fixed)),
-                        QX_DFLASH_FULL_HEAD=str(int(full)))
+    if mode == "draft":
+        settings["QX_DFLASH_PACK"] = str(args.draft)
     env = {k: v for k, v in os.environ.items() if not k.startswith("QX_")}
     record = dict(revision=revision, mode=mode, command=shlex.join(cmd), environment=settings,
                   expected=dict(predictions=args.count, match=golden["mode"] if golden else None),
@@ -69,7 +66,7 @@ def run(args, binary, prompt, out, mode, golden, revision):
         if args.target_routes:
             record["routes_sha256"] = digest(out / "routes.txt")
         if mode != "target":
-            record.update(bench.draft_stats(log, result, fixed, full))
+            record.update(bench.draft_stats(log, result))
         if golden:
             for field in ("prompt_ids", "output_ids", "output_sha256", "cache_mib"):
                 if record[field] != golden[field]:
@@ -97,11 +94,7 @@ def main():
     parser.add_argument("--threads", type=int, default=8)
     parser.add_argument("--count", type=int, default=33)
     parser.add_argument("--cache-mib", type=int, default=4480)
-    parser.add_argument("--compare", action="store_true",
-                        help="also test fixed verification and a full draft vocabulary")
     args = parser.parse_args()
-    if args.compare and args.target_routes:
-        parser.error("--compare needs --draft")
     if not 1 <= args.count <= 4095 or args.threads < 1:
         parser.error("use 1..4095 predictions and at least one thread")
     if not 720 <= args.cache_mib <= 5760 or args.cache_mib % 40:
@@ -130,10 +123,8 @@ def main():
             folder.mkdir()
             prompt = path.read_bytes()
             golden = run(args, binary, prompt, folder / "target", "target", None, revision)
-            if args.target_routes:
-                continue
-            for mode in (("fixed", "full", "draft") if args.compare else ("draft",)):
-                run(args, binary, prompt, folder / mode, mode, golden, revision)
+            if args.draft:
+                run(args, binary, prompt, folder / "draft", "draft", golden, revision)
     metadata["passed"] = True
     save(manifest, metadata)
 

@@ -22,19 +22,8 @@ static int df_map(qx_model *m,const qx_df_pack *pack) {
     }
     return 0;
 }
-static int df_flag(const char *name,unsigned *enabled) {
-    const char *s=getenv(name);
-    if (s && *s && strcmp(s,"0") && strcmp(s,"1")) {
-        fprintf(stderr,"%s must be 0 or 1\n",name);
-        return -1;
-    }
-    *enabled=s && *s=='1';
-    return 0;
-}
 int qx_model_dflash_enable(qx_model *m,const qx_df_pack *pack) {
     if (!m || !pack || m->failed || m->mtp || m->df || m->fixed_prepared || m->position || m->epoch) return -1;
-    TRY(df_flag("QX_DFLASH_FIXED",&m->df_fixed));
-    TRY(df_flag("QX_DFLASH_FULL_HEAD",&m->df_full_head));
     int rc=df_map(m,pack);
     if (rc) m->failed=1;
     else m->df=pack;
@@ -59,7 +48,6 @@ static int df_one(qx_model *m,uint32_t anchor,uint32_t *out,unsigned *emitted) {
    by the last 96 inputs, including the anchor, plus the special tokens.
    This only changes proposed IDs. Verification still scores all 248320. */
 static uint32_t df_head_mask(const qx_model *m,uint32_t anchor) {
-    if (m->df_full_head) return 0;
     uint32_t mask=0xffu|(1u<<(QG_DF_BANDS-1))|(1u<<(anchor/QG_DF_BAND));
     unsigned first=m->position>95?m->position-95:0;
     for (unsigned i=first;i<m->position;++i) mask|=1u<<(m->draft_ids[i]/QG_DF_BAND);
@@ -86,7 +74,7 @@ static int df_round(qx_model *m,uint32_t anchor,unsigned n,int stop,uint32_t *ou
     if (draft.count!=n-1) return -1;
     uint32_t inputs[QX_DF_VERIFY]={anchor},picks[QX_DF_VERIFY];
     unsigned width=n;
-    TRY(qx_df_select(m->df,anchor,draft.row,n-1,inputs+1,m->df_fixed?NULL:&width));
+    TRY(qx_df_select(m->df,anchor,draft.row,n-1,inputs+1,&width));
     if (!width || width>n) return -1;
     if (width==1) {
         /* DRAFT committed no KV or target state. A normal decode captures

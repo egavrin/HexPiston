@@ -80,10 +80,10 @@ python3 tests/model/loopback/run.py --pack "$pack" --draft "$draft" \
   --tokenizer tokenizer/assets/tiktoken.model \
   --tokenizer-lib "${CARGO_TARGET_DIR:-tokenizer/target}/release/libqx_tokenizer.a" \
   --prompt /tmp/qx-inputs/p77.txt --prompt /tmp/qx-inputs/val-ru.txt \
-  --cache-mib 4480 --count 33 --compare --out /tmp/qx-compare
+  --cache-mib 4480 --count 33 --out /tmp/qx-compare
 ```
 
-The output directory must be new. `manifest.json` records the revision, build, command and input digests. Each case keeps the UTF-8 prompt, output bytes, log, token IDs, counters and a pass flag. `--compare` runs four modes in order. Each draft run must match the target's prompt IDs, output IDs, output bytes and cache size. A missing draft fails the check. Run with `--count 65` and repeat `--prompt` for each `val-*.txt` or `mtest-*.txt` for longer comparisons.
+The output directory must be new. `manifest.json` records the revision, build, command and input digests. Each case keeps the UTF-8 prompt, output bytes, log, token IDs, counters and a pass flag. Each draft run must match the target's token IDs and output bytes. The [earlier comparison](https://github.com/egavrin/HexPiston/blob/67ccd951d2010bd0f8279124f97180e0b005487a/tests/model/throughput.md#full-graph-with-real-weights-on-linux) also covers the two experimental draft policies.
 
 ### Frozen comparison with master
 

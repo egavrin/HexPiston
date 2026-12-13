@@ -169,7 +169,7 @@ adb -t "$ANDROID_TRANSPORT_ID" shell 'cd /data/local/tmp/hexpiston-v81 &&
     ./qx-run generate /data/local/tmp/qwen4-hexagon-weights/Qwen4-35B-A3B-device-v5-q3k.qxpack tiktoken.model 4096 32 64 "The capital of France is"'
 ```
 
-By default, draft selection uses a subset of the vocabulary and confidence limits the number of rows sent to the target. `QX_DFLASH_FULL_HEAD=1` scores all 248,320 draft entries. `QX_DFLASH_FIXED=1` verifies the full available draft. The equivalent benchmark switches are `--full-draft-head` and `--fixed-draft`. These controls apply only to the optional draft.
+The draft scores frequent tokens and vocabulary ranges seen in the recent context. Confidence determines how many proposals reach verification. The target scores its full vocabulary.
 
 ### OPPO benchmarking
 

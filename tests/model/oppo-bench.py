@@ -64,7 +64,7 @@ def capture(log, count):
                 decode_s=seconds, decode_tps=(count - 1) / seconds if seconds else None, **metrics)
 
 
-def draft_stats(log, result, fixed, full_head):
+def draft_stats(log, result, fixed=False, full_head=False):
     """Account for every verification and the optional single-token tail."""
     total = result["decode_tokens"]
     if "dflash_unavailable" in log:
@@ -116,8 +116,6 @@ def main():
     ap.add_argument("--pack", required=True)
     ap.add_argument("--cache-mib", type=int, help="routed expert budget in MiB, from 720 to 5760 in steps of 40")
     ap.add_argument("--draft", help="remote QXDFL2 draft pack (Q8_0 v1 or Q4_K v2)")
-    ap.add_argument("--fixed-draft", action="store_true", help="verify the entire draft for comparison")
-    ap.add_argument("--full-draft-head", action="store_true", help="scan all vocabulary windows in the draft")
     ap.add_argument("--prompt", required=True, type=Path, help="raw UTF-8 file, including any trailing newline")
     ap.add_argument("--count", type=int, default=33, help="total predictions, including the one from prefill")
     ap.add_argument("--out", required=True, type=Path)
@@ -126,8 +124,6 @@ def main():
     args = ap.parse_args()
     if not 1 <= args.count <= 4095:
         ap.error("--count must be between 1 and 4095")
-    if (args.fixed_draft or args.full_draft_head) and not args.draft:
-        ap.error("--fixed-draft and --full-draft-head need --draft")
     if args.cache_mib is not None and (not 720 <= args.cache_mib <= 5760 or args.cache_mib % 40):
         ap.error("--cache-mib must be a multiple of 40 from 720 to 5760")
     adb = [args.adb, "-t", str(args.transport)]
@@ -137,8 +133,6 @@ def main():
     prompt = args.prompt.read_bytes()
     cwd = shlex.quote(args.remote)
     draft = f"export QX_DFLASH_PACK={shlex.quote(args.draft)} && " if args.draft else ""
-    if args.draft:
-        draft += f"export QX_DFLASH_FIXED={int(args.fixed_draft)} QX_DFLASH_FULL_HEAD={int(args.full_draft_head)} && "
     cache = f"export QX_EXPERT_CACHE_MIB={args.cache_mib} && " if args.cache_mib else ""
     command = (f"cd {cwd} && export ADSP_LIBRARY_PATH=$PWD && {draft}{cache}exec " +
                shlex.join(["./qx-run", "benchmark", args.pack, "tiktoken.model",
@@ -174,7 +168,7 @@ def main():
         if args.cache_mib and result.get("cache_mib") != args.cache_mib:
             sys.exit(f"requested {args.cache_mib} MiB cache, observed {result.get('cache_mib')} MiB")
         if args.draft:
-            result.update(draft_stats(log, result, args.fixed_draft, args.full_draft_head))
+            result.update(draft_stats(log, result))
         result["meets_prefill_target"] = result["prefill_tps"] >= 500
         result["meets_decode_target"] = (result["decode_tps"] >= 30
                                           if result["decode_tokens"] else None)

@@ -83,7 +83,6 @@ static void check(unsigned n,unsigned accepted,unsigned remaining,unsigned posit
     // Include the anchor and last 95 inputs. Do not feed rejected suffix IDs
     // to the next draft. Always retain low token IDs and the short final band.
     input[0]=27*8192+3;
-    m->df_full_head=full_head;
     expected_mask=0x400000ffu|(1u<<27)|(1u<<13);
     m->draft_ids[position-1]=13*8192;
     if (position>=96) {
@@ -91,7 +90,12 @@ static void check(unsigned n,unsigned accepted,unsigned remaining,unsigned posit
         m->draft_ids[position-96]=11*8192;
         expected_mask|=1u<<18;
     }
-    if (full_head) expected_mask=0;
+    if (full_head) {
+        /* Visiting every band is a full draft scan, even with a shortlist. */
+        for (unsigned i=0;i<QG_DF_BANDS;++i) m->draft_ids[position-1-i]=i*QG_DF_BAND;
+        expected_mask=(1u<<QG_DF_BANDS)-1;
+        assert(qg_df_head_rows(expected_mask)==QG_VOCAB && qg_df_head_rows(0)==QG_VOCAB);
+    }
     answer[accepted-1]=eos?QG_EOS:701;
     if (eos) input[accepted]=QG_EOS;
     unsigned got=0;uint32_t result[QX_DF_VERIFY]={0};

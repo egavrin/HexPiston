@@ -40,7 +40,7 @@ struct qx_model {
     unsigned mtp_target_only_at;
     const qx_df_pack *df;
     qx_hmx_bank *df_windows[QX_DF_SECTIONS];
-    unsigned df_pos,df_disabled,df_fixed,df_full_head,df_target_logits;
+    unsigned df_pos,df_disabled,df_target_logits;
     unsigned fixed_prepared;
     fixed_catalog *catalog;
     struct fixed_load *loading;
