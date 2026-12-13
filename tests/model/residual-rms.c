@@ -33,6 +33,10 @@ int qx_dsp_dense_matmul64(qx_dsp_context *c,unsigned v,unsigned t,unsigned m,uns
 int qx_dsp_staged_expert(qx_dsp_context *c,unsigned m,const uint16_t *a,const uint8_t *w,const uint32_t t[3],float *o,qx_expert_dma_counts *p) { abort(); }
 int qx_dsp_slab_expert(qx_dsp_context *c,unsigned m,int shared,const uint16_t *a,const uint8_t *w,const uint32_t t[3],float *o,qx_expert_dma_counts *p,uint32_t *tiles) { abort(); }
 #ifdef __hexagon__
+int qx_dsp_expert_union(qx_dsp_context *c,const uint64_t *s,unsigned n,unsigned b,
+                        const qx_expert_route *r,const void *p,float *const *o,unsigned *d) { abort(); }
+int qx_dsp_accumulate_expert(qx_dsp_context *c,unsigned m,const qx_expert_row *r,
+                             const uint8_t *w,const uint32_t t[3]) { abort(); }
 int qx_dsp_record_stream(qx_dsp_context *c,const uint64_t *s,unsigned n,unsigned b,
                          qx_record_consumer f,void *o,int *h) { abort(); }
 int HAP_mem_request(HAP_mem_req_payload_t *p) { abort(); }
