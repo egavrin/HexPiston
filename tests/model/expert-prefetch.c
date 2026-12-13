@@ -215,11 +215,18 @@ static void check_slab_window(void) {
     queue_slab_head(m,77);
     assert(!m->stats.prefetch_reads);
     queue_slab_head(m,1224);
-    wait_reads_ahead(m);
+    /* A final wait can leave reads in flight, even after the last RPC. */
+    drain_slab_reads(m);
+    assert(!m->readers->active && !next_ahead(m->readers));
+    for (unsigned i=0;i<AHEAD_LIMIT;++i) assert(!m->readers->ahead[i].state);
     assert(m->stats.prefetch_reads==QG_PREDICT_MAX);
     for (unsigned i=0;i<QG_PREDICT_MAX;++i) assert(reads[1][i]==1);
     qg_reply r={.kind=QG_NEED_EXPERTS,.pc=1,.count=QG_TOP};
     for (unsigned i=0;i<QG_TOP;++i) r.value[i]=qg_expert_key(1,i);
+    r.count=QG_TOP+1;
+    settle_ahead(m,&r);
+    assert(!m->stats.prefetch_used);
+    r.count=QG_TOP;
     settle_ahead(m,&r);
     assert(m->stats.prefetch_used==QG_TOP && m->cache.read_bytes==QG_PREDICT_MAX*RECORD);
     m->layer=39;
