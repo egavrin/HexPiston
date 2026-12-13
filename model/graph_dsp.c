@@ -994,19 +994,35 @@ typedef struct {
     token_row *rows;
     const delta_cache *first;
     mtp_gdn_prefix *prefix;
+#ifdef QG_GDN_HVX
+    /* The first panel belongs to the graph, the rest to the slab. */
+    token_row *extra;
+    float (*local)[128][128];
+#endif
 } gdn_job;
+
+static inline token_row *gdn_row(const gdn_job *job,unsigned j) {
+#ifdef QG_GDN_HVX
+    if (job->extra && j>=QG_CHUNK) return job->extra+(j-QG_CHUNK);
+#endif
+    return job->rows+j;
+}
 
 /* Each Q/K group owns its channels and two independent 64 KiB head states, so the groups run on any worker. */
 static void gdn_update_job(void *arg,unsigned index,unsigned workers) {
     const gdn_job *job=arg;
     const float *a=job->w+8192*4, *dt=a+32, *norm=dt+32;
     for (unsigned g=index; g<16; g+=workers) {
-        gdn_prepare_group(job->cache,job->w,job->pos,job->count,job->rows,g);
 #ifdef QG_GDN_HVX
         HVX_Vector carry[4];
+        if (job->extra) {
+            gdn_prepare_group(job->cache,job->w,job->pos,QG_CHUNK,job->rows,g);
+            gdn_prepare_group(job->cache,job->w,job->pos+QG_CHUNK,job->count-QG_CHUNK,job->extra,g);
+        } else
 #endif
+        gdn_prepare_group(job->cache,job->w,job->pos,job->count,job->rows,g);
         for (unsigned h=g; h<32; h+=16) for (unsigned j=0; j<job->count; ++j) {
-            token_row *r=job->rows+j;
+            token_row *r=gdn_row(job,j);
             float *q=r->qkv+g*128, *k=q+2048, *v=r->qkv+4096+h*128;
             float *z=v+4096, *out=r->core+h*128;
             float alpha=r->ba[32+h]+dt[h], beta=qx_sigmoid(r->ba[h]);
@@ -1018,8 +1034,12 @@ static void gdn_update_job(void *arg,unsigned index,unsigned workers) {
                 step->decay[h]=decay;
             }
 #ifdef QG_GDN_HVX
-            const float *next_k=j+1<job->count?job->rows[j+1].qkv+2048+g*128:NULL;
-            gdn_recurrence_from_hvx(job->cache->memory[h],input->memory[h],q,k,v,beta,decay,out,
+            const float *next_k=j+1<job->count?gdn_row(job,j+1)->qkv+2048+g*128:NULL;
+            /* Verification starts from the committed shadow. Preserve
+               the transition log but publish the full state only once. */
+            const float (*old)[128]=j && job->local?job->local[index]:input->memory[h];
+            float (*next)[128]=next_k && job->local?job->local[index]:job->cache->memory[h];
+            gdn_recurrence_from_hvx(next,old,q,k,v,beta,decay,out,
                                     step?step->delta[h]:NULL,next_k,carry,j!=0,1);
 #else
             float delta[128]={0};
@@ -1039,8 +1059,23 @@ static void gdn_update_job(void *arg,unsigned index,unsigned workers) {
     }
 }
 
+#ifdef QG_GDN_HVX
+/* One 64 KiB state per worker, reused for successive heads. The entire
+   batch observes the same convolution order even across panel boundaries. */
+static int gdn_try_vtcm(qx_dsp_context *ctx,gdn_job job) {
+    if (job.count<=1 || !ctx || !ctx->locked || !ctx->vtcm ||
+        ctx->vtcm_bytes<QX_GDN_HMX_WORKSPACE+QX_WORKER_MAX*sizeof(*job.local)) return 0;
+    job.local=(void *)(ctx->vtcm+QX_GDN_HMX_WORKSPACE);
+    qx_workers_run(ctx,gdn_update_job,&job);
+    return 1;
+}
+#endif
+
 /* Without a context (host fixtures), the step runs on the calling thread. */
 static void gdn_run(qx_dsp_context *ctx,gdn_job job) {
+#ifdef QG_GDN_HVX
+    if (gdn_try_vtcm(ctx,job)) return;
+#endif
 #ifdef __hexagon__
     if (ctx) { qx_workers_run(ctx,gdn_update_job,&job); return; }
 #else
@@ -1067,11 +1102,11 @@ static int gdn_group(qx_dsp_context *ctx,graph *g,unsigned layer,const float *w)
     int rc=qx_dsp_gdn_workspace(ctx,&enabled);
     if (rc) return rc;
     if (enabled) {
-        for (unsigned i=0;i<s->group_panels;i+=2) {
 #ifdef QG_GDN_HVX
-            if (gdn_vtcm_chunk(ctx,g->delta[layer],w,g->pos+i*QG_CHUNK,slab_group_rows(g,i),
-                               slab_group_rows(g,i+1))) continue;
+        gdn_job job={g->delta[layer],w,g->pos,s->group_panels*QG_CHUNK,g->rows,.extra=s->extra_rows};
+        if (!gdn_try_vtcm(ctx,job))
 #endif
+        for (unsigned i=0;i<s->group_panels;i+=2) {
             gdn_update_chunk(g->delta[layer],w,g->pos+i*QG_CHUNK,slab_group_rows(g,i),
                              slab_group_rows(g,i+1),s->gdn_scratch,ctx);
             ++s->gdn_hmx_chunks;
