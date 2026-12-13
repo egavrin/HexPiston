@@ -121,30 +121,40 @@ Converting the four pinned sources on Linux produced a 25,869,839,232-byte pack 
 
 ### Optional DFlash2 decoding
 
-The [prebuilt Q8_0 draft](https://huggingface.co/egavrin/HexPiston-Qwen4-35B-A3B/tree/6b1c737a85b42c8ec5fef13d1c19ed2f90a06b42) is 420,172,928 bytes. Download it on the host, verify the SHA-256, then copy it into the same remote directory as the matched pair.
+The [published draft packs](https://huggingface.co/egavrin/HexPiston-Qwen4-35B-A3B/tree/3599b2cb214603c75dcf290d7d4646b69da05b7b) use the same five-layer model. The smaller pack quantizes its 45 transformer matrices to Q4_K and keeps feature projection and candidate selection in Q8_0. Norms and the convolution base kernels stay in FP32. The [OPPO measurements](tests/model/throughput.md#oppo-find-n6-measurements) use the smaller pack.
+
+| File | Bytes | SHA-256 |
+|---|---:|---|
+| `Qwen4-35B-A3B-DFlash2-Q4_K-v2.qxdf` | 296,965,248 | `7587b40b64f8c69a0c107e793544dde9e51e87070700a0926cf56231c1606299` |
+| `Qwen4-35B-A3B-DFlash2-Q8-v1.qxdf` | 420,172,928 | `e3a669c7bf594dc125c5971a3258260c3e34ff47af6fabde25be0b00c06a1406` |
+
+Download on the host, verify the file and copy it into the remote directory containing the matched Android client and DSP library.
 
 ```sh
-draft=Qwen4-35B-A3B-DFlash2-Q8-v1.qxdf
-rev=6b1c737a85b42c8ec5fef13d1c19ed2f90a06b42
+draft=Qwen4-35B-A3B-DFlash2-Q4_K-v2.qxdf
+checksum=7587b40b64f8c69a0c107e793544dde9e51e87070700a0926cf56231c1606299
+rev=3599b2cb214603c75dcf290d7d4646b69da05b7b
 curl -fL --retry 3 "https://huggingface.co/egavrin/HexPiston-Qwen4-35B-A3B/resolve/$rev/$draft" -o "$draft" &&
-printf '%s  %s\n' e3a669c7bf594dc125c5971a3258260c3e34ff47af6fabde25be0b00c06a1406 "$draft" | sha256sum -c - &&
+printf '%s  %s\n' "$checksum" "$draft" | sha256sum -c - &&
 adb -t "$ANDROID_TRANSPORT_ID" push "$draft" "$adir/"
 ```
 
-To reproduce the file from the original [RadixArk BF16 checkpoint](https://huggingface.co/RadixArk/Qwen4-35B-A3B-Dflash2/tree/162f0a55c9d0649a91eaf7d4514df15f6c5c95c8), use Python 3.11+ and NumPy, with a new output path. The converter validates the entire source before writing a temporary file and the loader checks the result before use.
+To rebuild from the original [RadixArk BF16 checkpoint](https://huggingface.co/RadixArk/Qwen4-35B-A3B-Dflash2/tree/162f0a55c9d0649a91eaf7d4514df15f6c5c95c8), use Python 3.11+ and NumPy with a new output path. The converter checks the source digest. The runtime checks the pack before use.
 
 ```sh
 src=162f0a55c9d0649a91eaf7d4514df15f6c5c95c8
 curl -fL --retry 3 "https://huggingface.co/RadixArk/Qwen4-35B-A3B-Dflash2/resolve/$src/model.safetensors" -o draft.safetensors &&
-python3 tools/pack-dflash.py draft.safetensors rebuilt.qxdf &&
-printf '%s  %s\n' e3a669c7bf594dc125c5971a3258260c3e34ff47af6fabde25be0b00c06a1406 rebuilt.qxdf | sha256sum -c -
+python3 tools/pack-dflash.py --q4-k draft.safetensors rebuilt.qxdf &&
+printf '%s  %s\n' 7587b40b64f8c69a0c107e793544dde9e51e87070700a0926cf56231c1606299 rebuilt.qxdf | sha256sum -c -
 ```
 
-Set `QX_DFLASH_PACK` on the device for each run that should use speculative decoding. The draft reads five intermediate target features and proposes up to five tokens. The target evaluates the anchor and proposals in a single batch of up to six rows, using its full vocabulary. Only target predictions are emitted. A mismatch commits the verified prefix or rewinds and replays the accepted input rows. A one-token tail goes through ordinary decode. Check `dflash_round` in stderr for the actual number of emitted predictions and `dflash_unavailable` for a fallback if the head could not stay resident.
+For the Q8_0 pack, omit `--q4-k` and use the second filename and checksum above.
+
+Set `QX_DFLASH_PACK` on the device for each run that should use speculative decoding. The draft reads five intermediate target features and proposes up to five tokens. The target evaluates the anchor and proposals in a single batch of up to six rows, using its full vocabulary. Only target predictions are emitted. A mismatch commits the verified prefix or rewinds and replays the accepted input rows. A one-token tail or a low-confidence first proposal uses ordinary target decode. Check `dflash_round` in stderr for the actual number of emitted predictions and `dflash_unavailable` for a fallback if the head could not stay resident.
 
 ```sh
 adb -t "$ANDROID_TRANSPORT_ID" shell 'cd /data/local/tmp/hexpiston-v81 &&
-    export ADSP_LIBRARY_PATH=$PWD QX_DFLASH_PACK=$PWD/Qwen4-35B-A3B-DFlash2-Q8-v1.qxdf &&
+    export ADSP_LIBRARY_PATH=$PWD QX_DFLASH_PACK=$PWD/Qwen4-35B-A3B-DFlash2-Q4_K-v2.qxdf &&
     ./qx-run generate /data/local/tmp/qwen4-hexagon-weights/Qwen4-35B-A3B-device-v5-q3k.qxpack tiktoken.model 4096 32 64 "The capital of France is"'
 ```
 

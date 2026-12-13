@@ -1,6 +1,33 @@
 # Qwen4-35B-A3B on Hexagon v81
 
-The acceptance targets on the OPPO Find N6 are 30 committed decode tokens/s and 500 prompt tokens/s. **Neither rate has been measured on the phone for this branch.** Kernel cycles and counts of logical reads cannot establish either rate. The tests below separate model correctness, the amount of work done, and elapsed time.
+The goals are 30 committed decode tokens/s and 500 prompt tokens/s. **Both remain open.** Compare complete runs on the same phone, input, output length and cache budget. The CPU tests check behavior and the simulator measures individual kernels.
+
+## OPPO Find N6 measurements
+
+These are individual runs on a CPH2765 (SM8850, Hexagon v81) using the existing v5 target pack and the optional Q4_K draft. The [run records](results/oppo-v81.json) include commit IDs, binary digests, prompt digests, elapsed microseconds, token IDs, output digests and thermal snapshots. For the target pack the phone check covers the size and the first 120 bytes. The [complete local rebuild](../../README.md#export-the-device-weights) has a separate full-file digest. Android reported thermal status 0 before and after these runs. No page-cache flush was performed.
+
+| Revision | Prompt tokens | Predictions | Expert cache MiB | Mode | Prefill tok/s | Decode tok/s |
+|---|---:|---:|---:|---|---:|---:|
+| `8738cd4` (master) | 77 | 33 | 2,040 | Target | 0.59 | 6.52 |
+| `cfa49da` | 77 | 33 | 2,040 | Target | 23.41 | 7.96 |
+| `cfa49da` | 77 | 33 | 2,040 | DFlash2 | 23.29 | 6.97 |
+| `cfa49da` | 1,224 | 33 | 2,040 | Target | 92.01 | 7.71 |
+| `cfa49da` | 1,224 | 33 | 2,040 | DFlash2 | 88.06 | 9.85 |
+| `cfa49da` | 3,340 | 33 | 2,040 | Target | 104.53 | 7.17 |
+| `cfa49da` | 3,340 | 33 | 2,040 | DFlash2 | 104.43 | 8.54 |
+| `cfa49da` | 30 (counting) | 65 | 2,880 | Target | 12.67 | 9.01 |
+| `cfa49da` | 30 (counting) | 65 | 2,880 | DFlash2 | 11.05 | 17.90 |
+| `0b7e9cc` | 77 | 129 | 2,040 | Target | 21.10 | 7.98 |
+| `0b7e9cc` | 77 | 129 | 2,040 | DFlash2 | 20.79 | 7.61 |
+| `afb85dc` | 77 | 33 | 2,040 | Target | 23.49 | 8.15 |
+
+Each draft run matched the target of the same build on all predicted IDs and output bytes. DFlash2 lost time on the short prompt. The counting input is unusually predictable and used a larger cache. Reproduce its exact text with `printf '%s' '1, 2, 3, 4, 5, 6, 7, 8, 9, 10,'`. The other inputs come from `throughput-prompts.py`. Only the 77-token case has a measured on-device baseline. On this input `cfa49da` and master diverged at prediction 9 (IDs 539 and 383 respectively) and output byte 45, counting from one. Changes to the target arithmetic require separate quality evaluation. These numbers apply only to the listed revisions.
+
+### What the other implementations measure
+
+[MobiInfer's Android releases](https://github.com/IPADS-SAI/Mobiinfer-Android/releases) use different expert packing and draft calibration. Its [expert loader](https://github.com/IPADS-SAI/Mobiinfer-Android/blob/50485b2845b19a5317c88fd65a39500beb52fd57/src/llama-moe-slot.cpp#L16596-L16647) overlaps expert reads with computation on ready groups. HexPiston keeps the reduction order fixed, pins a prefix of available records and prefetches later records while the DSP consumes that prefix.
+
+[TensorFold for Android](https://github.com/ThinkOffApp/tensorfold-android#measured-numbers) reports 13.69 and 15.12 decode tokens/s on the Galaxy Z Fold8 story prompt in Fast mode. Its [Vulkan engine](https://github.com/ThinkOffApp/TensorFold/tree/e0150fd557c4902a767e429ef53cc2d96cf357ea/vulkan_m1) combines expert requests for two rows and verifies one MTP proposal. HexPiston batches the union for up to six target rows and validates DFlash2 proposals against the target vocabulary. Different inputs, storage, memory budgets and compute backends limit direct comparisons.
 
 ## Real-device comparison
 

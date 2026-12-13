@@ -115,7 +115,7 @@ def main():
     ap.add_argument("--remote", required=True, help="directory containing the matching executable, skel and tokenizer")
     ap.add_argument("--pack", required=True)
     ap.add_argument("--cache-mib", type=int, help="routed expert budget in MiB, from 720 to 5760 in steps of 40")
-    ap.add_argument("--draft", help="optional remote QXDFL2 v1 pack")
+    ap.add_argument("--draft", help="remote QXDFL2 draft pack (Q8_0 v1 or Q4_K v2)")
     ap.add_argument("--fixed-draft", action="store_true", help="verify the entire draft for comparison")
     ap.add_argument("--full-draft-head", action="store_true", help="scan all vocabulary windows in the draft")
     ap.add_argument("--prompt", required=True, type=Path, help="raw UTF-8 file, including any trailing newline")
