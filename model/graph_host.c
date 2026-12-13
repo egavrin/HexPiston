@@ -78,12 +78,67 @@ static double now(void) {
 }
 static void *payload(qx_model *m) { return m->packet+sizeof(qg_request); }
 static int free_cache(qx_model *m) {
+    int failed=0;
     for (unsigned l=0;l<40;++l) if (m->cache.arena[l]) {
         int rc=qx_hmx_extended_free(m->cache.arena[l],m->cache.fd[l],(uint32_t)routed_cache_share(&m->cache));
-        if (rc) return rc;
-        m->cache.arena[l]=NULL;
+        if (rc) { if (!failed) failed=rc; }
+        else m->cache.arena[l]=NULL;
     }
-    return 0;
+    return failed;
+}
+/* One extent per layer, fixed for the lifetime of the DSP graph. Reserve
+   4 GiB for fixed windows, the optional draft, state, slabs and Android.
+   The default ceiling holds 102 v5 routed records per layer. */
+static unsigned cache_layer_mib(void) {
+    const char *setting=getenv("QX_EXPERT_CACHE_MIB");
+    if (setting && *setting) {
+        size_t len=strlen(setting);
+        if (len>4 || strspn(setting,"0123456789")!=len) return 0;
+        unsigned mib=(unsigned)strtoul(setting,NULL,10);
+        return mib>=720 && mib<=5760 && !(mib%40)?mib/40:0;
+    }
+    FILE *f=fopen("/proc/meminfo","r");
+    if (!f) return 51;
+    char line[160];
+    unsigned long long kib=0;
+    int found=0;
+    while (fgets(line,sizeof(line),f))
+        if (sscanf(line,"MemAvailable: %llu kB",&kib)==1) { found=1;break; }
+    fclose(f);
+    if (!found) return 51;
+    unsigned long long available=kib/1024;
+    if (available<=4096+720) return 18;
+    if (available>=4096+4480) return 112;
+    return (unsigned)(available-4096)/40;
+}
+static int open_cache(qx_model *m) {
+    unsigned share=cache_layer_mib();
+    if (!share) {
+        fprintf(stderr,"QX_EXPERT_CACHE_MIB must be a multiple of 40 from 720 to 5760\n");
+        return -1;
+    }
+    for (;;) {
+        m->cache.budget=(size_t)40*share<<20;
+        unsigned layer=0;
+        int rc=0;
+        for (;layer<40;++layer) {
+            void *arena=NULL;
+            rc=qx_hmx_extended_alloc(m->hmx,share<<20,&arena,&m->cache.fd[layer]);
+            if (rc) break;
+            m->cache.arena[layer]=arena;
+        }
+        if (!rc) {
+            fprintf(stderr,"expert_cache_mib=%u layer_mib=%u\n",40*share,share);
+            return 0;
+        }
+        fprintf(stderr,"expert_cache_map_failed layer=%u layer_mib=%u rc=0x%x\n",layer,share,rc);
+        /* No reference has been sent to the DSP yet. A later retry must
+           unmap every partial extent at its original size first. */
+        if (free_cache(m) || share==18) return -2;
+        static const unsigned fallback[]={112,80,64,51,26,18};
+        for (unsigned i=0;i<sizeof(fallback)/sizeof(*fallback);++i)
+            if (fallback[i]<share) { share=fallback[i];break; }
+    }
 }
 static int send_rpc(qx_model *m,unsigned op,const void *in,size_t bytes,void *out,size_t size) {
     double start=now();
@@ -577,19 +632,8 @@ int qx_model_open(qx_model **out,qx_pack *pack,qx_hmx *hmx,unsigned context,unsi
     m->trunk=trunk; m->hmx=hmx; m->context=context; m->first=first; m->last=last;
     m->embedding=embedding; m->ple_table=ple_table; m->pack=pack;
     fprintf(stderr,"compact_expert_source=pack pack_variant=%s\n",qx_pack_variant(pack));
-    /* 51 MiB per layer (2040 MiB): each extended buffer is a whole number of MiB. */
-    m->cache.budget=(size_t)40*51<<20;
-    int rc=0;
-    unsigned l=0;
-    for (;l<40 && !rc;++l) {
-        void *arena=NULL;
-        rc=qx_hmx_extended_alloc(hmx,(uint32_t)routed_cache_share(&m->cache),&arena,&m->cache.fd[l]);
-        m->cache.arena[l]=arena;
-    }
-    if (rc) {
-        fprintf(stderr,"cannot allocate the extended expert cache: layer=%u rc=0x%x\n",l-1,rc);
-        free_cache(m); free(m->packet); free(m); return -2;
-    }
+    int rc=open_cache(m);
+    if (rc) { free(m->packet); free(m); return rc; }
     rc=qx_hmx_reset(hmx);
     if (!rc) rc=rpc(m,QG_INIT,(qg_request){.rows=context,.layer=first,.id=last,.flag=1},0,NULL,0);
     if (rc) { free_cache(m); free(m->packet); free(m); return rc; }
