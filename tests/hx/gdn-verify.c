@@ -4,6 +4,9 @@
    A stale gate or a partially overwritten shadow can corrupt only a later
    token, so compare every convolution slot and every FP32 state element. */
 #ifdef __hexagon__
+/* v81 standalone crt0 defaults to a 64 MiB heap. This fixture allocates
+   two sets of 30 real caches (127.5 MiB) plus the optional prefix. */
+__asm__(".global HEAP_SIZE\n.set HEAP_SIZE, 0x0c000000");
 #define QX_SIM_HMX
 #include "standalone.inc"
 #include "../../model/graph_dsp.c"
@@ -21,11 +24,6 @@ static qx_dsp_context device;
 static graph state;
 static df_session draft;
 static delta_cache initial,expected;
-#ifdef __hexagon__
-/* The standalone simulator heap cannot hold both sets plus the prefix.
-   Exercise real allocations for the first live state and every shadow. */
-static delta_cache static_live[29] __attribute__((aligned(128)));
-#endif
 static token_row raw[QX_DF_VERIFY],rows[QX_DF_VERIFY],reference[QX_DF_VERIFY];
 static float weights[8192*4+32+32+128],ple_history[9][QG_X];
 static unsigned rng=81;
@@ -101,9 +99,6 @@ int main(void) {
     state.limit=QG_CONTEXT; state.last=39; state.df=&draft;
     state.rows=rows; state.ple_history=ple_history; state.epoch=7;
     for (unsigned l=0;l<40;++l) if (l%4!=3) {
-#ifdef __hexagon__
-        if (l) state.delta[l]=static_live+mtp_gdn_index(l)-1;
-#endif
         assert(!prepare_cache(&state,l));
         state.bank[l].used=l+1;
     }
@@ -139,12 +134,8 @@ int main(void) {
         for (unsigned used=0;used<=n;++used) exercise(509+n+used,n,used);
 #endif
     for (unsigned l=0;l<40;++l) if (l%4!=3) {
-        delta_cache *fixed=NULL;
-#ifdef __hexagon__
-        if (l) fixed=static_live+mtp_gdn_index(l)-1;
-#endif
-        if (state.delta[l]!=fixed) free(state.delta[l]);
-        if (state.mtp->saved[l]!=fixed) free(state.mtp->saved[l]);
+        free(state.delta[l]);
+        free(state.mtp->saved[l]);
     }
     free(state.mtp);
     return 0;
