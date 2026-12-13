@@ -389,6 +389,9 @@ int main(void) {
     projection(&ctx,30,256,8192,256,8);
     expert(&ctx,137,0);
     expert(&ctx,256,1);
+    /* All possible 256-wide tails of a 32-crouton reduction. The
+       reference uses a separate ordinary activation for each 32 values. */
+    for (unsigned k=256;k<2048;k+=256) projection(&ctx,11,35,64,k,8);
     assert(!qx_dsp_release(&ctx));
     puts("PASS HMX prefill projections");
     return 0;
