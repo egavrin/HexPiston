@@ -48,8 +48,8 @@ static inline __attribute__((always_inline)) void k_tile_group(
             low[j] = Q6_Vw_vmpyiacc_VwVwRh(low[j], minimum, pair[1]);
         }
         acc[j] = Q6_Vw_vmpyiacc_VwVwRb(acc[j], part, pair[0]);
-        /* Only tiled Q4_K benefits from a scheduling barrier every two rows. */
-        if (!q2 && !planes && j%2 && j+1 < m) __asm__ volatile("" ::: "memory");
+        /* Schedule the Q4_K dots in groups of at most three rows. */
+        if (!q2 && !planes && j==2 && j+1 < m) __asm__ volatile("" ::: "memory");
     }
 }
 
@@ -197,7 +197,7 @@ static inline __attribute__((always_inline)) void k_tile_matmul_rows(unsigned ba
                     Q6_V_vand_VV(w1, six),
                     Q6_V_vor_VV(Q6_V_vand_VV(Q6_Vuw_vlsr_VuwR(w2, 4), nibble), Q6_V_vand_VV(Q6_Vuw_vlsr_VuwR(w1, 2), top))};
                 /* Code vector v of groups 2c and 2c+1 holds their codes in the low and high nibbles. */
-#pragma clang loop unroll_count(2) pipeline(disable)
+#pragma clang loop unroll(full) pipeline(disable)
                 for (unsigned c = 0; c < 4; ++c) {
                     unsigned at = 16*(c%2);
 #pragma clang loop unroll(full)
