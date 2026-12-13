@@ -97,7 +97,7 @@ static int qx_df_append(qx_dsp_context *ctx,qx_df_state *state,unsigned pos,unsi
     for (unsigned i=0;i<DF_L;++i) {
         int rc=df_mat(ctx,fc+i*df_bytes(DF_H,DF_H),m,DF_H,DF_H,taps[i],i?w->tmp:w->x);
         if (rc) return rc;
-        if (i) for (unsigned d=0;d<m*DF_H;++d) w->x[d]+=w->tmp[d];
+        if (i) (void)hyper_inject(w->x,1.0f,w->tmp,m*DF_H);
     }
     for (unsigned j=0;j<m;++j) df_norm(w->x+j*DF_H,w->x+j*DF_H,norm,DF_H);
     qx_half_rows(w->x,m*DF_H,w->input);
@@ -180,17 +180,33 @@ static void df_prepare_queries(void *arg,unsigned worker,unsigned workers) {
 
 /* Dynamic kernels are [row,side,tap,group]. Each scalar delta covers
    16 adjacent channels. No sample from the previous block enters row 0. */
+#if defined(__HVX__)
+static inline HVX_Vector df_tap(const float *x,const float *base,const float *delta) {
+    HVX_Vector v=Q6_V_vmux_QVV(Q6_Q_vsetq_R(64),qx_hvx_float(delta[0]),qx_hvx_float(delta[1]));
+    return Q6_Vsf_vmpy_VsfVsf(qx_hvx_load(x),Q6_Vsf_vadd_VsfVsf(qx_hvx_load(base),v));
+}
+#endif
 static inline void df_convolve(qx_df_work *w,unsigned m,const float *base,const float *x,
                                unsigned side,float *out) {
     base+=side*2*DF_H;
     for (unsigned j=0;j<m;++j) {
         const float *delta=w->coeff+j*512+side*256;
+#if defined(__HVX__)
+        for (unsigned d=0;d<DF_H;d+=32) {
+            unsigned i=j*DF_H+d;
+            HVX_Vector y=df_tap(x+i,base+d,delta+d/16);
+            if (j) y=Q6_Vsf_vadd_VsfVsf(y,df_tap(x+i-DF_H,base+DF_H+d,delta+128+d/16));
+            if (side) y=Q6_Vsf_vadd_VsfVsf(qx_hvx_load(out+i),y);
+            qx_hvx_store(out+i,y);
+        }
+#else
         for (unsigned d=0;d<DF_H;++d) {
             unsigned i=j*DF_H+d;
             float y=x[i]*(base[d]+delta[d/16]);
             if (j) y+=x[i-DF_H]*(base[DF_H+d]+delta[128+d/16]);
             out[i]=side ? out[i]+y : y;
         }
+#endif
     }
 }
 static int df_prepare(qx_dsp_context *ctx,qx_df_work *w,unsigned m,const float *norm,
