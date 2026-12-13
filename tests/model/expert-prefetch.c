@@ -244,6 +244,47 @@ int main(void) {
     assert(qx_model_get_stats(m).compact_read_bytes==4*RECORD);
     assert(!release_pins(m));
     close_model(m);
+    /* Two demanded records followed by twelve additional IDs. Supply
+       only the contiguous hit prefix and never skip over a missing ID.
+       On the second wait, use the finished reads without another copy. */
+    m=open_model();layer=LAYERS-1;
+    uint8_t suffix[12];
+    for (unsigned i=0;i<12;++i) suffix[i]=12+i;
+    set_prediction(suffix,12);
+    expert_wait(&wait);wait.value[QG_REPLY_READY]=0;wait.value[QG_REPLY_SAME_LAYER]=1;
+    ++m->cache.batch;
+    for (unsigned i=0;i<12;++i) if (i!=3 && i!=9) {
+        int hit=0;
+        routed_slot *s=routed_cache_slot(&m->cache,layer,suffix[i],RECORD,&hit);
+        assert(s && !hit);s->valid=1;memset(routed_cache_data(s),suffix[i],RECORD);
+    }
+    assert(!refill_layer(m,&wait,0,(qg_request){0},NULL,NULL,&bytes));
+    assert(bytes==5*sizeof(qg_expert_ref) && m->pin_count==5);
+    queue_ahead(m,&wait);wait_reads_ahead(m);
+    assert(m->stats.prefetch_reads==2 && reads[layer][15]==1 && reads[layer][21]==1);
+    for (unsigned i=0;i<5;++i) {
+        const qg_expert_ref *r=(const qg_expert_ref *)payload(m)+i;
+        assert(r->spec.key==qg_expert_key(layer,10+i) && m->pins[i].slot->pins==1);
+        assert(m->cache.arena[layer][r->offset]==10+i);
+    }
+    assert(!release_pins(m));
+    wait.count=8;
+    for (unsigned i=0;i<8;++i) wait.value[i]=qg_expert_key(layer,15+i);
+    wait.value[QG_REPLY_PREDICT]=1;
+    *(uint8_t *)(wait.value+QG_REPLY_PREDICT+1)=23;
+    settle_ahead(m,&wait);
+    assert(!refill_layer(m,&wait,0,(qg_request){0},NULL,NULL,&bytes));
+    assert(bytes==9*sizeof(qg_expert_ref) && m->pin_count==9);
+    assert(m->stats.prefetch_used==2 && !m->stats.prefetch_wasted && ranges==16);
+    assert(!release_pins(m));
+    /* All records are hot, including the last group. */
+    set_prediction(suffix,12);
+    expert_wait(&wait);wait.value[QG_REPLY_READY]=0;wait.value[QG_REPLY_SAME_LAYER]=1;
+    assert(!refill_layer(m,&wait,0,(qg_request){0},NULL,NULL,&bytes));
+    assert(bytes==14*sizeof(qg_expert_ref) && m->pin_count==14 && ranges==16);
+    assert(!release_pins(m));
+    close_model(m);
+    puts("PASS contiguous hot suffix, cold gap, late hits, all-hot and 14 pins");
     puts("PASS exact same-layer prefetch preserves pins and reads each record once");
     puts("PASS prefetch reads ahead, joins running reads, drops queued reads, and a wrong or failed guess is harmless");
     return 0;

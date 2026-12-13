@@ -133,6 +133,76 @@ static void finish_token(graph *g,const qg_reply *reply,float *result) {
     memcpy(result,g->rows->result,sizeof(g->rows->result));
 }
 
+/* Replay five distinct rows. Compare the entire output after ordinary
+   8-record resumes, partial extensions and a full 32-record resume.
+   An invalid suffix must leave the original wait usable. */
+static void replay_groups(unsigned extra,float expected[5][QG_H]) {
+    graph *g=open_graph();
+    g->running=QG_REPLAY_START;g->trunk_count=1;
+    assert(!prepare_rows(g,5));
+    g->count=5;
+    memset(g->rows,0,5*sizeof(*g->rows));
+    for (unsigned j=0;j<5;++j) {
+        g->rows[j].shared=0.75f;
+        for (unsigned k=0;k<QG_TOP;++k) {
+            g->rows[j].experts[k]=5*k+j;
+            g->rows[j].route[k]=(k+1)*0.125f;
+        }
+    }
+    for (unsigned i=0;i<QG_TOP;++i) g->bank[QG_FIXED_SLOTS+i].data=NULL;
+    g->bank_bytes[1]=0;
+    /* Skip a resident bank within the advertised suffix. */
+    g->bank[QG_FIXED_SLOTS]=(compact_bank){.spec={.key=key(18),.kind=QG_BANK_EXPERT},
+        .data=weights+18,.bytes=1};
+    ++g->bank_bytes[1];
+    qg_reply next,wait=g->wait;
+    extended_calls=0;
+    assert(!command(g,QG_REPLAY_RESUME,resume(&wait),NULL,0,&next,sizeof(next)));
+    unsigned e=0,calls=0;
+    while (next.kind==QG_NEED_EXPERTS) {
+        wait=next;
+        unsigned n=wait.count,hints=wait.value[QG_REPLY_PREDICT];
+        if (!calls) assert(n==8 && hints==QG_PREDICT_MAX);
+        assert(n && n<=QG_TOP && hints<=QG_PREDICT_MAX);
+        const uint8_t *ids=(const uint8_t *)(wait.value+QG_REPLY_PREDICT+1);
+        assert(!!hints==!!wait.value[QG_REPLY_SAME_LAYER]);
+        qg_expert_ref refs[QG_TOP+QG_PREDICT_MAX+1];
+        unsigned total=n+(hints<extra?hints:extra);
+        for (unsigned i=0;i<total;++i) {
+            if (e==18) ++e;
+            assert(e<40 && (i<n?wait.value[i]:key(ids[i-n]))==key(e));
+            refs[i]=ref();refs[i].spec.key=key(e);refs[i].offset+=e*RECORD;
+            memset(arena+refs[i].offset,weights[e],RECORD);
+            ++e;
+        }
+        if (!calls && extra) {
+            unsigned last=total-1;
+            qg_expert_ref save=refs[last];refs[last]=refs[n-1];
+            assert(command(g,QG_REPLAY_RESUME,resume(&wait),refs,total*sizeof(*refs),&next,sizeof(next))==-1);
+            refs[last]=save;refs[last].offset=EXTENT;
+            assert(command(g,QG_REPLAY_RESUME,resume(&wait),refs,total*sizeof(*refs),&next,sizeof(next))==-1);
+            refs[last]=save;
+            assert(command(g,QG_REPLAY_RESUME,resume(&wait),refs,total*sizeof(*refs)-1,&next,sizeof(next))==-1);
+            if (extra==QG_PREDICT_MAX) {
+                refs[total]=refs[0];
+                assert(command(g,QG_REPLAY_RESUME,resume(&wait),refs,(total+1)*sizeof(*refs),&next,sizeof(next))==-1);
+            }
+            assert(!g->batch->stage_remaining && !g->batch->filled && !extended_calls && !g->poisoned);
+        }
+        assert(!command(g,QG_REPLAY_RESUME,resume(&wait),refs,total*sizeof(*refs),&next,sizeof(next)));
+        ++calls;
+    }
+    assert(next.kind==QG_DONE && !g->running && extended_calls==39 && e==40 && !g->batch->stage_remaining);
+    for (unsigned j=0;j<5;++j) {
+        if (!extra) memcpy(expected[j],g->rows[j].result,sizeof(expected[j]));
+        else assert(!memcmp(expected[j],g->rows[j].result,sizeof(expected[j])));
+    }
+    if (!extra) assert(calls==5);
+    if (extra==QG_PREDICT_MAX) assert(calls==2);
+    printf("replay rows=5 suffix=%u resumes=%u records=%u\n",extra,calls,extended_calls);
+    close_graph(g);
+}
+
 int main(void) {
     for (unsigned i=0;i<sizeof(weights);++i) weights[i]=(uint8_t)(i*37+5);
     qg_bank_spec s=miss_spec();
@@ -166,6 +236,8 @@ int main(void) {
     qg_request stale=resume(&wait);
     --stale.id;
     assert(command(g,QG_DECODE_RESUME,stale,&good,sizeof(good),&reply,sizeof(reply))==-1);
+    qg_expert_ref surplus[2]={good,good};
+    assert(command(g,QG_DECODE_RESUME,resume(&wait),surplus,sizeof(surplus),&reply,sizeof(reply))==-1);
     qg_expert_ref bad[5];
     for (unsigned i=0;i<5;++i) bad[i]=good;
     bad[0].offset=RECORD_AT+64;               /* Not 128-byte aligned. */
@@ -258,6 +330,11 @@ int main(void) {
     memcpy(replay,g->rows->result,sizeof(replay));
     assert(!memcmp(before,replay,sizeof(before)));
     close_graph(g);
+
+    static float expected[5][QG_H];
+    replay_groups(0,expected);
+    replay_groups(3,expected);
+    replay_groups(QG_PREDICT_MAX,expected);
 
     /* A yield returns the workspace. */
     g=open_graph();
