@@ -383,7 +383,7 @@ void generate(char **args,bool fixed_count) {
         char error[256]={};
         if (qx_df_open(path,&s.draft,error,sizeof(error))) throw std::runtime_error(error);
         check(qx_model_dflash_enable(s.model,s.draft),"install DFlash2 weights");
-        std::fprintf(stderr,"draft=dflash2_q8 max_verify_rows=%u\\n",(unsigned)QX_DF_VERIFY);
+        std::fprintf(stderr,"draft=dflash2_q8 max_verify_rows=%u\n",(unsigned)QX_DF_VERIFY);
     }
     std::fprintf(stderr,"model_open_s=%.6f startup_s=%.6f\n",transport_s+seconds(graph_start),seconds(start));
     /* The shipping MTP policy always selects one target row. Do not upload
@@ -421,7 +421,7 @@ void generate(char **args,bool fixed_count) {
         bool stop=false;
         for (unsigned j=0;j<emitted;++j) {
             next=predictions[j];
-            std::fprintf(stderr,"generated[%u]=%u elapsed_s=%.6f\\n",total++,next,seconds(start));
+            std::fprintf(stderr,"generated[%u]=%u elapsed_s=%.6f\n",total++,next,seconds(start));
             if (qx_tokenizer_is_eos(next)) {
                 if (!fixed_count) { stop=true;break; }
             } else emit_token(tok.get(),next);
