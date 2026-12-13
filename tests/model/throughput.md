@@ -32,9 +32,9 @@ These are individual runs on a CPH2765 (SM8850, Hexagon v81) using the existing 
 | `aa197c7` | 1,224 | 9 | 2,040 | Target with profiling | 109.36 | 6.94 |
 | `aa197c7` | 3,340 | 33 | 2,040 | Target with profiling | 136.82 | 7.12 |
 
-Each draft run matched the target of the same build on all predicted IDs and output bytes. DFlash2 lost time on the short prompt. The counting input is unusually predictable and used a larger cache. Reproduce its exact text with `printf '%s' '1, 2, 3, 4, 5, 6, 7, 8, 9, 10,'`. The other inputs come from `throughput-prompts.py`. Only the 77-token case has a measured on-device baseline. On this input `cfa49da` and master diverged at prediction 9 (IDs 539 and 383 respectively) and output byte 45, counting from one. Changes to the target arithmetic require separate quality evaluation. These numbers apply only to the listed revisions.
+Each draft run matched the target of the same build on all predicted IDs and output bytes. DFlash2 lost time on the short prompt. The counting input is unusually predictable and used a larger cache. Reproduce its exact text with `printf '%s' '1, 2, 3, 4, 5, 6, 7, 8, 9, 10,'`. The other inputs come from `throughput-prompts.py`. Only the 77-token case has a measured on-device baseline. On this input master and `cfa49da` diverged at prediction 9 (IDs 539 and 383 respectively) and output byte 45, counting from one. Changes to the target arithmetic require separate quality evaluation. These numbers apply only to the listed revisions.
 
-The second phone session (`aa197c7`) matched the earlier target (`cfa49da`) on all 33 predictions and output bytes for 77 and 1,224 tokens. On 3,340 tokens the first prediction changed from 198 to 271. Both speculative runs matched their own target. The 2,048-row split in routed experts affects the last few activation rows and therefore can change later routing. The cause of the on-device difference is still unconfirmed. The instrumented 3,340-token run reproduced all 33 plain target predictions and bytes.
+The second phone session (`aa197c7`) matched the earlier target (`cfa49da`) on all 33 predictions and output bytes for 77 and 1,224 tokens. On 3,340 tokens the first prediction changed from 198 to 271. Both speculative runs matched their own target. The 2,048-row split in routed experts affects the last few activation rows and therefore can change later routing. On the CPU the intermediate build `baaf477` changed 32 of 33 predictions at this length. Preserving the integer tails at `1183fc4` restored all 33 CPU predictions. The cause of the phone difference still needs testing with this fix. The instrumented 3,340-token run reproduced all 33 plain target predictions and bytes.
 
 ## Architecture and latency budget
 
@@ -42,10 +42,10 @@ The 3,340-token budget is 6.68 s. `aa197c7` took 24.05 s for an ordinary target 
 
 | Subsystem in order of measured cost | Time on 3,340 tokens | Data path and review entry points |
 |---|---:|---|
-| Routed and shared experts | 8.66 s | [Slab grouping](../../model/slab_dsp.inc) builds ordered member lists once. [Record streaming](../../model/routed_dsp.inc) keeps a source pinned until its complete 40-bit DMA transfer drains. The [HMX path](../../hx/tiled_prefill.inc) gathers selected row pairs, runs gate/up, applies SwiGLU in VTCM and adds scaled down tiles to FP32 destinations in expert-ID order. |
-| Dense projections | 4.98 s | [Grouped panels](../../model/slab_graph_dsp.inc) share each weight stripe over as many as 256 rows. HVX expands one bank and writes completed results while HMX consumes another. [Hyper-connection](../../model/graph_dsp.c) combines four matched output stripes before discarding the raw expansion, only when all live consumers are covered. |
+| Routed and shared experts | 8.66 s | [Slab grouping](../../model/slab_dsp.inc) builds ordered member lists once. Up to 512 selected rows share an expansion. Materialized scratch is capped at 256 rows. The last one to six rows retain the earlier integer path on both sides of the 2,048-token boundary. [Record streaming](../../model/routed_dsp.inc) keeps a source pinned until its complete 40-bit DMA transfer drains. The [HMX path](../../hx/tiled_prefill.inc) gathers selected row pairs, runs gate/up, applies SwiGLU in VTCM and adds scaled down tiles to FP32 destinations in expert-ID order. |
+| Dense projections | 4.98 s | [Grouped panels](../../model/slab_graph_dsp.inc) share each weight stripe over as many as 512 rows. The 8,192-wide input is split at 256 rows to leave space for weights. HVX expands one bank and writes completed results while HMX consumes another. [Hyper-connection](../../model/graph_dsp.c) combines four matched output stripes before discarding the raw expansion, only when all live consumers are covered. |
 | Gated DeltaNet | 4.04 s | A worker owns a head across all full panels and retains its 64 KiB FP32 state in VTCM. The [recurrent traversal](../../model/graph_dsp.c) keeps convolution and update order. Small grants use the existing chunked or serial paths. |
-| Sparse attention | 1.60 s | [QSA](../../hx/qsa_prefill.inc) shares index and key/value work between rows while preserving the causal prefix of each query. |
+| Sparse attention | 1.60 s | [QSA](../../hx/qsa_prefill.inc) shares index and key/value work between rows. HMX scores the current panel and applies probabilities from two panels earlier. HVX normalizes the previous scores and gates the result from three panels earlier. Each query retains its own causal prefix. |
 
 The same 1,224-token profile fell from 12.00 s of DSP service on `cfa49da` to 8.44 s on `aa197c7`. The largest changes were projection I/O (1.824 → 0.210 s), hyper-connection work (1.524 → 0.571 s), slab activation handling (1.098 → 0.433 s) and reduction (0.424 → 0.021 s). Worker waits increased from 1.111 to 1.898 s. These are measurements across several changes. On 77 tokens the target read the same 6,350,369,856 bytes in both sessions. The I/O counter rose from 2.88 to 4.27 s while DSP service fell from 1.59 to 1.39 s. Cache state was uncontrolled.
 
@@ -55,15 +55,23 @@ The 30 tok/s decode budget is 33.33 ms per emitted token. On `aa197c7` the 1,224
 
 The most predictable control accepted all draft proposals. At the same 14,299,086,848 bytes processed by expert kernels, total slowest-worker time increased from 1.059 to 1.716 s between the two measured builds. That regression prompted a change after `aa197c7`. The [new verifier](../../hx/expert_union.inc) keeps four records in flight. For step `i` the DMA engine reads `i+1`, workers project gate/up for `i` and down for `i-2`, and the owner prepares middle activations for `i-1`. Ring slots, paired gates and prepared rows have separate lifetimes. The next stage sees published sums only after a successful drain. An unavailable grant uses the individual record pipeline. The v81 fixture delays worker writes until join, delays DMA until wait, and injects errors after earlier contributions. A handset speedup from this new schedule still needs measurement.
 
+The [host reader](../../model/routed_host.inc) and [DSP interpreter](../../model/routed_dsp.inc) use the same 96-byte reply. For verification and replay, the first wait can require just two records and list up to 36 exact later IDs. A full primary group can carry eight required keys and 36 optional IDs. The host pins a contiguous ready prefix, reads later misses in parallel, and stops at the first gap. While a cold read runs, the DSP may compute the independent shared contribution. It is added only after the last routed expert. Rebuild and deploy the host and DSP together because the suffix length and flag location are private to this revision.
+
 ### Decision criteria
 
 1. Reduce both phases of expert execution first. Even removing all non-expert work at the measured cost would miss the long prefill goal. Measure real reads, stalled time and ordered FP32 output together.
 2. Reduce dense projection and recurrent passes. Recheck all grant sizes, mixed short tails, live residual consumers, convolution history and partial commits. Compare 77, 1,224 and 3,340 tokens separately.
 3. Change the draft or target quantization only with forward-pass and quality evidence. The counting control bounds the benefit of higher acceptance for this workload. Preserve a full target vocabulary decision and include rejected rows, replay and commit in elapsed time.
 
+### How to interpret the next phone profile
+
+* For 3,340 tokens, 17.37 s must come out of the 24.05 s wall time. Even eliminating the full measured 8.66 s of expert work alone would leave over 15 s. First compare routed time, bytes, worker waits and the number of HMX batches. Then compare dense, recurrent and attention time on the same inputs. Check the 77-token case separately because cold reads dominate this small input.
+* For 1,224 tokens, 32 additional predictions must complete in about 1.067 s. The last Q4_K run took 3.34 s. It accepted 19 of 20 proposed tokens across 12 rounds, including three anchor-only rounds. Even perfect acceptance of those same proposals could add only one token. The useful comparisons are milliseconds per committed token, records per token and how much time the verifier spends waiting. Count the last single-token step.
+* Check target differences before attributing gains to scheduling. Compare the same pack, cache budget, prompt bytes, output count and temperature. Report each repeat, failed runs, cache settings and the first divergent token. A different target quantization needs a new reference and a separate quality evaluation.
+
 ### What the other implementations measure
 
-[MobiInfer's Android releases](https://github.com/IPADS-SAI/Mobiinfer-Android/releases) use different expert packing and draft calibration. Its [expert loader](https://github.com/IPADS-SAI/Mobiinfer-Android/blob/50485b2845b19a5317c88fd65a39500beb52fd57/src/llama-moe-slot.cpp#L16596-L16647) overlaps expert reads with computation on ready groups. HexPiston keeps the reduction order fixed, pins a prefix of available records and prefetches later records while the DSP consumes that prefix.
+[MobiInfer v0.4.9](https://github.com/IPADS-SAI/Mobiinfer-Android/blob/50485b2845b19a5317c88fd65a39500beb52fd57/README_EN.md#performance) reports 34.1 decode tokens/s for 77 input tokens on a 16 GB vivo device using Q2_K and its m2v10 DFlash2 draft. It reports 253.1 prefill tokens/s at 1,224 and 462.9–509.0 at 3,340. Its [HMX kernel](https://github.com/IPADS-SAI/Mobiinfer-Android/blob/50485b2845b19a5317c88fd65a39500beb52fd57/ggml/src/ggml-hexagon/htp/hmx-mm-kernels-tiled.h#L1032-L1105) batches matrix work in tiles. Its [expert loader](https://github.com/IPADS-SAI/Mobiinfer-Android/blob/50485b2845b19a5317c88fd65a39500beb52fd57/src/llama-moe-slot.cpp#L16596-L16647) overlaps expert reads with computation on ready groups. HexPiston keeps the reduction order fixed, pins a prefix of available records and prefetches later records while the DSP consumes that prefix.
 
 [TensorFold for Android](https://github.com/ThinkOffApp/tensorfold-android#measured-numbers) reports 13.69 and 15.12 decode tokens/s on the Galaxy Z Fold8 story prompt in Fast mode. Its [Vulkan engine](https://github.com/ThinkOffApp/TensorFold/tree/e0150fd557c4902a767e429ef53cc2d96cf357ea/vulkan_m1) combines expert requests for two rows and verifies one MTP proposal. HexPiston batches the union for up to six target rows and validates DFlash2 proposals against the target vocabulary. Different inputs, storage, memory budgets and compute backends limit direct comparisons.
 
@@ -105,7 +113,29 @@ python3 tests/model/loopback/run.py --pack "$pack" --draft "$draft" \
 
 The output directory must be new. `manifest.json` records the revision, build, command and input digests. Each case keeps the UTF-8 prompt, output bytes, log, token IDs, counters and a pass flag. `--compare` runs four modes in order. Each draft run must match the target's prompt IDs, output IDs, output bytes and cache size. A missing draft fails the check. Run with `--count 65` and repeat `--prompt` for each `val-*.txt` or `mtest-*.txt` for longer comparisons.
 
-On `c127d24` all eight runs above passed. The two prompts had 77 and 40 input tokens respectively. Every mode produced 33 predictions per prompt. Verified rows below exclude any one-token tail. Bytes are logical expert records read during decode, including read-ahead. A hit in the operating system's page cache may satisfy a read.
+### Frozen comparison with master
+
+The [CPU reference data](results/loopback-v5.json) contains the target, tokenizer, draft and binary hashes, the prediction counts, and four digests per input. The baseline used production sources from `8738cd4` and the loopback harness from `2a529e5` with `qx_dflash` omitted from its link list. The baseline used 2,040 MiB of expert cache. The comparison used 4,480 MiB. These runs test output identity only. The hardware and CPU can produce different IDs even for the same revision. For example, master first differs between the phone and CPU at prediction 5 on the 77-token input.
+
+Generate the prompts once with `python3 tests/model/throughput-prompts.py /tmp/qx-inputs`. From a clean checkout with the target, draft and tokenizer above, run the following in Bash. Use new output paths for each draft.
+
+```bash
+common=(--pack "$pack" --draft "$draft" --threads 8 --cache-mib 4480
+        --tokenizer tokenizer/assets/tiktoken.model
+        --tokenizer-lib "${CARGO_TARGET_DIR:-tokenizer/target}/release/libqx_tokenizer.a")
+short=()
+for f in /tmp/qx-inputs/{val-,mtest-}*.txt; do short+=(--prompt "$f"); done
+python3 tests/model/loopback/run.py "${common[@]}" "${short[@]}" --count 65 --out /tmp/qx-short
+python3 tests/model/loopback/run.py "${common[@]}" --count 33 --out /tmp/qx-long \
+  --prompt /tmp/qx-inputs/p77.txt --prompt /tmp/qx-inputs/p1224.txt --prompt /tmp/qx-inputs/p3340.txt
+python3 tests/model/loopback/check-v5.py /tmp/qx-short /tmp/qx-long
+```
+
+Both draft formats on `3972dfb` and Q4_K on `fe016e9` and `4a5f0af` reproduced the CPU master on all 1,139 predictions and output bytes for all 19 prompts. The checker compares both modes to the frozen baseline so the same error in both modes cannot pass. The recorded reader counts can vary with the scheduling of background reads.
+
+### Earlier two-prompt comparison
+
+On `c127d24` all eight runs of the two-prompt `--compare` command passed. The two prompts had 77 and 40 input tokens respectively. Every mode produced 33 predictions per prompt. Verified rows below exclude any one-token tail. Bytes are logical expert records read during decode, including read-ahead. A hit in the operating system's page cache may satisfy a read.
 
 | Prompt | Draft policy | Verification rounds | Verified rows | Draft vocabulary rows | Expert bytes |
 |---|---|---:|---:|---:|---:|
@@ -199,6 +229,21 @@ The `bash tests/hx/gdn-verify.sh` case starts at position 4,090 with nonzero sta
 | Total pcycles | 212,115,924 | 131,945,526 | 110,314,509 |
 
 The final column uses aligned live and shadow matrices and starts the next key reduction while updating the current row. A full acceptance avoids the partial commit cost on every path. The standalone worker fixture runs worker partitions sequentially.
+
+### Changes since the last phone run
+
+The callback fixture executes workers serially, postpones their writes until the join and copies each simulated DMA record only at completion. Use the same simulator, compiler options and measurement region for comparisons. These measurements exclude host scheduling and file reads.
+
+| Command | Region | Observed on v81 |
+|---|---|---|
+| `bash tests/hx/prefill-projection.sh` | 512 routed rows with a full grant at `0dfbe0d` | Two 256-row calls took 4,661,370 pcycles. The single call took 3,685,629 and seven worker submissions. A 2 MiB grant declined before modifying any destination. |
+| `bash tests/hx/expert-stream.sh` | Four records and a 515-row final expert with an integer tail | The same 4,554,752 bytes moved in four transfers at 4 and 8 MiB. Aligning the pages reduced the 8 MiB run from 9,839,298 to 9,166,410 pcycles in a matched subset (`ef48522` → `7e4b11e`). The complete test also matched separate materialized projections in the original FP32 addition order. |
+| `bash tests/hx/qsa-group.sh` | 256 queries ending at position 4,096 at `76fea81` | All 258,560 tile operations and every output bit matched the independent 32-query calls. The grouped run took 69,688,506 pcycles and drained two final worker jobs. The earlier grouped path at `fe016e9` took 69,909,738. |
+| `bash tests/hx/verify-dense.sh` | Seven projections on six verification rows at `5345c2e` | Borrowing the idle gate buffer cut temporary graph allocations from 14 to zero and row conversions from 42 to 24. The test also changes input across a missing bank. |
+| `bash tests/hx/prefill-chain.sh` | Seven projections on 64 rows, eight workers | `2486773` needed 14 dispatches and 819,438 pcycles. `bec70c5` needed seven and 685,458. Aligning the dense registers at `9c2213c` brought that to 643,986. The chain reuses the packed activation only for adjacent projections with the same unchanged input. |
+| `bash tests/hx/gdn-chunk.sh` | FP32 recurrent update on 64 rows, 32 heads | Separating even and odd reductions kept sums in registers. The per-head VTCM run fell from 30,518,043 to 27,840,987 pcycles at `18b2ef1`. The HMX fallback has a different work distribution. |
+
+The input to a complete projection can span disjoint graph panels. The first worker submission now packs those activations while it expands the first weight bank. The following Q/K/V or beta/alpha projection can consume the same packed tiles. An in-place write, a new group, a different source, a partial projection or a resumed command requires a fresh pack. The simulator overwrites the workspace between commands to check this property.
 
 ### Packed expert transfers
 
