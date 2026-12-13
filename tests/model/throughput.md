@@ -20,8 +20,46 @@ These are individual runs on a CPH2765 (SM8850, Hexagon v81) using the existing 
 | `0b7e9cc` | 77 | 129 | 2,040 | Target | 21.10 | 7.98 |
 | `0b7e9cc` | 77 | 129 | 2,040 | DFlash2 | 20.79 | 7.61 |
 | `afb85dc` | 77 | 33 | 2,040 | Target | 23.49 | 8.15 |
+| `aa197c7` | 77 | 33 | 2,040 | Target | 14.12 | 8.05 |
+| `aa197c7` | 77 | 33 | 2,040 | DFlash2 | 19.58 | 7.76 |
+| `aa197c7` | 1,224 | 33 | 2,040 | Target | 113.51 | 7.61 |
+| `aa197c7` | 1,224 | 33 | 2,040 | DFlash2 | 109.57 | 9.58 |
+| `aa197c7` | 3,340 | 33 | 2,040 | Target | 138.88 | 6.98 |
+| `aa197c7` | 3,340 | 33 | 2,040 | DFlash2 | 135.58 | 7.88 |
+| `aa197c7` | 30 (counting) | 65 | 2,880 | Target | 8.60 | 8.81 |
+| `aa197c7` | 30 (counting) | 65 | 2,880 | DFlash2 | 11.83 | 15.42 |
+| `aa197c7` | 1,224 | 65 | 2,880 | Target | 105.90 | 7.54 |
+| `aa197c7` | 1,224 | 9 | 2,040 | Target with profiling | 109.36 | 6.94 |
+| `aa197c7` | 3,340 | 33 | 2,040 | Target with profiling | 136.82 | 7.12 |
 
 Each draft run matched the target of the same build on all predicted IDs and output bytes. DFlash2 lost time on the short prompt. The counting input is unusually predictable and used a larger cache. Reproduce its exact text with `printf '%s' '1, 2, 3, 4, 5, 6, 7, 8, 9, 10,'`. The other inputs come from `throughput-prompts.py`. Only the 77-token case has a measured on-device baseline. On this input `cfa49da` and master diverged at prediction 9 (IDs 539 and 383 respectively) and output byte 45, counting from one. Changes to the target arithmetic require separate quality evaluation. These numbers apply only to the listed revisions.
+
+The second phone session (`aa197c7`) matched the earlier target (`cfa49da`) on all 33 predictions and output bytes for 77 and 1,224 tokens. On 3,340 tokens the first prediction changed from 198 to 271. Both speculative runs matched their own target. The 2,048-row split in routed experts affects the last few activation rows and therefore can change later routing. The cause of the on-device difference is still unconfirmed. The instrumented 3,340-token run reproduced all 33 plain target predictions and bytes.
+
+## Architecture and latency budget
+
+The 3,340-token budget is 6.68 s. `aa197c7` took 24.05 s for an ordinary target run. The separate instrumented run took 24.41 s, with 22.32 s of DSP service. Reader wall time was 3.24 s, of which 3.03 s overlapped graph calls. The table uses inclusive durations within the DSP. Do not add them to the worker wait time or to the I/O counters.
+
+| Subsystem in order of measured cost | Time on 3,340 tokens | Data path and review entry points |
+|---|---:|---|
+| Routed and shared experts | 8.66 s | [Slab grouping](../../model/slab_dsp.inc) builds ordered member lists once. [Record streaming](../../model/routed_dsp.inc) keeps a source pinned until its complete 40-bit DMA transfer drains. The [HMX path](../../hx/tiled_prefill.inc) gathers selected row pairs, runs gate/up, applies SwiGLU in VTCM and adds scaled down tiles to FP32 destinations in expert-ID order. |
+| Dense projections | 4.98 s | [Grouped panels](../../model/slab_graph_dsp.inc) share each weight stripe over as many as 256 rows. HVX expands one bank and writes completed results while HMX consumes another. [Hyper-connection](../../model/graph_dsp.c) combines four matched output stripes before discarding the raw expansion, only when all live consumers are covered. |
+| Gated DeltaNet | 4.04 s | A worker owns a head across all full panels and retains its 64 KiB FP32 state in VTCM. The [recurrent traversal](../../model/graph_dsp.c) keeps convolution and update order. Small grants use the existing chunked or serial paths. |
+| Sparse attention | 1.60 s | [QSA](../../hx/qsa_prefill.inc) shares index and key/value work between rows while preserving the causal prefix of each query. |
+
+The same 1,224-token profile fell from 12.00 s of DSP service on `cfa49da` to 8.44 s on `aa197c7`. The largest changes were projection I/O (1.824 → 0.210 s), hyper-connection work (1.524 → 0.571 s), slab activation handling (1.098 → 0.433 s) and reduction (0.424 → 0.021 s). Worker waits increased from 1.111 to 1.898 s. These are measurements across several changes. On 77 tokens the target read the same 6,350,369,856 bytes in both sessions. The I/O counter rose from 2.88 to 4.27 s while DSP service fell from 1.59 to 1.39 s. Cache state was uncontrolled.
+
+### Verification and expert scheduling
+
+The 30 tok/s decode budget is 33.33 ms per emitted token. On `aa197c7` the 1,224-token Q4_K run took 104.39 ms per token. Its inclusive expert counter alone was 34.56 ms, dense projections 22.29 ms and the draft 5.12 ms. It handled 236.94 expert records per emitted token. A final ordinary decode step is included in the elapsed rate even when no draft round was started. Counters in the [run records](results/oppo-v81.json) include rejected work. The `expert_kernel_full_run` fields cover prefill and decode together.
+
+The most predictable control accepted all draft proposals. At the same 14,299,086,848 bytes processed by expert kernels, total slowest-worker time increased from 1.059 to 1.716 s between the two measured builds. That regression prompted a change after `aa197c7`. The [new verifier](../../hx/expert_union.inc) keeps four records in flight. For step `i` the DMA engine reads `i+1`, workers project gate/up for `i` and down for `i-2`, and the owner prepares middle activations for `i-1`. Ring slots, paired gates and prepared rows have separate lifetimes. The next stage sees published sums only after a successful drain. An unavailable grant uses the individual record pipeline. The v81 fixture delays worker writes until join, delays DMA until wait, and injects errors after earlier contributions. A handset speedup from this new schedule still needs measurement.
+
+### Decision criteria
+
+1. Reduce both phases of expert execution first. Even removing all non-expert work at the measured cost would miss the long prefill goal. Measure real reads, stalled time and ordered FP32 output together.
+2. Reduce dense projection and recurrent passes. Recheck all grant sizes, mixed short tails, live residual consumers, convolution history and partial commits. Compare 77, 1,224 and 3,340 tokens separately.
+3. Change the draft or target quantization only with forward-pass and quality evidence. The counting control bounds the benefit of higher acceptance for this workload. Preserve a full target vocabulary decision and include rejected rows, replay and commit in elapsed time.
 
 ### What the other implementations measure
 
