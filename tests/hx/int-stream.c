@@ -276,13 +276,41 @@ void qx_workers_run(qx_dsp_context *ctx,qx_worker_job job,void *arg) {
 qx_compact_workers *qx_workers_for_matrix(qx_dsp_context *ctx,unsigned type,unsigned m,unsigned n,unsigned k) {
     (void)ctx; (void)type; (void)m; (void)n; (void)k; return NULL;
 }
-qx_compact_workers *qx_workers_for_dense(qx_dsp_context *ctx) { (void)ctx; return NULL; }
+/* Defer the full panels until join. Only the last columns may have
+   changed between submission and join, even with a cached input. */
+static struct {
+    int active;
+    qx_worker_job launch;
+    int_panels *span;
+    const float *expected;
+    unsigned tail,visits;
+} delay;
+qx_compact_workers *qx_workers_for_dense(qx_dsp_context *ctx) {
+    (void)ctx;
+    return delay.active ? (qx_compact_workers *)&delay : NULL;
+}
 uint16_t *qx_workers_submit(qx_compact_workers *p,qx_decode_rows d,unsigned type,const uint8_t *raw,
                             unsigned count,unsigned k,unsigned stride,unsigned buffer,uint16_t *bank) { abort(); }
 void qx_workers_submit_dense(qx_compact_workers *p,unsigned type,const uint8_t *raw,unsigned k,uint16_t *bank) { abort(); }
 void qx_workers_finish(qx_compact_workers *p) { abort(); }
-void qx_workers_start_job(qx_compact_workers *p,qx_worker_job j,void *arg) { abort(); }
-void qx_workers_join_job(qx_compact_workers *p) { abort(); }
+void qx_workers_start_job(qx_compact_workers *p,qx_worker_job j,void *arg) {
+    assert(p==(qx_compact_workers *)&delay && delay.active && !delay.launch);
+    delay.launch=j; delay.span=arg;
+    int_panels *a=arg;
+    assert(a->stride==a->n+delay.tail && a->type==8 && a->kind==QX_KERNEL_DENSE);
+    for (unsigned i=0;i<a->m*a->stride;++i) assert(a->out[i]==1234567.0f);
+}
+void qx_workers_join_job(qx_compact_workers *p) {
+    assert(p==(qx_compact_workers *)&delay && delay.launch);
+    int_panels *a=delay.span;
+    for (unsigned i=0;i<a->m;++i) {
+        unsigned n=i*a->stride+a->n;
+        assert(!memcmp(a->out+n,delay.expected+n,delay.tail*sizeof(float)));
+        assert(a->out[n-1]==1234567.0f);
+    }
+    qx_workers_run(NULL,delay.launch,a);
+    delay.launch=NULL; ++delay.visits;
+}
 
 static float reference[INT_INPUTS*2048],streamed[INT_INPUTS*2048],fused[INT_INPUTS*1024],split[INT_INPUTS*1024];
 static uint64_t counters[4];
@@ -649,7 +677,41 @@ static void check_activation(unsigned m,unsigned k,unsigned workers) {
     assert(!qx_dsp_release(&ctx));
 }
 
+static void check_tail(unsigned k,unsigned n,unsigned m,unsigned skew) {
+    static uint16_t x[6*8192] __attribute__((aligned(128)));
+    static uint8_t w[260*8192/32*34+128] __attribute__((aligned(128)));
+    static float ref[6*260+32] __attribute__((aligned(128))),got[6*260+32] __attribute__((aligned(128)));
+    uint32_t state=18;
+    int_inputs(&state,k,x);
+    size_t bytes=qx_dense_bytes(QX_DENSE_V1,8,n,k);
+    assert(bytes && bytes+skew<=sizeof(w));
+    for (size_t i=0;i<bytes;++i) w[skew+i]=lcg(&state)>>24;
+    size_t at=skew;
+    for (unsigned r=0;r<n;r+=32) {
+        unsigned width=n-r<32?n-r:32;
+        for (unsigned i=0;i<k/32;++i,at+=34*width)
+            for (unsigned c=0;c<width;++c) w[at+width+c]=0x28;
+    }
+    assert(at==skew+bytes);
+    qx_row_cache cache={0};
+    qx_dsp_context ctx={.row_cache=&cache};
+    for (size_t i=0;i<sizeof(ref)/sizeof(float);++i) ref[i]=got[i]=1234567.0f;
+    assert(!qx_dsp_dense_matmul(&ctx,QX_DENSE_V1,8,m,n,k,x,w+skew,bytes,ref));
+    delay.active=1; delay.expected=ref; delay.tail=n%32; delay.visits=0;
+    assert(!qx_dsp_dense_matmul(&ctx,QX_DENSE_V1,8,m,n,k,x,w+skew,bytes,got));
+    assert(!delay.launch && delay.visits==(delay.tail!=0));
+    assert(!memcmp(ref,got,sizeof(ref)) && cache.hits==1 && cache.misses==1);
+    for (unsigned i=m*n;i<sizeof(got)/sizeof(float);++i) assert(got[i]==1234567.0f);
+    delay.active=0;
+    assert(!qx_dsp_release(&ctx));
+    qx_row_cache_free(&cache);
+    printf("PASS parallel tail k=%u n=%u m=%u offset=%u\n",k,n,m,skew);
+}
 int main(void) {
+    for (unsigned m=1;m<=6;++m) check_tail(512,68,m,m%2?0:3);
+    check_tail(512,64,2,0);
+    check_tail(256,65,3,0);
+    check_tail(8192,260,6,0);
     check_activation(1,2048,8);
     check_activation(1,8192,8);
     check_activation(2,2304,3);
