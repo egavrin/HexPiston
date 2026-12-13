@@ -179,6 +179,7 @@ int main(void) {
     close_routed_pool(m);
     assert(m->cache.misses==misses && m->stats.prefetch_reads==prefetched);
     assert(!ready_calls);
+    assert(qx_model_get_stats(m).compact_read_bytes==source);
     close_model(m);
 
     /* A wrong prediction is harmless: every layer reads on demand and the slot references stay right. */

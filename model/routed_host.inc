@@ -512,6 +512,7 @@ static void settle_ahead(qx_model *m,const qg_reply *reply) {
             else {
                 a->slot->valid=ROUTED_PREFETCHED;
                 m->cache.read_bytes+=a->bytes;
+                m->stats.compact_read_bytes+=a->bytes;
             }
             a->state=AHEAD_FREE;
         }

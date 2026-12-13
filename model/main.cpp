@@ -189,14 +189,15 @@ struct Session {
                          " routed_requests=%" PRIu64 " loaded_experts=%" PRIu64 " routed_groups=%" PRIu64
                          " ready_experts=%" PRIu64 " reader_wall_us=%" PRIu64 " ready_rpc_us=%" PRIu64
                          " reader_ready_overlap_us=%" PRIu64 " session_peak_batch_bytes=%" PRIu64 " staged_bytes=%" PRIu64
-                         " routed_rpc_weight_bytes=%" PRIu64 " map_fallbacks=%" PRIu64 "\n",
+                         " routed_rpc_weight_bytes=%" PRIu64 " map_fallbacks=%" PRIu64
+                         " routed_source_bytes=%" PRIu64 "\n",
                          step,a.resident_head_us-b.resident_head_us,a.resident_dense_us-b.resident_dense_us,
                          a.resident_moe_us-b.resident_moe_us,a.resident_gdn_us-b.resident_gdn_us,a.resident_qsa_us-b.resident_qsa_us,
                          a.routed_batches-b.routed_batches,a.routed_reads-b.routed_reads,a.routed_groups-b.routed_groups,
                          a.routed_ready_experts-b.routed_ready_experts,a.routed_read_wall_us-b.routed_read_wall_us,
                          a.routed_ready_rpc_us-b.routed_ready_rpc_us,a.routed_overlap_us-b.routed_overlap_us,a.routed_peak_batch,
                          a.routed_staged_bytes-b.routed_staged_bytes,a.routed_rpc_bytes-b.routed_rpc_bytes,
-                         a.routed_map_fallbacks-b.routed_map_fallbacks);
+                         a.routed_map_fallbacks-b.routed_map_fallbacks,a.routed_source_bytes-b.routed_source_bytes);
             std::fprintf(stderr,"prefetch_profile step=%u reads=%" PRIu64 " used=%" PRIu64 " wasted=%" PRIu64
                          " joined=%" PRIu64 " dropped=%" PRIu64 " join_us=%" PRIu64 " refill_us=%" PRIu64 "\n",
                          step,a.prefetch_reads-b.prefetch_reads,a.prefetch_used-b.prefetch_used,

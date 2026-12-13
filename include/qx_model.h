@@ -26,6 +26,8 @@ typedef struct {
     uint64_t compact_read_bytes, compact_evicted_bytes, compact_fixed_evictions, compact_pressure_retries;
     double compact_read_seconds;
     uint64_t compact_uploads, compact_upload_bytes, compact_evictions, compact_experts, compact_head_windows;
+    /* Successfully read expert bytes, including completed speculative reads. */
+    uint64_t routed_source_bytes;
 } qx_model_stats;
 /* The caller owns the device pack (qx_pack_open) and the exclusive DSP session, and closes the pack after
    the model. Layer range is inclusive. Context must be 4096. Layers must be 0..39. */

@@ -674,7 +674,12 @@ int qx_model_dsp_vtcm(qx_model *m,uint64_t *peak) {
     if (!m || !peak) return -1;
     return rpc(m,QG_MEMORY,(qg_request){0},0,peak,sizeof(*peak));
 }
-qx_model_stats qx_model_get_stats(const qx_model *m) { return m ? m->stats : (qx_model_stats){0}; }
+qx_model_stats qx_model_get_stats(const qx_model *m) {
+    if (!m) return (qx_model_stats){0};
+    qx_model_stats stats=m->stats;
+    stats.routed_source_bytes=m->cache.read_bytes;
+    return stats;
+}
 
 static int layer_prefix(qx_model *m) {
     if (m->layer==1) TRY(per_layer_embedding(m));

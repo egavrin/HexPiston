@@ -36,10 +36,17 @@ def capture(log, count):
     seconds = times[-1] - times[0]
     if count > 1 and seconds <= 0:
         raise ValueError("empty decode interval")
+    metrics = {}
+    caches = re.findall(r"^expert_cache_mib=(\d+) ", log, re.MULTILINE)
+    if caches:
+        metrics["cache_mib"] = int(field(r"^expert_cache_mib=(\d+) "))
+    reads = re.findall(r"^resident_profile .*? routed_source_bytes=(\d+)", log, re.MULTILINE)
+    if reads:
+        metrics["decode_expert_bytes"] = sum(map(int, reads))
     return dict(prompt_ids=prompt, prompt_tokens=len(prompt), prefill_s=prefill,
                 prefill_tps=len(prompt) / prefill, first_prediction_s=times[0],
                 output_ids=[int(i) for _, i, _ in rows], decode_tokens=count - 1,
-                decode_s=seconds, decode_tps=(count - 1) / seconds if seconds else None)
+                decode_s=seconds, decode_tps=(count - 1) / seconds if seconds else None, **metrics)
 
 
 def main():
@@ -48,6 +55,7 @@ def main():
     ap.add_argument("--transport", required=True, type=int)
     ap.add_argument("--remote", required=True, help="directory containing the matching executable, skel and tokenizer")
     ap.add_argument("--pack", required=True)
+    ap.add_argument("--cache-mib", type=int, help="routed expert budget in MiB, from 720 to 5760 in steps of 40")
     ap.add_argument("--draft", help="optional remote QXDFL2 v1 pack")
     ap.add_argument("--prompt", required=True, type=Path, help="raw UTF-8 file, including any trailing newline")
     ap.add_argument("--count", type=int, default=33, help="total predictions, including the one from prefill")
@@ -55,6 +63,8 @@ def main():
     ap.add_argument("--revision", help="git revision of the deployed pair, defaults to HEAD")
     ap.add_argument("--golden", type=Path, help="compare all prompt and generated IDs to an earlier result.json")
     args = ap.parse_args()
+    if args.cache_mib is not None and (not 720 <= args.cache_mib <= 5760 or args.cache_mib % 40):
+        ap.error("--cache-mib must be a multiple of 40 from 720 to 5760")
     adb = [args.adb, "-t", str(args.transport)]
     model = run(*adb, "shell", "getprop ro.product.model")
     if model != "CPH2765" or run(*adb, "shell", "getprop ro.soc.model") != "SM8850":
@@ -62,7 +72,8 @@ def main():
     prompt = args.prompt.read_bytes()
     cwd = shlex.quote(args.remote)
     draft = f"export QX_DFLASH_PACK={shlex.quote(args.draft)} && " if args.draft else ""
-    command = (f"cd {cwd} && export ADSP_LIBRARY_PATH=$PWD && {draft}exec " +
+    cache = f"export QX_EXPERT_CACHE_MIB={args.cache_mib} && " if args.cache_mib else ""
+    command = (f"cd {cwd} && export ADSP_LIBRARY_PATH=$PWD && {draft}{cache}exec " +
                shlex.join(["./qx-run", "benchmark", args.pack, "tiktoken.model",
                            "4096", "32", str(args.count), prompt.decode("utf-8")]))
     args.out.mkdir(parents=True, exist_ok=False)
@@ -91,6 +102,8 @@ def main():
             sys.exit(f"qx-run failed ({p.returncode}), see {args.out}/stderr.log")
         log = (args.out / "stderr.log").read_text()
         result.update(capture(log, args.count))
+        if args.cache_mib and "cache_mib" not in result:
+            sys.exit("deployed runtime did not report the selected cache budget")
         if args.draft:
             rounds = re.findall(r"^dflash_round .*?proposed=(\d+) verified=(\d+) accepted_draft=(\d+) emitted=(\d+)", log, re.M)
             result["draft_rounds"] = len(rounds)
