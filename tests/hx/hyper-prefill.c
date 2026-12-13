@@ -141,6 +141,54 @@ static void check_injection(qx_dsp_context *ctx) {
     puts("PASS complete 512x8192 injection with unpadded tail");
 }
 
+/* Run the compact router through publication of the first expert request.
+   A full FP32 reduction decides ties, including across the panel boundary. */
+static void check_router(qx_dsp_context *ctx,unsigned grant) {
+    enum { M=2*QG_CHUNK };
+    static uint16_t w[QG_ROUTER_VALUES] __attribute__((aligned(128)));
+    static slab_row pages[M];
+    static routed_batch batch;
+    unsigned saved=ctx->vtcm_bytes;
+    ctx->vtcm_bytes=grant;
+    worker_count=8;
+    qg_instruction router={.op=QG_COMPACT_PARAM,.p={.src=QG_ROUTER,.start=77}};
+    memset(&g,0,sizeof(g)); memset(&s,0,sizeof(s));
+    g.slab=&s; g.rows=rows; g.count=QG_CHUNK; g.last=39; g.limit=QG_CONTEXT;
+    g.running=QG_SLAB_START; g.active=1; g.plan=&router; g.plan_count=1;
+    g.batch=&batch; g.indexed[0]=M;
+    g.bank[0]=(compact_bank){.data=(uint8_t *)w,.bytes=sizeof(w),
+        .spec={.kind=QG_BANK_PARAM,.type={QG_ROUTER},.key=77,.rows=QG_ROUTER_VALUES}};
+    s.phase=SLAB_SUFFIX; s.stage=SLAB_PANEL_ACTIVE; s.count=M;
+    s.extra_rows=rows+QG_CHUNK; s.group_panels=2;
+    s.pages[0]=pages; s.pages[1]=pages+QG_CHUNK;
+    for (unsigned i=0;i<QG_ROUTER_VALUES;++i) {
+        float f=((int)sample()-128)*0.00031f;
+        uint32_t bits; memcpy(&bits,&f,sizeof(bits)); w[i]=bits>>16;
+    }
+    memcpy(w+QG_H,w,QG_H*2);
+    for (unsigned i=0;i<M;++i) {
+        float scale=i%13==0?0:i%13==1?1e-9f:i%13==2?128.0f:0.0061f;
+        for (unsigned k=0;k<QG_H;++k) rows[i].mixed[k]=((int)sample()-128)*scale;
+        memset(rows[i].experts,0xff,sizeof(rows[i].experts));
+    }
+    uint64_t tiles=ctx->tiles;
+    qg_slab_reply reply={0};
+    assert(!slab_step(ctx,&g,&reply) && !pending);
+    assert(reply.step.kind==QG_NEED_EXPERTS && s.stage==SLAB_GROUPED && s.cursor==M && s.panels==2);
+    for (unsigned i=0;i<M;++i) {
+        float scores[QG_EXPERTS+1];
+        float_dot_matmul_rows(30,QG_EXPERTS+1,QG_H,(const uint8_t *)w,rows[i].mixed,1,scores,1);
+        select_experts(rows+i,scores,NULL);
+        for (unsigned k=0;k<QG_TOP;++k) assert(rows[i].experts[k]==pages[i].expert[k]);
+        assert(!memcmp(rows[i].route,pages[i].route,sizeof(pages[i].route)));
+        assert(rows[i].shared==pages[i].shared);
+    }
+    assert(ctx->tiles-tiles==(grant==saved?2*(QG_EXPERTS/32)*(QG_H/32):0));
+    ctx->vtcm_bytes=saved;
+    printf("PASS router rows=%u grant=%u full FP32 decision and scales\n",M,grant);
+    fflush(stdout);
+}
+
 int main(void) {
     sim_enable_hmx();
     qx_dsp_context ctx={0};
@@ -148,6 +196,8 @@ int main(void) {
     assert(!qx_dsp_dense64_workspace(&ctx,256,&enabled) && enabled);
     assert(large_pages==1 && wide_grants==1);
     qx_dsp_begin(&ctx);
+    check_router(&ctx,384u<<10);
+    check_router(&ctx,VTCM_BYTES);
     run(&ctx,2,30,8,0);
     run(&ctx,4,QX_TYPE_Q4_K_TILED,4,0);
     run(&ctx,8,30,8,0);
