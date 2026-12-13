@@ -405,8 +405,9 @@ static int stream_stage(qx_dsp_context *ctx,graph *g,routed_stage_record *first,
     unsigned layer=s?s->layer:g->plan[g->pc].p.layer,n=0,rows=0;
     for (;e<QG_EXPERTS && n<g->batch->stage_remaining;++e) {
         if (!resident_expert_selected(g,e)) continue;
-        /* Return to the plan's yield check even for very hot experts. */
-        if (s && rows+s->counts[e]>4*QX_PREFILL_MAX_ROWS) break;
+        /* Check for a yield between records. A single hot expert can
+           exceed the grouping limit and still use just one DMA slot. */
+        if (s && n && rows+s->counts[e]>4*QX_PREFILL_MAX_ROWS) break;
         routed_stage_record *r=n?stage_expert(g,qg_expert_key(layer,e)):first;
         if (!r || !r->source || r->length!=first->length ||
             r->spec.type[0]!=QX_TYPE_Q2_K_TILED || r->spec.type[1]!=QX_TYPE_Q2_K_TILED ||
