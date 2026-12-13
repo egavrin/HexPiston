@@ -285,8 +285,54 @@ static int stage_consumed(qx_dsp_context *ctx,graph *g,routed_stage_record *reco
     record->data=NULL; record->source=0;
     return --g->batch->stage_remaining || !g->stage_lease.held ? 0 : finish_stage(ctx,g,0);
 }
+#ifdef __hexagon__
+typedef struct {
+    qx_dsp_context *ctx;
+    graph *g;
+    routed_stage_record *record[QG_RESUME_REFS];
+    uint8_t id[QG_RESUME_REFS];
+} staged_run;
+static int consume_record(void *owner,unsigned i,const uint8_t *data) {
+    staged_run *run=owner;
+    graph *g=run->g;
+    routed_stage_record *r=run->record[i];
+    int rc=expert(run->ctx,g,run->id[i],data,r->spec.type,0,r->length);
+    if (!rc) rc=stage_consumed(run->ctx,g,r);
+    if (rc) return rc;
+    g->expert_cursor=run->id[i];
+    ++g->resident_experts;
+    return 0;
+}
+/* A group can arrive in router order, including records after an expert
+   already held in a bank. Only take the next uninterrupted run in the
+   plan's numerical order. Never skip a READY merge or a resident entry. */
+static int stream_stage(qx_dsp_context *ctx,graph *g,routed_stage_record *first,unsigned e,int *handled) {
+    staged_run run={.ctx=ctx,.g=g};
+    uint64_t sources[QG_RESUME_REFS];
+    unsigned layer=g->plan[g->pc].p.layer,n=0;
+    for (;e<QG_EXPERTS && n<g->batch->stage_remaining;++e) {
+        if (!resident_expert_selected(g,e)) continue;
+        routed_stage_record *r=n?stage_expert(g,qg_expert_key(layer,e)):first;
+        if (!r || !r->source || r->length!=first->length ||
+            r->spec.type[0]!=QX_TYPE_Q2_K_TILED || r->spec.type[1]!=QX_TYPE_Q2_K_TILED ||
+            r->spec.type[2]!=QX_TYPE_Q3_K_TILED) break;
+        run.record[n]=r;run.id[n]=(uint8_t)e;sources[n++]=r->source;
+    }
+    return qx_dsp_record_stream(ctx,sources,n,first->length,consume_record,&run,handled);
+}
+#endif
 static int consume_stage_expert(qx_dsp_context *ctx,graph *g,routed_stage_record *record,unsigned expert_id) {
     uint64_t start=QG_CLOCK_US();
+#ifdef __hexagon__
+    if (record->source && g->batch->stage_remaining>1 && !g->stage_lease.held) {
+        int handled=0;
+        int rc=stream_stage(ctx,g,record,expert_id,&handled);
+        if (handled) {
+            g->service_us[QG_TIME_MOE]+=QG_CLOCK_US()-start;
+            return rc;
+        }
+    }
+#endif
     int rc=expert(ctx,g,expert_id,record->data,record->spec.type,record->source,record->length);
     if (rc) return rc;
     rc=stage_consumed(ctx,g,record);

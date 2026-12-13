@@ -36,6 +36,7 @@ typedef struct {
        that DMA cannot move sets failed instead of a DDR read. */
     uint64_t extended;
     int failed;
+    int in_vtcm;
 } int_panels;
 
 /* The plane-major kernel. Type 13 is the vocabulary head. */
@@ -93,6 +94,13 @@ static void int_panels_job(void *arg,unsigned index,unsigned count) {
 static void int_panels_work(int_panels *j,unsigned index,unsigned count) {
     unsigned units=j->n/j->unit_rows,begin=units*index/count,end=units*(index+1)/count,at=begin;
     if (begin==end) return;
+    if (j->in_vtcm) {
+        /* A full packed expert is already here. Single-panel calls also
+           keep L2 prefetch out of the next, still in-flight record. */
+        for (;at<end;++at) int_panels_run(j,j->encoded+at*j->unit_bytes,at,1);
+        __atomic_fetch_add(&j->streamed,end-begin,__ATOMIC_RELAXED);
+        return;
+    }
     size_t ub=j->unit_bytes,slot=j->ring_bytes/count&~(size_t)127,half_bytes=slot/2&~(size_t)127;
     /* Two halves of the slot alternate. At least four chunks give each worker some overlap.
        qx_int_fetch rounds a row-major prefetch of more than 16384 bytes up to 16384-byte lines past the chunk. */

@@ -49,7 +49,7 @@ struct qx_dsp_context {
     qx_row_cache *row_cache;
     /* Null or QX_Q5_HEAD_WINDOW session floats, 128-byte aligned, for the logits of one head window. */
     float *head_logits;
-    int stream_expert;
+    int stream_expert,staged_expert;
     /* Nonzero during qx_dsp_extended_expert: the 40-bit DSP address of QX_EXTENDED_BASE. */
     uint64_t extended;
     size_t expert_heap_peak;
@@ -80,6 +80,11 @@ static inline void qx_dsp_count_total(qx_dsp_context *ctx,unsigned kind,uint64_t
 #ifdef __cplusplus
 extern "C" {
 #endif
+/* Run ordered consumers on two alternating packed records. An unsupported
+   grant leaves handled clear and the caller can stream individual panels. */
+typedef int (*qx_record_consumer)(void *owner,unsigned index,const uint8_t *data);
+int qx_dsp_record_stream(qx_dsp_context *ctx,const uint64_t *sources,unsigned n,unsigned bytes,
+                         qx_record_consumer consume,void *owner,int *handled);
 /* Each decoder requires 32 lanes and a 128-byte aligned VTCM destination. */
 void qx_dsp_q8_narrow_tile(const uint8_t *block,uint16_t *out);
 void qx_dsp_dense_iq4_block(const uint8_t *block,uint16_t *out);

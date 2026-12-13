@@ -12,6 +12,7 @@
 #include <string.h>
 #ifdef __hexagon__
 #include "kernel.h"
+#include "qx_k_panel.h"
 #include "compact_workers.h"
 #include <qurt_memory.h>
 #pragma weak qurt_mem_cache_clean

@@ -440,7 +440,9 @@ static int run_int_panels(qx_dsp_context *ctx,int_panels *job) {
         if (rc && ctx->resource) return rc;
     }
     job->extended=ctx->extended;
-    if (ctx->locked && ctx->stream_dma && ctx->vtcm_bytes>HMX_WORKSPACE) {
+    if (ctx->staged_expert && ctx->stream_expert && job->unit_rows==QX_K_TILE_ROWS) {
+        job->in_vtcm=1;
+    } else if (ctx->locked && ctx->stream_dma && ctx->vtcm_bytes>HMX_WORKSPACE) {
         job->dma=ctx->stream_dma;
         job->ring=ctx->vtcm+HMX_WORKSPACE;
         job->ring_bytes=ctx->vtcm_bytes-HMX_WORKSPACE;
@@ -953,6 +955,51 @@ int qx_dsp_compact_expert(qx_dsp_context *ctx,unsigned m,const uint16_t *x,
     return expert_impl(ctx,m,2048,512,x,(const uint16_t *)weights,
                        (const uint16_t *)(weights+gate_bytes),
                        (const uint16_t *)(weights+gate_bytes+up_bytes),y,types);
+}
+
+static int wait_record(qx_dsp_context *ctx,qx_dma *dma) {
+    uint64_t start=qx_dsp_ticks();
+    int rc=qx_dma_wait(dma,QX_INT_DMA_TIMEOUT_US);
+    if (rc && dma->active) qx_dma_wait(dma,QX_INT_DMA_TIMEOUT_US);
+    if (ctx->counters)
+        ctx->counters->kernel[QX_KERNEL_EXPERT].dma_wait_us+=qx_dsp_ticks()-start;
+    return rc;
+}
+
+/* One descriptor serves the group. While the workers read one record
+   the owner thread has already submitted the next into the other slot.
+   Keep both slots out of all scratch and panel DMA allocations, including
+   any fallback if a row cannot be quantized. No transfer crosses a yield. */
+int qx_dsp_record_stream(qx_dsp_context *ctx,const uint64_t *sources,unsigned n,unsigned bytes,
+                         qx_record_consumer consume,void *owner,int *handled) {
+    *handled=0;
+    unsigned grant=ctx->vtcm_bytes;
+    qx_dma *dma=ctx->expert_dma;
+    if (n<2 || !bytes || (bytes&127) || !ctx->locked || !dma || !ctx->stream_dma ||
+        grant<=MAX_WORKSPACE || bytes>(grant-MAX_WORKSPACE)/2 || dma_busy(ctx) || qx_dma_open(dma)) return 0;
+    unsigned off=(grant-2*bytes)&~127u;
+    *handled=1;
+    int rc=qx_dma_start64(dma,sources[0],ctx->vtcm,grant,off,bytes);
+    if (rc) return rc;
+    ctx->vtcm_bytes=off<HMX_WORKSPACE?off:HMX_WORKSPACE;
+    ctx->expert_dma=NULL;
+    ctx->staged_expert=1;
+    for (unsigned i=0;i<n;++i) {
+        if ((rc=wait_record(ctx,dma))) break;
+        if (i+1<n) {
+            rc=qx_dma_start64(dma,sources[i+1],ctx->vtcm,grant,off+((i+1)&1)*bytes,bytes);
+            if (rc) break;
+        }
+        rc=consume(owner,i,ctx->vtcm+off+(i&1)*bytes);
+        if (rc) {
+            if (dma->active) wait_record(ctx,dma);
+            break;
+        }
+    }
+    ctx->staged_expert=0;
+    ctx->expert_dma=dma;
+    ctx->vtcm_bytes=grant;
+    return rc;
 }
 
 /* Move an extended record to the heap through the VTCM ring, one DMA transfer at a time. */
