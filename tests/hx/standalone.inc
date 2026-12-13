@@ -82,7 +82,7 @@ int qx_dma_publish(const void *data,size_t bytes) { (void)data; (void)bytes; ret
 static const uint8_t *sim_expert;
 static size_t sim_bytes,sim_read;
 static unsigned sim_transfers,sim_start_fail,sim_wait_fail;
-static unsigned sim_fail_after,sim_overlap,sim_worker_runs,sim_async_jobs;
+static unsigned sim_fail_after,sim_overlap,sim_async_jobs;
 static int sim_poison_dma;
 static qx_dma *sim_pending;
 static uint8_t *sim_dst;
@@ -130,13 +130,13 @@ static const qx_dsp_context *watch_tiles;
 static uint64_t submitted_tiles,uncovered_cycles;
 static unsigned idle_dispatches;
 #endif
-static unsigned worker_count;
+static unsigned worker_count,sim_worker_runs;
 static qx_worker_job pending;
 static void *pending_arg;
 void qx_workers_run(qx_dsp_context *ctx,qx_worker_job job,void *arg) {
     assert(!pending && job);
-#ifdef QX_SIM_EXTENDED
     ++sim_worker_runs;
+#ifdef QX_SIM_EXTENDED
     if (sim_pending) ++sim_overlap;
 #endif
     unsigned count=worker_count ? worker_count : 1;
@@ -153,9 +153,9 @@ qx_compact_workers *qx_workers_for_dense(qx_dsp_context *ctx) {
 }
 void qx_workers_start_job(qx_compact_workers *p,qx_worker_job j,void *arg) {
     assert(worker_count && !pending && j);
+    ++sim_worker_runs;
 #ifdef QX_SIM_EXTENDED
     ++sim_async_jobs;
-    ++sim_worker_runs;
     if (sim_pending) ++sim_overlap;
 #endif
 #ifdef QX_SIM_TIME_WORKERS

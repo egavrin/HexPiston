@@ -110,35 +110,89 @@ static void run(qx_dsp_context *ctx,unsigned panels,unsigned type,unsigned worke
 /* One 8192-wide input group would exhaust the full 8 MiB grant.
    Compare the graph with two explicit complete projections, including
    the last four unpadded injection channels. */
-static void check_injection(qx_dsp_context *ctx) {
+static void check_injection(qx_dsp_context *ctx,unsigned m,unsigned type) {
     enum { W=260, H=QG_X };
-    unsigned bytes=W*qx_dsp_row_bytes(30,H);
-    uint16_t *weights=memalign(128,bytes);
+    unsigned bytes=W*qx_dsp_row_bytes(type,H);
+    uint8_t *weights=memalign(128,bytes);
+    slab_row *page=memalign(128,m*sizeof(*page));
+    float *gain=malloc(H*sizeof(float));
+    float (*expected)[W]=malloc(m*sizeof(*expected));
     const float *x[LONG_ROWS];
     float *y[LONG_ROWS];
-    float (*expected)[W]=malloc(LONG_ROWS*sizeof(*expected));
-    assert(weights && expected);
-    for (unsigned i=0;i<bytes/2;++i)
-        weights[i]=(uint16_t)((sample()&1?0x8000:0)|0x3b00|sample());
-    for (unsigned j=0;j<LONG_ROWS;++j) {
-        for (unsigned c=0;c<H;++c) rows[j].norm[c]=((int)sample()-128)*0.0031f;
+    assert(weights && gain && page && expected);
+    if (type==30) {
+        for (unsigned i=0;i<bytes/2;++i)
+            ((uint16_t *)weights)[i]=(uint16_t)((sample()&1?0x8000:0)|0x3b00|sample());
+    } else {
+        uint8_t *tmp=malloc(bytes);assert(tmp);
+        uint16_t scale=qx_half_bits(0.00013f);
+        for (unsigned i=0;i<bytes;i+=34) {
+            memcpy(tmp+i,&scale,2);
+            for (unsigned k=2;k<34;++k) tmp[i+k]=sample();
+        }
+        qx_k_tile_rows(8,W,H,weights,tmp,1);
+        free(tmp);
+    }
+    for (unsigned i=0;i<H;++i) gain[i]=0.8f+sample()*0.001f;
+    for (unsigned j=0;j<m;++j) {
+        for (unsigned c=0;c<H;++c) page[j].hyper[c]=((int)sample()-128)*0.0031f;
         x[j]=rows[j].norm;y[j]=expected[j];
         memset(rows[j].down,0x59,sizeof(rows[j].down));
         rows[j].up[0]=-11;
     }
     worker_count=8;
-    for (unsigned j=0;j<LONG_ROWS;j+=256)
-        assert(qx_dsp_tiled_rows(ctx,30,256,W,H,x+j,(uint8_t *)weights,y+j,0)==1 && !pending);
+    hyper_job job={rows,m,QG_HC_NORM,gain,page};
+    graph_rows_run(ctx,m,hyper_rows,&job);
+    for (unsigned j=0;j<m;j+=256)
+        assert(qx_dsp_tiled_rows(ctx,type,m-j<256?m-j:256,W,H,x+j,weights,y+j,0)==1 && !pending);
     memset(&g,0,sizeof(g));memset(&s,0,sizeof(s));
     g.rows=rows;g.slab=&s;g.count=QG_CHUNK;
-    s.group_panels=LONG_ROWS/QG_CHUNK;s.extra_rows=rows+QG_CHUNK;
-    qg_request request={.src=NORMAL,.dst=DOWN,.rows=W,.cols=H};
-    assert(!matrix_dense_group(ctx,&g,&request,weights,bytes,30,0));
+    s.group_panels=m/QG_CHUNK;s.extra_rows=rows+QG_CHUNK;
+    qg_request request={.layer=11,.src=NORMAL,.dst=DOWN,.rows=W,.cols=H};
+    assert(!matrix_dense_group(ctx,&g,&request,weights,bytes,type,0));
     assert(s.group_done && !pending);
-    for (unsigned j=0;j<LONG_ROWS;++j)
+    for (unsigned j=0;j<m;++j)
         assert(!memcmp(expected[j],rows[j].down,sizeof(expected[j])) && rows[j].up[0]==-11);
-    free(weights);free(expected);
-    puts("PASS complete 512x8192 injection with unpadded tail");
+
+    /* Exercise the complete plan through the next bank miss. Preserve
+       every FP32 normalized value for the following four-way mix. */
+    qg_instruction plan[]={
+        {.op=QG_COMPACT_PARAM,.p={.src=QG_HC_NORM,.start=10}},
+        {.op=QG_COMPACT_MATRIX,.p=request},{.op=QG_HC_DOWN},
+        {.op=QG_COMPACT_MATRIX,.p={.layer=77,.src=DOWN,.dst=MIX_UP,.rows=H,.cols=256}}
+    };
+    g.bank[0]=(compact_bank){.data=(uint8_t *)gain,.bytes=H*4,
+        .spec={.kind=QG_BANK_PARAM,.key=10,.type={QG_HC_NORM}}};
+    g.bank[1]=(compact_bank){.data=weights,.bytes=bytes,
+        .spec={.kind=QG_BANK_MATRIX,.key=11,.type={type},.rows=W,.cols=H}};
+    g.plan=plan;g.plan_count=4;g.running=QG_SLAB_START;g.active=1;g.last=39;g.limit=QG_CONTEXT;
+    s.direct_rows=1;s.stage=SLAB_PANEL_ACTIVE;s.phase=type==30?SLAB_SUFFIX:SLAB_PREFIX;s.count=m;
+    for (unsigned i=0;i<s.group_panels;++i) s.pages[i]=page+i*QG_CHUNK;
+    job.op=QG_HC_DOWN;
+    graph_rows_run(ctx,m,hyper_rows,&job);
+    for (unsigned j=0;j<m;++j) {
+        memcpy(expected[j],rows[j].down,sizeof(*expected));
+        memcpy(rows[j].up,rows[j].norm,H*4);
+        memset(rows[j].norm,0xa9,H*4);
+        memset(rows[j].down,0x55,sizeof(*expected));
+    }
+    qg_slab_reply reply={0};
+    uint64_t tiles=ctx->tiles;
+    unsigned runs=sim_worker_runs;
+    assert(!slab_step(ctx,&g,&reply) && !pending);
+    assert(reply.step.kind==QG_NEED_BANK && reply.step.pc==3 && reply.step.value[0]==77);
+    assert(ctx->tiles-tiles==s.group_panels*9*256 && g.bank[0].used<g.bank[1].used);
+    HVX_Vector diff=Q6_V_vzero(),zero=Q6_V_vzero();
+    for (unsigned j=0;j<m;++j) {
+        assert(!memcmp(rows[j].down,expected[j],sizeof(*expected)));
+        for (unsigned k=0;k<H;k+=32)
+            diff=Q6_V_vor_VV(diff,Q6_V_vxor_VV(qx_hvx_load(rows[j].up+k),qx_hvx_load(rows[j].norm+k)));
+    }
+    assert(!memcmp(&diff,&zero,sizeof(diff)));
+    assert(sim_worker_runs-runs<s.group_panels);
+    free(weights);free(expected);free(gain);free(page);
+    printf("PASS full RMS, 260 channels and activations rows=%u type=%u jobs=%u\n",m,type,sim_worker_runs-runs);
+    fflush(stdout);
 }
 
 /* Run the compact router through publication of the first expert request.
@@ -211,7 +265,8 @@ int main(void) {
     run(&ctx,8,30,8,0);
     for (unsigned i=0;i<65536;++i) assert(ctx.vtcm[ctx.vtcm_bytes+i]==0xcd);
     ctx.vtcm_bytes=VTCM_BYTES;
-    check_injection(&ctx);
+    check_injection(&ctx,512,30);
+    check_injection(&ctx,384,QX_TYPE_Q8_0_TILED);
     run(&ctx,2,QX_TYPE_Q4_K_TILED,0,0);
     run(&ctx,2,30,4,1);
     run(&ctx,2,30,4,2);
