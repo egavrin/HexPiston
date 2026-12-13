@@ -81,6 +81,19 @@ static void projection(qx_dsp_context *ctx,unsigned base,unsigned m,unsigned n,u
         memset(actual,0xa5,4*(m*n+32));
     }
     worker_count=workers;
+    if (m>64 && m%64==0) {
+        // Compare the original 64-row schedule with one expansion for
+        // four to eight panels. Use identical quantized bytes each time.
+        hexagon_sim_clear_timer();
+        hexagon_sim_start_timer();
+        for (unsigned start=0;start<m;start+=64)
+            assert(qx_dsp_tiled_prefill(ctx,type,64,n,k,x+start*k,tiles+skew,actual+start*n)==1);
+        hexagon_sim_end_timer();
+        printf("tiled 64-row batches ");
+        hexagon_sim_show_timer(stdout);
+        assert(!memcmp(expected,actual,4*m*n));
+        memset(actual,0xa5,4*(m*n+32));
+    }
     uint64_t before=ctx->tiles;
     hexagon_sim_clear_timer();
     hexagon_sim_start_timer();
@@ -259,6 +272,12 @@ int main(void) {
     projection(&ctx,10,96,64,2048,4);
     projection(&ctx,11,129,32,512,8);
     projection(&ctx,8,256,32,2048,8);
+    projection(&ctx,11,128,256,2048,8);
+    projection(&ctx,11,256,256,2048,8);
+    projection(&ctx,11,256,256,4096,8);
+    projection(&ctx,8,256,260,8192,8);
+    projection(&ctx,30,256,260,8192,8);
+    projection(&ctx,30,256,8192,256,8);
     expert(&ctx,137,0);
     expert(&ctx,256,1);
     assert(!qx_dsp_release(&ctx));
