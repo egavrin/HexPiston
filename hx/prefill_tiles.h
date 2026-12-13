@@ -21,14 +21,6 @@ static inline void qx_prefill_q8(const uint8_t *p,HVX_Vector *out) {
     }
 }
 
-/* Convert a vector of four field values per output channel to two
-   adjacent depth pairs per channel, in HMX order. */
-static inline HVX_Vector qx_prefill_pair(qx_tile_words codes,unsigned mask,unsigned high) {
-    HVX_Vector low=(HVX_Vector)codes;
-    HVX_Vector upper=(HVX_Vector)(codes>>8);
-    HVX_Vector field=high?Q6_Vh_vshuffo_VhVh(upper,low):Q6_Vh_vshuffe_VhVh(upper,low);
-    return Q6_V_vand_VV(field,Q6_V_vsplat_R(mask*0x00010001u));
-}
 static inline HVX_Vector qx_prefill_d(const uint8_t *p) {
     HVX_Vector d=qx_int_load(p);
     return Q6_V_lo_W(Q6_W_vshuff_VVR(d,d,-2));
@@ -46,22 +38,27 @@ static inline void qx_prefill_q2(const uint8_t *tile,HVX_Vector *out) {
         HVX_Vector scale=Q6_Vsf_vmpy_VsfVsf(Q6_V_lo_W(d),qx_tile_float(s&15u));
         HVX_Vector minimum=Q6_Vsf_vmpy_VsfVsf(Q6_V_hi_W(d),qx_tile_float((s>>4)&15u));
         HVX_Vector value[4];
+        /* The half scale times a four-bit field and 0..3 fits exactly
+           in float. Multiply by zero to preserve the sign of -0. */
+        HVX_Vector twice=Q6_Vsf_vadd_VsfVsf(scale,scale);
+        HVX_Vector products[]={Q6_Vsf_vmpy_VsfVsf(scale,Q6_V_vzero()),scale,twice,Q6_Vsf_vadd_VsfVsf(twice,scale)};
 #pragma clang loop unroll(full)
         for (unsigned i=0;i<4;++i) {
-            HVX_Vector val=Q6_Vsf_vsub_VsfVsf(Q6_Vsf_vmpy_VsfVsf(scale,qx_int_splat((float)i)),minimum);
+            HVX_Vector val=Q6_Vsf_vsub_VsfVsf(products[i],minimum);
             value[i]=Q6_Vhf_vcvt_VsfVsf(val,val);
         }
         const uint8_t *p=tile+QX_Q2_K_TILE_CODES+128*(8*(g/8)+4*(g%2));
 #pragma clang loop unroll(full)
         for (unsigned v=0;v<4;++v) {
-            qx_tile_words codes=(qx_tile_words)qx_int_load(p+128*v);
-            codes>>=2*((g/2)%4);
+            HVX_Vector codes=qx_int_load(p+128*v);
+            unsigned shift=2*((g/2)%4);
 #pragma clang loop unroll(full)
             for (unsigned j=0;j<2;++j) {
-                HVX_Vector q=qx_prefill_pair(codes,3,j);
-                HVX_Vector one=Q6_V_vsplat_R(0x00010001);
-                HVX_VectorPred low=Q6_Q_vcmp_eq_VhVh(Q6_V_vand_VV(q,one),one);
-                HVX_VectorPred high=Q6_Q_vcmp_gt_VhVh(q,one);
+                /* Expand each word [a,b,c,d] to [a,a,b,b] or [c,c,d,d].
+                   Both byte predicates for a half now select the same code. */
+                HVX_Vector q=Q6_V_vdelta_VV(codes,Q6_V_vsplat_R(j?0x00010302:0x02030100));
+                HVX_VectorPred low=Q6_Q_vand_VR(q,0x01010101u<<shift);
+                HVX_VectorPred high=Q6_Q_vand_VR(q,0x02020202u<<shift);
                 HVX_Vector a=Q6_V_vmux_QVV(low,value[1],value[0]),b=Q6_V_vmux_QVV(low,value[3],value[2]);
                 out[8*g+2*v+j]=Q6_V_vmux_QVV(high,b,a);
             }
@@ -70,6 +67,11 @@ static inline void qx_prefill_q2(const uint8_t *tile,HVX_Vector *out) {
 }
 
 static inline void qx_prefill_q3(const uint8_t *tile,const uint8_t *d_values,HVX_Vector *out) {
+    /* vlut16 uses the low half of consecutive words for indices 0..7.
+       Multiply the exact half codes -4..3 by the signed integer scale
+       before d. This preserves signed zero and the final rounding. */
+    static const uint16_t palette[64] __attribute__((aligned(128)))={
+        0xc400,0,0xc200,0,0xc000,0,0xbc00,0,0x0000,0,0x3c00,0,0x4000,0,0x4200,0 };
     /* The scale header is followed by the tiles, even for one block. */
     HVX_Vector d=qx_prefill_d(d_values);
     qx_tile_words hi=(qx_tile_words)qx_int_load(tile+256);
@@ -85,14 +87,14 @@ static inline void qx_prefill_q3(const uint8_t *tile,const uint8_t *d_values,HVX
 #pragma clang loop unroll(full)
         for (unsigned v=0;v<4;++v) {
             qx_tile_words a=(qx_tile_words)qx_int_load(low+128*v);
-            qx_tile_words b=(qx_tile_words)qx_int_load(high+128*v);
-            qx_tile_words codes=((a>>(2*((g/2)%4)))&0x03030303u) | (((b>>(g/2))&0x01010101u)<<2);
-            /* Both signed factors and their product (magnitude <=128)
-               are exact in half. Preserve the sign of a zero product. */
+            HVX_Vector b=qx_int_load(high+128*v);
+            HVX_Vector low_bits=(HVX_Vector)((a>>(2*((g/2)%4)))&0x03030303u);
+            HVX_Vector codes=Q6_V_vandor_VQR(low_bits,Q6_Q_vand_VR(b,0x01010101u<<(g/2)),0x04040404);
+            HVX_VectorPair half=Q6_Wh_vlut16_VbVhI(codes,qx_int_load(palette),0);
+            HVX_VectorPair fields=Q6_Wh_vshuffoe_VhVh(Q6_V_hi_W(half),Q6_V_lo_W(half));
 #pragma clang loop unroll(full)
             for (unsigned j=0;j<2;++j) {
-                HVX_Vector q=qx_prefill_pair(codes,7,j);
-                q=Q6_Vhf_vcvt_Vh(Q6_Vh_vsub_VhVh(q,Q6_V_vsplat_R(0x00040004)));
+                HVX_Vector q=j?Q6_V_hi_W(fields):Q6_V_lo_W(fields);
                 out[8*g+2*v+j]=Q6_Vhf_vmpy_VhfVhf(d,Q6_Vhf_vmpy_VhfVhf(q,scale));
             }
         }
