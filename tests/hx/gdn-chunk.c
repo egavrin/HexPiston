@@ -51,23 +51,31 @@ static void check_factors(void) {
 }
 /* Feed two nonadjacent row allocations into the production scheduler.
    Save the serial result before reusing each input for the next panel. */
-static void check_group(qx_dsp_context *ctx) {
+static void check_group(qx_dsp_context *ctx,unsigned grant) {
     enum { PANELS=8, COUNT=PANELS*QG_CHUNK };
     static token_row extra[COUNT-QG_CHUNK];
     static float expected[COUNT][4096];
     static prefill_slab slab;
     static graph g;
     const unsigned base=267;
+    int matrix=grant==VTCM_BYTES;
+    ctx->vtcm_bytes=grant;
+    uint64_t tiles=ctx->tiles;
     resident_state=seed_state;
     g.rows=resident_rows; g.pos=base; g.delta[0]=&resident_state;
     g.count=QG_CHUNK; g.slab=&slab; g.running=QG_SLAB_START;
     slab.phase=SLAB_PREFIX; slab.extra_rows=extra; slab.group_panels=PANELS;
     slab.gdn_scratch=&scratch;
+    slab.gdn_hmx_chunks=0;
     for (unsigned p=0;p<PANELS;++p) {
         token_row *panel=slab_group_rows(&g,p);
         for (unsigned j=0;j<QG_CHUNK;++j) {
             for (unsigned i=0;i<12288;++i) panel[j].qkv[i]=sample(1.7f);
             for (unsigned h=0;h<64;++h) panel[j].ba[h]=sample(13);
+            if (matrix && p) for (unsigned h=0;h<32;h+=4) {
+                panel[j].ba[32+h]=-120;
+                panel[j].ba[33+h]=120;
+            }
         }
         memcpy(serial,panel,QG_CHUNK*sizeof(*panel));
         /* A single step always takes a fresh dot product. This oracle
@@ -78,15 +86,32 @@ static void check_group(qx_dsp_context *ctx) {
         }
     }
     unsigned at=QX_GDN_HMX_WORKSPACE,stop=at+2*QX_WORKER_MAX*sizeof(seed_state.memory[0]);
+    if (matrix) { at=16384; stop=grant-1; }
     ctx->vtcm[at-1]=ctx->vtcm[stop]=0xab;
     sim_worker_runs=0;
     unsigned long long start=hexagon_sim_read_pcycles();
     assert(!gdn_group(ctx,&g,0,w));
     printf("GDN panels=%u launches=%u pcycles=%llu\n",PANELS,sim_worker_runs,hexagon_sim_read_pcycles()-start);
+    assert(ctx->vtcm[at-1]==0xab && ctx->vtcm[stop]==0xab && !pending);
+    if (matrix) {
+        assert(slab.gdn_hmx_chunks==PANELS/2 && ctx->tiles-tiles==PANELS*6304);
+        assert(!memcmp(resident_state.conv,seed_state.conv,sizeof(seed_state.conv)));
+        double max_row=0,max_head=0;
+        for (unsigned j=0;j<COUNT;++j) {
+            token_row *r=slab_group_rows(&g,j/QG_CHUNK)+j%QG_CHUNK;
+            max_row=fmax(max_row,error(r->core,expected[j],4096));
+        }
+        for (unsigned h=0;h<32;++h)
+            max_head=fmax(max_head,error(resident_state.memory[h][0],seed_state.memory[h][0],128*128));
+        printf("HMX group max_output_rel_l2=%.9g max_state_rel_l2=%.9g\n",max_row,max_head);
+        assert(max_row<1e-4 && max_head<1e-4);
+        return;
+    }
+    assert(ctx->tiles==tiles);
     assert(!slab.gdn_hmx_chunks && !memcmp(&resident_state,&seed_state,sizeof(seed_state)));
     for (unsigned j=0;j<COUNT;++j)
         assert(!memcmp(slab_group_rows(&g,j/QG_CHUNK)[j%QG_CHUNK].core,expected[j],sizeof(expected[j])));
-    assert(sim_worker_runs==1 && ctx->vtcm[at-1]==0xab && ctx->vtcm[stop]==0xab && !pending);
+    assert(sim_worker_runs==1);
 }
 
 int main(void) {
@@ -176,7 +201,9 @@ int main(void) {
         max_head=fmax(max_head,error(final_state.memory[h][0],seed_state.memory[h][0],128*128));
     printf("two_chunks max_output_rel_l2=%.8g max_state_rel_l2=%.8g\n",max_row,max_head);
     assert(max_row<1e-4 && max_head<1e-4 && !pending);
-    check_group(&ctx);
+    check_group(&ctx,4u<<20);
+    assert(actual==VTCM_BYTES);
+    check_group(&ctx,actual);
     assert(!qx_dsp_release(&ctx));
     puts("PASS GDN recurrent state, causal convolution and all 128 rows");
     return 0;
