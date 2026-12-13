@@ -92,7 +92,12 @@ int qx_dsp_tiled_mix(qx_dsp_context *ctx,unsigned type,unsigned m,const float *c
                      const uint8_t *weights,const float *const *norm,float *const *mixed);
 /* One to QX_GRAPH_MAX_ROWS disjoint 2048-element accumulators. A return
    of zero leaves all results untouched for a smaller batch or fallback. */
-typedef struct { const uint16_t *input; float *result; float scale; } qx_expert_row;
+typedef struct {
+    const uint16_t *input;
+    float *result;
+    float scale;
+    uint16_t *partial; /* Optional aligned HMX row for a later ordered sum. */
+} qx_expert_row;
 int qx_dsp_accumulate_expert(qx_dsp_context *ctx,unsigned m,const qx_expert_row *rows,
                              const uint8_t *weights,const uint32_t types[3]);
 /* Native compact rows use GGUF type IDs. Matmul expands at most 32 rows at a time. */

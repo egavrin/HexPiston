@@ -303,6 +303,14 @@ static void finish_prefill_rows(void *arg,unsigned index,unsigned workers) {
         if (o->expert) {
             const qx_expert_row *a=o->expert+r;
             int odd=r+1<o->m;
+            if (a->partial) {
+                for (unsigned j=0;j<o->columns;j+=2) {
+                    HVX_VectorPair v=Q6_W_vdeal_VVR(o->tiles[(j+1)*o->pitch+i],o->tiles[j*o->pitch+i],-2);
+                    ((HVX_Vector *)(a[0].partial+o->col))[j/2]=Q6_V_lo_W(v);
+                    if (odd) ((HVX_Vector *)(a[1].partial+o->col))[j/2]=Q6_V_hi_W(v);
+                }
+                continue;
+            }
             HVX_Vector sa=qx_hvx_float(a[0].scale);
             HVX_Vector sb=odd?qx_hvx_float(a[1].scale):Q6_V_vzero();
             if (odd && !(((uintptr_t)a[0].result|(uintptr_t)a[1].result)&127)) {
@@ -497,6 +505,7 @@ static int project_tiled(qx_dsp_context *ctx,unsigned type,unsigned m,unsigned n
     unsigned extra=(norm || (expert && stage==PREFILL_DOWN))?panels*TILE:0;
     unsigned batch=(ctx->vtcm_bytes-offset-panels*stripe_bytes-reserve)/(2*(stripe_bytes+extra));
     if (norm) batch&=~3u;
+    if (expert && expert->partial && stage==PREFILL_DOWN) batch&=~1u;
     if (!batch) return 0;
     prefill_job *down=expert?rows->down:NULL;
     /* A prewarmed down stripe has already been sized to the two banks
@@ -641,7 +650,9 @@ int qx_dsp_accumulate_expert(qx_dsp_context *ctx,unsigned m,const qx_expert_row 
                              const uint8_t *weights,const uint32_t types[3]) {
     if (!ctx || !rows || !weights || !types || !m || m>QX_GRAPH_MAX_ROWS ||
         types[0]!=types[1] || !qx_k_tile_base(types[0]) || !qx_k_tile_base(types[2])) return 0;
-    for (unsigned i=0;i<m;++i) if (!rows[i].input || !rows[i].result) return 0;
+    for (unsigned i=0;i<m;++i)
+        if (!rows[i].input || !rows[i].result || !!rows[i].partial!=!!rows[0].partial ||
+            ((uintptr_t)rows[i].partial&127)) return 0;
     const uint8_t *down=weights+2*EXPERT_F*qx_dsp_row_bytes(types[0],EXPERT_H);
     prefill_job lead={.src=down,.base=qx_k_tile_base(types[2]),.k=EXPERT_F,.panels=PREFILL_STRIPES,
                       .last_lanes=WIDTH,.panel_bytes=WIDTH*qx_dsp_row_bytes(types[2],EXPERT_F)};

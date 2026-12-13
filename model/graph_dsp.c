@@ -108,6 +108,7 @@ typedef struct {
 #endif
     qx_expert_dma_counts dma;
     token_row *extra_rows;
+    unsigned partial_rows; /* Token capacity in extra_rows during reduction, followed by wide. */
     void *gdn_scratch;
     unsigned head_next_pc;
     qx_activation_panel head_panel;

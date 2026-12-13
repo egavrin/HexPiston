@@ -1,6 +1,13 @@
 _Static_assert(QG_SLAB_MAX<=UINT16_MAX,"slab count overflow");
 static slab_row *slab_at(prefill_slab *s,unsigned row) { return s->pages[row/QG_CHUNK]+row%QG_CHUNK; }
 
+enum { PARTIAL_WORDS=(QG_TOP+1)*QG_H, PARTIAL_BYTES=PARTIAL_WORDS*sizeof(uint16_t) };
+static uint16_t *slab_partials(prefill_slab *s,unsigned i) {
+    if (!s->partial_rows) return NULL;
+    if (i<s->partial_rows) return (uint16_t *)s->extra_rows+i*PARTIAL_WORDS;
+    return s->wide+(i-s->partial_rows)*PARTIAL_WORDS;
+}
+
 static int slab_open(graph *g,const qg_request *p,uint64_t *allocated) {
     if ((g->mtp && (g->mtp->verifying || g->mtp->marked)) || g->active || g->slab || g->first || g->last!=39 || p->start!=g->pos ||
         !p->rows || p->rows>QG_SLAB_MAX || p->rows>g->limit-g->pos) return -1;
@@ -45,13 +52,29 @@ static int slab_open(graph *g,const qg_request *p,uint64_t *allocated) {
 #endif
         s->bytes+=bytes;
         s->group_capacity=n;
+#ifdef __hexagon__
+        s->partial_rows=bytes/PARTIAL_BYTES;
+#endif
         break;
     }
     if (s->group_capacity) {
         /* QKV has the largest combined input and output. The expert
            phase reuses this buffer after the last panel is routed. */
         unsigned size=s->group_capacity*QG_CHUNK*(2*QG_H+sizeof(((token_row *)0)->qkv));
+#ifdef __hexagon__
+        /* After routing, both dense buffers are idle. Extend just the
+           shortfall for nine HMX output rows per token on a full slab. */
+        unsigned tail=s->count>s->partial_rows?s->count-s->partial_rows:0;
+        unsigned need=tail*PARTIAL_BYTES;
+        if (need>size && s->group_capacity==QX_GRAPH_MAX_ROWS/QG_CHUNK) {
+            s->wide=memalign(128,need);
+            if (s->wide) size=need;
+        }
+        if (!s->wide) s->wide=memalign(128,size);
+        if (tail && (!s->wide || size<need)) s->partial_rows=0;
+#else
         s->wide=malloc(size);
+#endif
         if (s->wide) s->wide_bytes=size;
     }
 #endif
@@ -173,13 +196,48 @@ static void slab_save_job(void *arg,unsigned index,unsigned workers) {
         const token_row *src=j->rows+i;
         if (!j->slab->direct_rows) graph_copy(r->hyper,src->hyper,sizeof(r->hyper));
         qx_half_rows(src->mixed,QG_H,r->input);
-        memset(r->result,0,sizeof(r->result));
+        if (!j->slab->partial_rows) memset(r->result,0,sizeof(r->result));
     }
 }
+#ifdef __HVX__
+/* The down projection already rounds to FP16. Visit the nine rows
+   in expert order, then apply the FP32 sum to all four residuals. */
+static void inject_partials(slab_row *r,const uint16_t *values) {
+    const HVX_Vector *in=(const HVX_Vector *)values;
+    HVX_Vector *out=(HVX_Vector *)r->hyper;
+    HVX_Vector scales[QG_TOP+1],gates[4];
+    for (unsigned i=0;i<QG_TOP;++i) scales[i]=qx_hvx_float(r->route[i]);
+    scales[QG_TOP]=qx_hvx_float(r->shared);
+    for (unsigned i=0;i<4;++i) gates[i]=qx_hvx_float(r->inject[i]);
+    for (unsigned c=0;c<QG_H/64;c+=4) {
+        HVX_Vector lo[4],hi[4];
+        for (unsigned j=0;j<4;++j) lo[j]=hi[j]=Q6_V_vzero();
+        for (unsigned k=0;k<=QG_TOP;++k) {
+            HVX_Vector w=scales[k];
+            for (unsigned j=0;j<4;++j) {
+                HVX_VectorPair x=Q6_Wsf_vcvt_Vhf(in[QG_H/64*k+c+j]);
+                lo[j]=Q6_Vsf_vadd_VsfVsf(lo[j],Q6_Vsf_vmpy_VsfVsf(w,Q6_V_lo_W(x)));
+                hi[j]=Q6_Vsf_vadd_VsfVsf(hi[j],Q6_Vsf_vmpy_VsfVsf(w,Q6_V_hi_W(x)));
+            }
+        }
+        for (unsigned j=0;j<4;++j) {
+            HVX_VectorPair v=Q6_W_vshuff_VVR(hi[j],lo[j],-4);
+            for (unsigned i=0;i<4;++i) {
+                unsigned t=QG_H/32*i+2*(c+j);
+                out[t]=Q6_Vsf_vadd_VsfVsf(out[t],Q6_Vsf_vmpy_VsfVsf(gates[i],Q6_V_lo_W(v)));
+                out[t+1]=Q6_Vsf_vadd_VsfVsf(out[t+1],Q6_Vsf_vmpy_VsfVsf(gates[i],Q6_V_hi_W(v)));
+            }
+        }
+    }
+}
+#endif
 static void slab_advance_job(void *arg,unsigned index,unsigned workers) {
     prefill_slab *s=arg;
     for (unsigned i=index;i<s->count;i+=workers) {
         slab_row *r=slab_at(s,i);
+#ifdef __HVX__
+        if (s->partial_rows) { inject_partials(r,slab_partials(s,i)); continue; }
+#endif
         inject(r->hyper,r->inject,r->result);
     }
 }
@@ -248,14 +306,25 @@ static int slab_groups(prefill_slab *s,void *output) {
             }
         }
         slab_row *r=slab_at(s,row);
+        uint16_t *out=slab_partials(s,row);
+        /* The router gives score order. The original FP32 scatter
+           visits routed IDs in ascending order and the shared row last. */
+        if (out) for (unsigned k=1;k<QG_TOP;++k) {
+            unsigned id=r->expert[k],j=k;
+            float scale=r->route[k];
+            while (j && r->expert[j-1]>id) {
+                r->expert[j]=r->expert[j-1];r->route[j]=r->route[j-1];--j;
+            }
+            r->expert[j]=id;r->route[j]=scale;
+        }
         /* Capture each row while its metadata is hot. The consumer now
            walks consecutive descriptors for both routed and shared work. */
         for (unsigned k=0;k<QG_TOP;++k) {
             unsigned e=r->expert[k];
-            s->members[next[e]++]=(qx_expert_row){r->input,r->result,r->route[k]};
+            s->members[next[e]++]=(qx_expert_row){r->input,r->result,r->route[k],out?out+k*QG_H:NULL};
             s->last[e]=row;
         }
-        s->members[s->starts[QG_EXPERTS]+row]=(qx_expert_row){r->input,r->result,r->shared};
+        s->members[s->starts[QG_EXPERTS]+row]=(qx_expert_row){r->input,r->result,r->shared,out?out+QG_TOP*QG_H:NULL};
     }
     s->counts[QG_EXPERTS]=s->count;
     if (output) memcpy(output,s->counts,sizeof(s->counts));
@@ -301,6 +370,22 @@ static void slab_expert_rows(void *arg,unsigned index,unsigned workers) {
         else hyper_inject(r->result,r->scale,job->output+i*QG_H,QG_H);
     }
 }
+/* A smaller VTCM grant or a plain record may require wide as
+   working memory again. Fold only the completed prefix before reuse. */
+static void flush_partials(prefill_slab *s,unsigned end) {
+    for (unsigned i=0;i<s->count;++i) memset(slab_at(s,i)->result,0,QG_H*sizeof(float));
+    for (unsigned i=0;i<end;++i) {
+        const qx_expert_row *r=s->members+i;
+        for (unsigned j=0;j<QG_H;++j) {
+            __fp16 h;
+            memcpy(&h,r->partial+j,sizeof(h));
+            s->output[j]=h;
+        }
+        hyper_inject(r->result,r->scale,s->output,QG_H);
+    }
+    for (unsigned i=end;i<s->count*(QG_TOP+1);++i) s->members[i].partial=NULL;
+    s->partial_rows=0;
+}
 static int slab_apply_expert(qx_dsp_context *ctx,graph *g,unsigned e,const uint8_t *weights,
                              const uint32_t types[3],unsigned limit,const routed_stage_record *staged) {
     prefill_slab *s=g->slab;
@@ -332,6 +417,7 @@ static int slab_apply_expert(qx_dsp_context *ctx,graph *g,unsigned e,const uint8
         }
 #endif
         if (!direct) {
+            if (s->partial_rows) flush_partials(s,s->starts[e]+offset);
             slab_expert_io job={rows,n,input,output};
             QX_PROFILE_START(ctx,copy);
             graph_rows_run(ctx,n,slab_expert_rows,&job);
