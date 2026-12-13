@@ -1,6 +1,7 @@
 /* Execute a resident projection through its DFlash capture and the next
    missing bank. Compare with an independent, fully materialized mixer. */
 #define QX_SIM_HMX
+#define QX_SIM_TABLE_PAGES
 #define QX_SIM_TIME_WORKERS
 #define QG_CLOCK_US() UINT64_C(0)
 #include "standalone.inc"
@@ -111,6 +112,8 @@ int main(void) {
     qx_dsp_context ctx={0};
     int enabled=0;
     assert(!qx_dsp_dense64_workspace(&ctx,256,&enabled) && enabled);
+    assert(large_pages==1 && wide_grants==1);
+    qx_dsp_begin(&ctx);
     run(&ctx,2,30,8,0);
     run(&ctx,4,QX_TYPE_Q4_K_TILED,4,0);
     run(&ctx,8,30,8,0);
@@ -118,6 +121,13 @@ int main(void) {
     run(&ctx,2,30,4,1);
     run(&ctx,2,30,4,2);
     run(&ctx,2,30,4,3);
+    assert(!qx_dsp_release(&ctx));
+    /* A device unable to provide the required page must preserve the
+       normal grant. The original mixer still supports this mapping. */
+    reject_pages=1;
+    assert(!qx_dsp_dense64_workspace(&ctx,256,&enabled) && enabled);
+    assert(large_pages==2 && wide_grants==1 && ctx.vtcm_bytes==VTCM_BYTES);
+    run(&ctx,2,30,8,0);
     assert(!qx_dsp_release(&ctx));
     puts("PASS direct HMX mixer, all taps, live intermediate and short workspace");
     return 0;

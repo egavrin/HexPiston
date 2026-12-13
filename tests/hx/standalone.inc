@@ -22,12 +22,32 @@ int compute_resource_attr_set_vtcm_param(compute_res_attr_t *attr,unsigned size,
     (void)single; memcpy(attr,&size,sizeof(size)); return 0;
 }
 int compute_resource_attr_set_hmx_param(compute_res_attr_t *attr,unsigned char enable) { (void)attr; (void)enable; return 0; }
+#ifdef QX_SIM_TABLE_PAGES
+static unsigned large_pages,wide_grants,reject_pages;
+int compute_resource_attr_set_vtcm_param_v2(compute_res_attr_t *attr,unsigned size,unsigned page,unsigned minimum) {
+    assert(size==VTCM_BYTES && page==(256u<<10) && !minimum);
+    ++large_pages;
+    if (reject_pages) return AEE_EUNSUPPORTED;
+    memcpy(attr,&size,sizeof(size));
+    return 0;
+}
+int compute_resource_attr_get_vtcm_ptr_v2(compute_res_attr_t *attr,void **ptr,unsigned *bytes) {
+    memcpy(bytes,attr,sizeof(*bytes));
+    assert(*bytes==VTCM_BYTES && !reject_pages);
+    *ptr=vtcm; ++wide_grants;
+    return 0;
+}
+#endif
 void *compute_resource_attr_get_vtcm_ptr(compute_res_attr_t *attr) { (void)attr; return vtcm; }
 int compute_resource_query_VTCM(unsigned app,unsigned *total,compute_res_vtcm_page_t *total_layout,
                                 unsigned *avail,compute_res_vtcm_page_t *avail_layout) {
     (void)app; (void)total_layout; (void)avail_layout;
     *total=VTCM_BYTES;
     *avail=held?0:available;
+#ifdef QX_SIM_TABLE_PAGES
+    *avail_layout=(compute_res_vtcm_page_t){.block_size=available,.page_list_len=1,
+                    .page_list={{.page_size=1048576,.num_pages=8}}};
+#endif
     return 0;
 }
 unsigned compute_resource_acquire(compute_res_attr_t *attr,unsigned timeout) {
