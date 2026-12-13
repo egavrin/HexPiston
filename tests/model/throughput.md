@@ -6,7 +6,19 @@ The goals are 30 committed decode tokens/s and 500 prompt tokens/s. **Both remai
 
 Each [run](results/oppo-prefill.csv) used the same CPH2765, v5 Q3_K pack, tokenizer and 2,040 MiB expert cache. The first prediction counts toward prefill. Time includes host reads, DSP work and the output head. It excludes process and model startup. Each process started fresh. Android reported thermal status 0 before and after each run. File cache and temperature varied.
 
-### Prefill on 3,340 tokens
+### Current prefill
+
+The runs below use `862da19` with 33 predictions and no draft. Prefill processes all 40 layers. On the long prompt, the patch uses the same eight routed experts per token and layer (1,068,800 assignments). The version with the previous recurrence, `ca389dc`, ran at 257.57 tokens/s between the two long runs.
+
+| Prompt tokens | Prefill, s | Prompt tokens/s |
+|---:|---:|---:|
+| 77 | 2.085 | 36.93 |
+| 1,224 | 5.926 | 206.56 |
+| 3,340 | 12.038 / 11.788 | 277.46 / 283.34 |
+
+The target is 6.680 s for 3,340 tokens. A separate instrumented run took 12.344 s, with 3.93 s in the experts and router, 2.59 s in dense projections, 1.38 s in Gated DeltaNet and 1.27 s in sparse attention. These phases are timed within the DSP. Host reads run concurrently.
+
+### Earlier prefill results on 3,340 tokens
 
 The table uses the target alone and 33 predictions. Every input ID, output ID and output byte matched `5594f3a`. That control is an earlier build from this branch.
 
@@ -42,7 +54,13 @@ The same 129 predictions included 128 timed decode steps. All runs reproduced th
 
 DFlash2 delivered 1.80–1.83× on this input. With the calibration switches removed, `2144108` and `48b41da` reproduced all 129 predictions at 14.39 and 14.46 tokens/s respectively. Both candidate runs accepted 98 of 102 proposals and emitted 4.27 tokens per round. Target verification took 279–284 ms per round and drafting took 12–13 ms. At this acceptance rate 30 tokens/s would require 142 ms total per round.
 
+At `862da19`, the same input generated a different continuation. The target alone took 15.386 s for 128 timed steps (8.32 tokens/s). The draft took 9.716 s (13.17 tokens/s), accepted 88 of 91 proposals in 40 rounds and reproduced all 129 IDs and output bytes. It also reproduced all 33 predictions at each of the three input lengths.
+
 ### Output quality
+
+The 8 MiB GDN path computes 32 rows at a time. It splits each matrix operand into two FP16 terms, corrects HMX rounding using the retained accumulator and solves the causal recurrence in FP32. The smaller 4 MiB path still runs the original FP32 recurrence. Changing the reduction order changes model outputs. Against `5594f3a` the first different predictions on 77, 1,224 and 3,340 tokens occur at positions 5, 9 and 3. With the longest input `862da19` continues the README with a tokenizer heading instead of following the summary instruction.
+
+On 32 fixed 128-token prompts, both `ca389dc` and `862da19` matched the CPU's first choice in 30 cases and ranked it in the top five in all 32. Across the complete vocabulary mean KL divergence from the CPU changed from 0.0366 to 0.0399 nats and mean total variation from 0.0706 to 0.0683. Mean negative log likelihood for the 16 natural next tokens went from 2.268 to 2.284 nats. The cohort uses 16 survey-prefixed tasks and 16 windows from the original README and DSP source. This small diagnostic cannot establish equal model quality.
 
 The two `master` rows in the CSV use `8738cd4`, the same phone, weights, cache, tokenizer and input IDs. That build took 129.728 s on 77 tokens and 1,761.111 s on 1,224. Its predictions first differ from `5594f3a` at positions 9 and 1 respectively. On 3,340 tokens the branch reference differs from `cfa49da` and starts with a benchmark heading despite a request for a summary. Agreement within the branch does not establish original-model quality. The [earlier 51 device records](https://github.com/egavrin/HexPiston/blob/81d6a78d051af994efb41e15c6cba9ada7f40e16/tests/model/results/oppo-v81.json) include Q8 and Q4_K draft comparisons.
 
@@ -140,7 +158,7 @@ for name in expert-stream int-stream prefill-tiles prefill-projection prefill-ch
 done
 ```
 
-`gdn-chunk` compares every recurrent state and output channel across disjoint panels. `gdn-verify` checks a partial commit in the last six context slots. `expert-stream` compares ordered results against the materialized path under both 4 and 8 MiB grants and checks DMA failure ownership. The tests use simulated transfers. Only the phone runs measure end-to-end latency.
+`gdn-chunk` checks disjoint panels, every output row and all recurrent heads. Its eight-panel test matched the serial state and outputs byte for byte at 4 MiB. At 8 MiB the largest relative L2 errors were 4.93e-07 per output and 2.73e-05 per state head. The convolution ring matched exactly. `gdn-verify` checks a partial commit in the last six context slots. `expert-stream` compares ordered results against the materialized path under both 4 and 8 MiB grants and checks DMA failure ownership. The tests use simulated transfers. Only the phone runs measure end-to-end latency.
 
 For an independent check of the draft parameters, selector, causal attention and real five-layer projections, run `CC=clang CXX=clang++ PYTHON=python3 bash tests/dflash/checkpoint.sh /path/to/model.safetensors` with NumPy, PyTorch and the original RadixArk source. Run `bash tests/dflash/verify.sh` for prefix, rollback, EOS, clipping and CLI coverage.
 
