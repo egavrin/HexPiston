@@ -520,7 +520,7 @@ static void remember_token(graph *g,unsigned token,const uint8_t *raw) {
 }
 /* One-based links leave zero as the empty value in a fresh graph. The
    index only speeds up lookup. Cache contents still follow FIFO order. */
-_Static_assert(QG_PLE_CACHE && !(QG_PLE_CACHE&(QG_PLE_CACHE-1)) &&
+_Static_assert(QG_PLE_CACHE>0 && !(QG_PLE_CACHE&(QG_PLE_CACHE-1)) &&
                QG_PLE_CACHE<=UINT16_MAX,"PLE index needs a power of two and 16-bit links");
 static unsigned ple_hash(uint32_t id) {
     return (id*UINT32_C(2654435761))>>(32-__builtin_ctz(2*QG_PLE_CACHE));
