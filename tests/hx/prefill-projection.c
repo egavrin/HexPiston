@@ -23,8 +23,14 @@ static void projection(qx_dsp_context *ctx,unsigned base,unsigned m,unsigned n,u
     uint16_t *x=memalign(128,2*m*k),*w=memalign(128,2*n*k);
     float *expected=memalign(128,4*m*n),*actual=memalign(128,4*(m*n+32));
     assert(gguf && tiles && x && w && expected && actual);
-    unsigned block=base==8 ? 34 : qx_k_block_bytes(base);
+    unsigned block=base==30 ? 2 : base==8 ? 34 : qx_k_block_bytes(base);
     for (size_t b=0;b<bytes;b+=block) {
+        if (base==30) {
+            uint16_t bf=(uint16_t)(0x3980+(random_byte()<<2));
+            if (random_byte()&1) bf|=0x8000;
+            memcpy(gguf+b,&bf,2);
+            continue;
+        }
         for (unsigned i=0;i<block;++i) gguf[b+i]=random_byte();
         unsigned offset=base==10?80:base==11?108:0;
         write_half(gguf+b+offset,((int)random_byte()-128)*0.000003f);
@@ -32,20 +38,35 @@ static void projection(qx_dsp_context *ctx,unsigned base,unsigned m,unsigned n,u
     }
     for (unsigned i=0;i<m*k;++i) write_half(x+i,((int)random_byte()-127)*0.003f);
     unsigned skew=(m&1);
-    qx_k_tile_rows(base,n,k,tiles+skew,gguf,1);
+    if (base==30) memcpy(tiles+skew,gguf,bytes);
+    else qx_k_tile_rows(base,n,k,tiles+skew,gguf,1);
     memset(gguf,0,bytes);
     memset(actual,0xa5,4*(m*n+32));
     printf("projection type=%u m=%u n=%u k=%u workers=%u\n",base,m,n,k,workers);
     hexagon_sim_clear_timer();
     hexagon_sim_start_timer();
-    qx_k_tile_rows(base,n,k,tiles+skew,gguf,0);
+    if (base==30) memcpy(gguf,tiles+skew,bytes);
+    else qx_k_tile_rows(base,n,k,tiles+skew,gguf,0);
     qx_compact_decode_rows(base,gguf,n,k,w);
     assert(!qx_dsp_matmul(ctx,m,n,k,x,w,expected));
     hexagon_sim_end_timer();
     printf("row decode + FP16 projection ");
     hexagon_sim_show_timer(stdout);
 
-    unsigned type=qx_k_tile_type(base);
+    unsigned type=base==30?30:qx_k_tile_type(base);
+    if (base==30 && m%32==0) {
+        // Use the public production path once per 32-row activation panel.
+        // All outputs must still match the independent unpacked oracle.
+        hexagon_sim_clear_timer();
+        hexagon_sim_start_timer();
+        for (unsigned j=0;j<m;j+=32)
+            assert(!qx_dsp_compact_matmul(ctx,type,32,n,k,x+j*k,tiles+skew,actual+j*n));
+        hexagon_sim_end_timer();
+        printf("compact 32-row panels ");
+        hexagon_sim_show_timer(stdout);
+        assert(!memcmp(expected,actual,4*m*n));
+        memset(actual,0xa5,4*(m*n+32));
+    }
     worker_count=workers;
     uint64_t before=ctx->tiles;
     hexagon_sim_clear_timer();
@@ -203,6 +224,11 @@ int main(void) {
     qx_dsp_context ctx={0};
     int enabled;
     assert(!qx_dsp_dense64_workspace(&ctx,2048,&enabled) && enabled && ctx.vtcm==vtcm);
+    projection(&ctx,30,64,260,8192,8);
+    projection(&ctx,30,64,8192,256,8);
+    projection(&ctx,30,32,512,2048,4);
+    projection(&ctx,30,31,96,512,4);
+    for (unsigned n=33;n<64;++n) projection(&ctx,30,7,n,256,0);
     const unsigned types[]={10,11,12,8};
     for (unsigned i=0;i<4;++i) {
         unsigned base=types[i];

@@ -14,11 +14,21 @@
 #endif
 
 static constexpr unsigned max_k=8192, rows=32;
-alignas(128) static uint8_t packed[rows*max_k*34/32+128];
+alignas(128) static uint8_t packed[rows*max_k*2+128];
 alignas(128) static uint16_t expected[rows*max_k];
 
 #if !defined(__HVX__)
 static void golden(unsigned type,unsigned k) {
+    if (type==30) {
+        // At k>=2048 this enumerates every BF16 encoding in a permuted
+        // order. Include overflow, signed zero, NaNs and ties near 2^-25.
+        for (unsigned r=0;r<rows;++r) for (unsigned i=0;i<k;++i) {
+            uint16_t b=uint16_t((r*k+i)*40503u+17);
+            memcpy(packed+2*(r*k+i),&b,2);
+            expected[(i/2)*64+2*r+i%2]=qz_f2h(qz_float_of(uint32_t(b)<<16));
+        }
+        return;
+    }
     static uint8_t gguf[sizeof(packed)];
     static float w[max_k];
     static uint32_t random=34;
@@ -69,9 +79,9 @@ int main(int argc,char **argv) {
 #endif
     if (!file) return 2;
     unsigned failures=0;
-    const unsigned types[]={8,10,11,12}, widths[]={256,512,2048,8192};
+    const unsigned types[]={8,10,11,12,30}, widths[]={256,512,2048,8192};
     for (unsigned type:types) for (unsigned k:widths) {
-        size_t bytes=type==8 ? rows*(k/32)*34 : rows*(k/256)*qx_k_block_bytes(type);
+        size_t bytes=type==30 ? rows*k*2 : type==8 ? rows*(k/32)*34 : rows*(k/256)*qx_k_block_bytes(type);
         size_t words=rows*k;
 #if defined(__HVX__)
         if (fread(packed,bytes,1,file)!=1 || fread(expected,2*words,1,file)!=1) return 2;
