@@ -191,7 +191,7 @@ The first prediction comes from prefill. Prefill speed divides the actual tokeni
 
 ### Fixed weight windows
 
-The runtime maps the non-routed weights into the cDSP in windows of at most 64 MiB. A window that the cDSP cannot map stops publication, and the remaining records use heap copies. Up to 64 windows cover the 32-bit cDSP address space. There is no other fixed-weight byte limit. Each window maps 128 bytes after its last record, because the HVX kernels can read up to 127 bytes past a record. Without this tail, the last Q8_0 record of a window gave a cDSP TLB miss in `dense_int_matmul`.
+The runtime maps the non-routed weights into the cDSP in windows of at most 64 MiB. During the first ordinary prefill the host reads one window ahead in execution order. The DSP accepts a new window only at a matching weight request. MTP and an initial single-token forward load these weights synchronously. A window that the cDSP cannot map stops publication, and the remaining records use heap copies. Up to 64 windows cover the 32-bit cDSP address space. There is no other fixed-weight byte limit. Each window maps 128 bytes after its last record, because the HVX kernels can read up to 127 bytes past a record. Without this tail, the last Q8_0 record of a window gave a cDSP TLB miss in `dense_int_matmul`.
 
 ### Integer decode path
 
