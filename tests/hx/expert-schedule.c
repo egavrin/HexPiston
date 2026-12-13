@@ -119,9 +119,62 @@ static void check_ple(void) {
            4*N,lookup,insert,hits,lookup+insert+hits);
 }
 
+/* Give the shared gate a higher score than any expert. The first and
+   second rows rank opposite ends of the same tied pairs. The third row
+   repeats the first, so the reply must not append a second copy. */
+static void check_prediction(unsigned bf16) {
+    static float weights[QG_ROUTER_VALUES] __attribute__((aligned(128)));
+    static uint16_t halves[QG_ROUTER_VALUES] __attribute__((aligned(128)));
+    qg_instruction plan[3]={{0}};
+    qx_dsp_context ctx={0};
+    const unsigned hint=17,key=4321;
+    plan[2].op=QG_COMPACT_PARAM;
+    plan[2].p=(qg_request){.src=QG_ROUTER,.start=key,.id=hint};
+    memset(&g,0,sizeof(g));
+    g.plan=plan;g.trunk_count=g.plan_count=3;g.rows=rows;g.count=3;
+    memset(rows,0,sizeof(rows));
+    rows[0].mixed[0]=rows[2].mixed[0]=rows[1].mixed[1]=1;
+    for (unsigned e=0;e<=QG_EXPERTS;++e) {
+        float *row=weights+QG_H*e;
+        row[0]=(float)(e/2);
+        row[1]=e==QG_EXPERTS?200:128-(float)(e/2);
+        for (unsigned j=0;j<2;++j) {
+            uint32_t bits;
+            memcpy(&bits,row+j,4);
+            halves[e*QG_H+j]=(uint16_t)(bits>>16);
+        }
+    }
+    uint8_t ids[QG_PREDICT_MAX+1];
+    assert(!predict_next_layer(&ctx,&g,ids));
+    compact_bank *bank=g.bank+hint;
+    *bank=(compact_bank){.data=bf16?(const void *)halves:(const void *)weights,
+        .spec={.key=key,.kind=QG_BANK_PARAM,.type={QG_ROUTER},.cols=bf16?0:QG_ROUTER_VALUES},
+        .bytes=QG_ROUTER_VALUES*(bf16?2:4)};
+    const unsigned sizes[]={1,3,8,0};
+    for (unsigned i=0;i<sizeof(sizes)/sizeof(*sizes);++i) {
+        worker_count=sizes[i];
+        memset(ids,0xa5,sizeof(ids));
+        unsigned n=predict_next_layer(worker_count?&ctx:NULL,&g,ids);
+        assert(n==2*QG_PREDICT_TOP && ids[n]==0xa5);
+        for (unsigned k=0;k<QG_PREDICT_TOP;++k) {
+            assert(ids[k]==254-(k&~1u)+(k&1u));
+            assert(ids[QG_PREDICT_TOP+k]==k);
+        }
+        assert(!g.pc && g.count==3 && rows[0].mixed[0]==1 && rows[1].mixed[1]==1);
+    }
+    g.trunk_count=2;
+    assert(!predict_next_layer(&ctx,&g,ids));
+    g.trunk_count=3;
+    --bank->bytes;
+    assert(!predict_next_layer(&ctx,&g,ids));
+    memset(&g,0,sizeof(g));
+}
+
 int main(void) {
     sim_enable_hmx();
     check_ple();
+    check_prediction(0);
+    check_prediction(1);
     for (unsigned cached=0;cached<2;++cached) {
         check(QG_SLAB_START,32,cached);
         for (unsigned m=1;m<=QX_INT_MAX_ROWS;++m)
