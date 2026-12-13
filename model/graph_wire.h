@@ -113,8 +113,10 @@ enum { QG_REPLY_READY=QG_TOP, QG_REPLY_STAGE_REFUSED=1u<<14, QG_REPLY_STAGE_HELD
 enum { QG_PUBLISH_INLINE=0, QG_PUBLISH_SHARED=2 };
 /* An expert wait carries optional read-ahead IDs, one byte each after
    value[QG_REPLY_PREDICT]. An ordinary decode predicts the next layer.
-   Verify and replay give up to 24 subsequent missing IDs of this layer in execution order. */
-enum { QG_REPLY_PREDICT=QG_REPLY_READY+1, QG_REPLY_SAME_LAYER=16,
+   Verify and replay use all nine words between the count and the final
+   tag for up to 36 missing IDs in execution order. The verify result
+   counters in the last words are only present on QG_DONE. */
+enum { QG_REPLY_WORDS=20, QG_REPLY_PREDICT=QG_REPLY_READY+1, QG_REPLY_SAME_LAYER=QG_REPLY_WORDS-1,
        QG_PREDICT_MAX=4*(QG_REPLY_SAME_LAYER-QG_REPLY_PREDICT-1), QG_PREDICT_TOP=12 };
 /* A decode, verify, replay or negotiated slab resume of an expert wait
    carries one qg_expert_ref for each key of the wait, in order.
@@ -130,7 +132,7 @@ typedef struct {
     uint32_t extent,offset,length;
 } qg_expert_ref;
 typedef struct {
-    uint32_t kind, ticket, count, pc, value[20];
+    uint32_t kind, ticket, count, pc, value[QG_REPLY_WORDS];
 } qg_reply;
 /* DFlash2 uses separate read-only bank leases. Each WINDOW carries a span.
    PROJECT consumes a consecutive range of verified target taps. DRAFT
