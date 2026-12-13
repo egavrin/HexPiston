@@ -483,10 +483,23 @@ static int prepare_rows(graph *g,unsigned count) {
     return 0;
 }
 
+/* On v81 every 512-byte row of the recurrent state is read as four
+   aligned HVX vectors, including the shadow used during verification. */
+static delta_cache *new_delta_cache(int clear) {
+#ifdef __hexagon__
+    _Static_assert(offsetof(delta_cache,memory)%128==0,"unaligned state offset");
+    delta_cache *cache=memalign(128,sizeof(delta_cache));
+    if (cache && clear) memset(cache,0,sizeof(*cache));
+    return cache;
+#else
+    return clear?calloc(1,sizeof(delta_cache)):malloc(sizeof(delta_cache));
+#endif
+}
+
 static int prepare_cache(graph *g,unsigned layer) {
     if (layer==1 && !g->ple_history && !(g->ple_history=calloc(9,sizeof(*g->ple_history)))) return -2;
     if (layer<40 && layer%4!=3) {
-        if (!g->delta[layer]) g->delta[layer]=calloc(1,sizeof(delta_cache));
+        if (!g->delta[layer]) g->delta[layer]=new_delta_cache(1);
         return g->delta[layer] ? 0 : -2;
     }
     attention_cache *c=g->attn+layer;
@@ -798,6 +811,9 @@ static void gdn_update_job(void *arg,unsigned index,unsigned workers) {
     const float *a=job->w+8192*4, *dt=a+32, *norm=dt+32;
     for (unsigned g=index; g<16; g+=workers) {
         gdn_prepare_group(job->cache,job->w,job->pos,job->count,job->rows,g);
+#ifdef QG_GDN_HVX
+        HVX_Vector carry[4];
+#endif
         for (unsigned h=g; h<32; h+=16) for (unsigned j=0; j<job->count; ++j) {
             token_row *r=job->rows+j;
             float *q=r->qkv+g*128, *k=q+2048, *v=r->qkv+4096+h*128;
@@ -811,8 +827,9 @@ static void gdn_update_job(void *arg,unsigned index,unsigned workers) {
                 step->decay[h]=decay;
             }
 #ifdef QG_GDN_HVX
+            const float *next_k=j+1<job->count?job->rows[j+1].qkv+2048+g*128:NULL;
             gdn_recurrence_from_hvx(job->cache->memory[h],input->memory[h],q,k,v,beta,decay,out,
-                                    step?step->delta[h]:NULL);
+                                    step?step->delta[h]:NULL,next_k,carry,j!=0,1);
 #else
             float delta[128]={0};
             for (unsigned i=0; i<128; ++i) for (unsigned d=0; d<128; ++d) {

@@ -23,7 +23,7 @@ static qx_dsp_context device;
 
 static graph state;
 static df_session draft;
-static delta_cache initial,expected;
+static _Alignas(128) delta_cache initial,expected;
 static token_row raw[QX_DF_VERIFY],rows[QX_DF_VERIFY],reference[QX_DF_VERIFY];
 static float weights[8192*4+32+32+128],ple_history[9][QG_X];
 static unsigned rng=81;

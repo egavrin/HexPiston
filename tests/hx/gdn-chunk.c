@@ -6,7 +6,7 @@
 #include "../../model/graph_dsp.c"
 
 static token_row serial[64],chunk[64];
-static delta_cache seed_state,final_state;
+static _Alignas(128) delta_cache seed_state,final_state;
 static gdn_chunk_scratch scratch;
 static float w[8192*4+32+32+128];
 static uint32_t seed=0x9e3779b9u;

@@ -58,7 +58,7 @@ static void mtp_commit_states(void *arg,unsigned index,unsigned workers) {
             float *row=g->delta[l]->memory[h][i];
 #ifdef QG_GDN_HVX
             HVX_Vector x[4];
-            for (unsigned d=0;d<4;++d) x[d]=((HVX_UVector *)row)[d];
+            for (unsigned d=0;d<4;++d) x[d]=((HVX_Vector *)row)[d];
             for (unsigned j=0;j<job->used;++j) {
                 HVX_Vector decay=gdn_float(step[j].decay[h]),key=gdn_float(step[j].key[h%16][i]);
                 const HVX_UVector *v=(const HVX_UVector *)step[j].delta[h];
@@ -66,7 +66,7 @@ static void mtp_commit_states(void *arg,unsigned index,unsigned workers) {
                 for (unsigned d=0;d<4;++d)
                     x[d]=Q6_Vsf_vadd_VsfVsf(Q6_Vsf_vmpy_VsfVsf(x[d],decay),Q6_Vsf_vmpy_VsfVsf(v[d],key));
             }
-            for (unsigned d=0;d<4;++d) ((HVX_UVector *)row)[d]=x[d];
+            for (unsigned d=0;d<4;++d) ((HVX_Vector *)row)[d]=x[d];
 #else
             for (unsigned j=0;j<job->used;++j) {
                 float decay=step[j].decay[h],key=step[j].key[h%16][i];
@@ -128,7 +128,7 @@ static int mtp_command(qx_dsp_context *ctx,graph *g,unsigned op,const qg_request
         if (!g->ple_history) return -1;
         for (unsigned l=0;l<40;++l) if (l%4!=3) {
             if (!g->delta[l]) return -1;
-            s->saved[l]=malloc(sizeof(delta_cache)); if (!s->saved[l]) return -2;
+            s->saved[l]=new_delta_cache(0); if (!s->saved[l]) return -2;
         }
         record_peak(g,0);return 0;
     }
