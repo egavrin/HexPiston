@@ -75,27 +75,36 @@ static inline void qx_prefill_q3(const uint8_t *tile,const uint8_t *d_values,HVX
     /* The scale header is followed by the tiles, even for one block. */
     HVX_Vector d=qx_prefill_d(d_values);
     qx_tile_words hi=(qx_tile_words)qx_int_load(tile+256);
-#pragma clang loop unroll_count(8)
-    for (unsigned g=0;g<16;++g) {
-        qx_tile_words lo=(qx_tile_words)qx_int_load(tile+128*((g/4)%2));
-        unsigned shift=8*(g%4);
-        qx_tile_words s=((lo>>(shift+4*(g/8)))&15u)|(((hi>>(shift+2*(g/4)))&3u)<<4);
-        HVX_Vector scale=(HVX_Vector)(s-32u);
-        scale=Q6_Vhf_vcvt_Vh(Q6_Vh_vshuffe_VhVh(scale,scale));
-        const uint8_t *low=tile+QX_Q3_K_TILE_LOW+128*(8*(g/8)+4*(g%2));
-        const uint8_t *high=tile+QX_Q3_K_TILE_HIGH+128*4*(g%2);
+    /* Four groups use the same 2-bit words. Read each word and its
+       sign bits once, then emit all four groups at their HMX offsets. */
+#pragma clang loop unroll_count(2)
+    for (unsigned block=0;block<4;++block) {
+        unsigned first=8*(block/2)+block%2;
+        HVX_Vector scales[4];
+#pragma clang loop unroll(full)
+        for (unsigned t=0;t<4;++t) {
+            unsigned g=first+2*t,shift=8*(g%4);
+            qx_tile_words lo=(qx_tile_words)qx_int_load(tile+128*(t/2));
+            qx_tile_words s=((lo>>(shift+4*(g/8)))&15u)|(((hi>>(shift+2*(g/4)))&3u)<<4);
+            HVX_Vector scale=(HVX_Vector)(s-32u);
+            scales[t]=Q6_Vhf_vcvt_Vh(Q6_Vh_vshuffe_VhVh(scale,scale));
+        }
 #pragma clang loop unroll(full)
         for (unsigned v=0;v<4;++v) {
-            qx_tile_words a=(qx_tile_words)qx_int_load(low+128*v);
-            HVX_Vector b=qx_int_load(high+128*v);
-            HVX_Vector low_bits=(HVX_Vector)((a>>(2*((g/2)%4)))&0x03030303u);
-            HVX_Vector codes=Q6_V_vandor_VQR(low_bits,Q6_Q_vand_VR(b,0x01010101u<<(g/2)),0x04040404);
-            HVX_VectorPair half=Q6_Wh_vlut16_VbVhI(codes,qx_int_load(palette),0);
-            HVX_VectorPair fields=Q6_Wh_vshuffoe_VhVh(Q6_V_hi_W(half),Q6_V_lo_W(half));
+            qx_tile_words a=(qx_tile_words)qx_int_load(tile+QX_Q3_K_TILE_LOW+128*(4*block+v));
+            HVX_Vector b=qx_int_load(tile+QX_Q3_K_TILE_HIGH+128*(4*(block%2)+v));
 #pragma clang loop unroll(full)
-            for (unsigned j=0;j<2;++j) {
-                HVX_Vector q=j?Q6_V_hi_W(fields):Q6_V_lo_W(fields);
-                out[8*g+2*v+j]=Q6_Vhf_vmpy_VhfVhf(d,Q6_Vhf_vmpy_VhfVhf(q,scale));
+            for (unsigned t=0;t<4;++t) {
+                unsigned g=first+2*t;
+                HVX_Vector low=(HVX_Vector)((a>>(2*t))&0x03030303u);
+                HVX_Vector codes=Q6_V_vandor_VQR(low,Q6_Q_vand_VR(b,0x01010101u<<(g/2)),0x04040404);
+                HVX_VectorPair half=Q6_Wh_vlut16_VbVhI(codes,qx_int_load(palette),0);
+                HVX_VectorPair fields=Q6_Wh_vshuffoe_VhVh(Q6_V_hi_W(half),Q6_V_lo_W(half));
+#pragma clang loop unroll(full)
+                for (unsigned j=0;j<2;++j) {
+                    HVX_Vector q=j?Q6_V_hi_W(fields):Q6_V_lo_W(fields);
+                    out[8*g+2*v+j]=Q6_Vhf_vmpy_VhfVhf(d,Q6_Vhf_vmpy_VhfVhf(q,scales[t]));
+                }
             }
         }
     }
