@@ -40,6 +40,12 @@ static uint64_t graph_time_us(void) {
 
 #include "qsa_index.h"
 
+/* The loopback can exercise the identical scheduler with reference dots
+   and sequential GDN updates when the target HMX intrinsics are absent. */
+#if defined(QG_GDN_CHUNK) || (__HVX_LENGTH__ == 128 && __HEXAGON_ARCH__ >= 81)
+#define QG_SLAB_GROUPS 1
+#endif
+
 /* These dimensions use stored GGUF order. GDN value head h shares Q/K head h % 16. */
 typedef struct {
     float hyper[QG_X], norm[QG_X], down[260], up[QG_X], mixed[QG_H];
@@ -72,19 +78,21 @@ typedef struct {
     uint32_t token;
 } slab_row;
 enum { SLAB_FILL, SLAB_PANELS, SLAB_PANEL_ACTIVE, SLAB_ROUTED, SLAB_GROUPED, SLAB_COMPLETE, SLAB_OUTPUT };
-enum { SLAB_SINGLE, SLAB_PAIR_PREFIX, SLAB_PAIR_SUFFIX, SLAB_PAIR_FIRST, SLAB_PAIR_SECOND };
+enum { SLAB_SINGLE, SLAB_PREFIX, SLAB_SUFFIX, SLAB_ROUTING };
 enum { SLAB_EXPERT_ROWS=2*QG_CHUNK };
 typedef struct {
     slab_row *pages[QG_SLAB_MAX/QG_CHUNK];
     unsigned base,count,cursor,layer,stage,expert,previous[2];
     unsigned layer_pc,panels,want_head,expert_offset;
-    unsigned pair,pair_next_pc,pair_ple_second,gdn_hmx_chunks;
-    int dense_pair_done;
+    /* Dense matrices share a weight expansion across complete 32-row
+       panels. Attention and routing still visit them in token order. */
+    unsigned phase,group_capacity,group_panels,panel,ple_panel,route_pc,gdn_hmx_chunks;
+    int dense_done;
 #ifdef QX_PREFILL_PROFILE
     unsigned dense_staged,wide_expert_tiles;
 #endif
     qx_expert_dma_counts dma;
-    token_row *pair_rows;
+    token_row *extra_rows;
     void *gdn_scratch;
     unsigned head_next_pc;
     qx_activation_panel head_panel;
@@ -96,7 +104,8 @@ typedef struct {
     unsigned starts[QG_EXPERTS+1];
     uint16_t input[SLAB_EXPERT_ROWS*QG_H];
     float output[SLAB_EXPERT_ROWS*QG_H];
-    uint16_t *wide; /* Optional input followed by FP32 output for larger groups. */
+    uint16_t *wide; /* Optional shared FP16 input + FP32 output for projections and experts. */
+    unsigned wide_bytes;
 } prefill_slab;
 
 enum { QG_MTP_RESIDENT_ROWS=QX_DF_VERIFY, MTP_PREFIX_ROWS=QG_MTP_RESIDENT_ROWS-1 };
@@ -210,6 +219,10 @@ typedef struct {
 #endif
 } graph;
 
+static token_row *slab_group_rows(graph *g,unsigned panel) {
+    return panel?g->slab->extra_rows+(panel-1)*QG_CHUNK:g->rows;
+}
+
 static int mtp_release_prefix(void *state) {
     graph *g=state;
     if (!g->mtp || !g->mtp->prefix) return 0;
@@ -281,7 +294,7 @@ static void release_bank(compact_bank *b) {
 static void free_slab(prefill_slab *slab) {
     if (!slab) return;
     for (unsigned i=0;i<QG_SLAB_MAX/QG_CHUNK;++i) free(slab->pages[i]);
-    free(slab->wide); free(slab->pair_rows); free(slab->gdn_scratch); free(slab);
+    free(slab->wide); free(slab->extra_rows); free(slab->gdn_scratch); free(slab);
 }
 #ifdef __hexagon__
 #include <HAP_mem.h>
@@ -579,43 +592,60 @@ static void matrix_output(qx_dsp_context *ctx,token_row *rows,const qg_request *
     QX_PROFILE_END(ctx,output_start,QX_DSP_PROJECTION_IO);
 }
 
-static int matrix_dense_pair(qx_dsp_context *ctx,graph *g,const qg_request *p,const void *weights,
-                             size_t bytes,unsigned type,unsigned dense_version) {
+#ifdef QG_SLAB_GROUPS
+static int matrix_dense_group(qx_dsp_context *ctx,graph *g,const qg_request *p,const void *weights,
+                              size_t bytes,unsigned type,unsigned dense_version) {
     prefill_slab *s=g->slab;
-    unsigned k=p->cols,n=p->rows,m=2*QG_CHUNK;
-    int enabled,rc=qx_dsp_dense64_workspace(ctx,k,&enabled);
+    unsigned k=p->cols,n=p->rows,m=s->group_panels*QG_CHUNK;
+    int enabled=0,rc=qx_dsp_dense64_workspace(ctx,k,&enabled);
     if (rc || !enabled) return rc;
-    /* A failed pair allocation can use the existing smaller buffers. */
-    uint16_t *a=malloc(m*k*sizeof(*a));
-    float *y=malloc(m*n*sizeof(*y));
-    if (a && y) {
-        record_peak(g,m*k*sizeof(*a)+m*n*sizeof(*y));
-        matrix_input(ctx,g->rows,p->src,QG_CHUNK,k,a);
-        matrix_input(ctx,s->pair_rows,p->src,QG_CHUNK,k,a+QG_CHUNK*k);
+    size_t size=m*(k*sizeof(uint16_t)+n*sizeof(float));
+    uint16_t *a=size<=s->wide_bytes?s->wide:malloc(size);
+    if (!a) return 0; /* The ordinary 32-row path uses smaller buffers. */
+    if (a!=s->wide) record_peak(g,size);
+    float *y=(float *)(a+m*k);
+    for (unsigned i=0;i<s->group_panels;++i)
+        matrix_input(ctx,slab_group_rows(g,i),p->src,QG_CHUNK,k,a+i*QG_CHUNK*k);
+    unsigned limit=m;
+    if (dense_version && type!=8) limit=2*QG_CHUNK;
+    for (unsigned first=0;first<m;) {
+        unsigned count=m-first<limit?m-first:limit;
         uint32_t prepared=0;
         int handled=0;
-#ifdef __hexagon__
-        if (!dense_version) {
-            handled=qx_dsp_tiled_prefill(ctx,type,m,n,k,a,weights,y);
-            if (handled<0) rc=handled;
-            if (handled>0) prepared=((n+QG_CHUNK-1)/QG_CHUNK)*(k/QG_CHUNK);
+        if (!dense_version || (dense_version==QX_DENSE_V1 && type==8)) {
+            unsigned layout=dense_version?QX_TYPE_Q8_0_TILED:type;
+            handled=qx_dsp_tiled_prefill(ctx,layout,count,n,k,a+first*k,weights,y+first*n);
+            if (handled<0) { rc=handled; break; }
+            if (handled) prepared=((n+QG_CHUNK-1)/QG_CHUNK)*(k/QG_CHUNK);
         }
-#endif
-        if (!handled && dense_version)
-            rc=qx_dsp_dense_matmul64(ctx,dense_version,type,m,n,k,a,weights,bytes,y,1,&prepared);
-        if (!rc && (handled || dense_version)) {
-            matrix_output(ctx,g->rows,p,QG_CHUNK,y);
-            matrix_output(ctx,s->pair_rows,p,QG_CHUNK,y+QG_CHUNK*n);
-            s->dense_pair_done=1;
+        if (!handled && count>2*QG_CHUNK) {
+            /* The grant can be smaller than requested. Retain full pairs,
+               even when only one or two fit in the activation bank. */
+            limit=count-2*QG_CHUNK;
+            continue;
+        }
+        if (!handled) {
+            if (!dense_version) break;
+            rc=qx_dsp_dense_matmul64(ctx,dense_version,type,count,n,k,a+first*k,
+                                     weights,bytes,y+first*n,1,&prepared);
+            if (rc) break;
+        }
 #ifdef QX_PREFILL_PROFILE
-            unsigned tiles=(1+(n-1)/QG_CHUNK)*(k/QG_CHUNK);
-            s->dense_staged+=prepared==tiles;
+        unsigned tiles=(1+(n-1)/QG_CHUNK)*(k/QG_CHUNK);
+        s->dense_staged+=prepared==tiles;
 #endif
+        first+=count;
+        if (first==m) {
+            /* Delay all writes until the whole projection has succeeded. */
+            for (unsigned i=0;i<s->group_panels;++i)
+                matrix_output(ctx,slab_group_rows(g,i),p,QG_CHUNK,y+i*QG_CHUNK*n);
+            s->dense_done=1;
         }
     }
-    free(a); free(y);
+    if (a!=s->wide) free(a);
     return rc;
 }
+#endif
 
 typedef struct {
     uint16_t *input;
@@ -632,22 +662,25 @@ static int matrix(qx_dsp_context *ctx,graph *g,const qg_request *p,const void *w
         (!p->flag && (p->start>reg_width(p->dst) || n>reg_width(p->dst)-p->start)) ||
         ((p->flag&2) && p->start!=g->logit_rows)) return -1;
     /* Through 512 complete groups every key is visible. INDEX_K still
-       feeds the cache. A paired projection must cover the later panel too. */
+       feeds the cache. The last panel determines visibility for the group. */
     if (!p->flag && p->src==MIXED && p->dst==INDEX_Q && g->running &&
         !(g->mtp && g->mtp->drafting)) {
-        unsigned paired=g->running==QG_SLAB_START && g->slab->pair==SLAB_PAIR_PREFIX;
-        if ((g->pos+m*(1+paired))/4<=512) return 0;
+        unsigned end=g->pos+m;
+        if (g->running==QG_SLAB_START && g->slab->phase==SLAB_PREFIX)
+            end+=m*(g->slab->group_panels-1);
+        if (end/4<=512) return 0;
     }
+#ifdef QG_SLAB_GROUPS
     if ((dense_version || type==30 || qx_k_tile_base(type)) && !p->flag && m==QG_CHUNK && g->running==QG_SLAB_START &&
-        (g->slab->pair==SLAB_PAIR_PREFIX || g->slab->pair==SLAB_PAIR_SUFFIX) &&
-        g->rows!=g->slab->pair_rows) {
-        int rc=matrix_dense_pair(ctx,g,p,weights,bytes,type,dense_version);
-        if (rc || g->slab->dense_pair_done) {
+        (g->slab->phase==SLAB_PREFIX || g->slab->phase==SLAB_SUFFIX) && !g->slab->panel) {
+        int rc=matrix_dense_group(ctx,g,p,weights,bytes,type,dense_version);
+        if (rc || g->slab->dense_done) {
             unsigned workspace=qx_dsp_workspace_bytes(ctx);
             if (workspace>g->peak_vtcm) g->peak_vtcm=workspace;
             return rc;
         }
     }
+#endif
     prefill_slab *slab=head && p->flag && !batch && g->running==QG_SLAB_START &&
                         g->slab->stage==SLAB_OUTPUT ? g->slab : NULL;
     int verify=batch && g->df && g->running==QG_VERIFY_START;
@@ -886,20 +919,29 @@ static void gdn_update(qx_dsp_context *ctx,delta_cache *cache,const float *w,uns
 #ifdef QG_GDN_CHUNK
 #include "gdn_chunk.inc"
 
-static int gdn_pair(qx_dsp_context *ctx,graph *g,unsigned layer,const float *w) {
+#endif
+
+#ifdef QG_SLAB_GROUPS
+static int gdn_group(qx_dsp_context *ctx,graph *g,unsigned layer,const float *w) {
     if (prepare_cache(g,layer)) return -2;
+    prefill_slab *s=g->slab;
+#ifdef QG_GDN_CHUNK
     int enabled;
     int rc=qx_dsp_gdn_workspace(ctx,&enabled);
     if (rc) return rc;
-    prefill_slab *s=g->slab;
     if (enabled) {
-        gdn_update_chunk(g->delta[layer],w,g->pos,g->rows,s->pair_rows,s->gdn_scratch,ctx);
-        ++s->gdn_hmx_chunks;
+        for (unsigned i=0;i<s->group_panels;i+=2) {
+            gdn_update_chunk(g->delta[layer],w,g->pos+i*QG_CHUNK,slab_group_rows(g,i),
+                             slab_group_rows(g,i+1),s->gdn_scratch,ctx);
+            ++s->gdn_hmx_chunks;
+        }
         unsigned workspace=qx_dsp_workspace_bytes(ctx);
         if (workspace>g->peak_vtcm) g->peak_vtcm=workspace;
-    } else {
-        gdn_update(ctx,g->delta[layer],w,g->pos,QG_CHUNK,g->rows);
-        gdn_update(ctx,g->delta[layer],w,g->pos+QG_CHUNK,QG_CHUNK,s->pair_rows);
+    } else
+#endif
+    {
+        for (unsigned i=0;i<s->group_panels;++i)
+            gdn_update(ctx,g->delta[layer],w,g->pos+i*QG_CHUNK,QG_CHUNK,slab_group_rows(g,i));
     }
     record_peak(g,0);
     return 0;
@@ -1567,10 +1609,10 @@ static int command_impl(qx_dsp_context *ctx,void **state,uint32_t op,const void 
         if (op==QG_QSA && p.layer==40) return mtp_draft_attention(ctx,g,&p,w,bytes,no);
         if (no || p.layer<g->first || p.layer>g->last || g->indexed[p.layer]!=g->pos ||
             (op==QG_QSA && p.flag) || (op==QG_QSA)!=(p.layer%4==3) || bytes!=(op==QG_QSA ? 768u : (8192*4+32+32+128))*4u) return -1;
-#ifdef QG_GDN_CHUNK
-        if (op==QG_GDN && g->running==QG_SLAB_START && g->slab->pair==SLAB_PAIR_PREFIX) {
-            int rc=gdn_pair(ctx,g,p.layer,w);
-            if (!rc) g->indexed[p.layer]+=GDN_TOKENS;
+#ifdef QG_SLAB_GROUPS
+        if (op==QG_GDN && g->running==QG_SLAB_START && g->slab->phase==SLAB_PREFIX) {
+            int rc=gdn_group(ctx,g,p.layer,w);
+            if (!rc) g->indexed[p.layer]+=g->slab->group_panels*QG_CHUNK;
             return rc;
         }
 #endif

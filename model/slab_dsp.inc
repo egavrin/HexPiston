@@ -14,23 +14,40 @@ static int slab_open(graph *g,const qg_request *p,uint64_t *allocated) {
         if (!s->pages[offset/QG_CHUNK]) goto no_memory;
         s->bytes+=(uint64_t)n*sizeof(slab_row);
     }
+    unsigned rows=s->count<QX_PREFILL_MAX_ROWS?s->count:QX_PREFILL_MAX_ROWS;
+#ifdef QG_SLAB_GROUPS
+    /* Try the largest even number of complete panels first. A failed
+       optional allocation preserves the smaller schedule. */
+    for (unsigned n=rows/(2*QG_CHUNK)*2;n>=2;n-=2) {
+        size_t bytes=(n-1)*QG_CHUNK*sizeof(token_row);
+        s->extra_rows=malloc(bytes);
+        if (!s->extra_rows) continue;
 #ifdef QG_GDN_CHUNK
-    if (s->count>=GDN_TOKENS) {
-        s->pair_rows=malloc(QG_CHUNK*sizeof(token_row));
         s->gdn_scratch=malloc(sizeof(gdn_chunk_scratch));
-        if (s->pair_rows && s->gdn_scratch) s->bytes+=QG_CHUNK*sizeof(token_row)+sizeof(gdn_chunk_scratch);
-        else {
-            free(s->pair_rows); s->pair_rows=NULL;
-            free(s->gdn_scratch); s->gdn_scratch=NULL;
+        if (!s->gdn_scratch) {
+            free(s->extra_rows); s->extra_rows=NULL;
+            continue;
         }
+        s->bytes+=sizeof(gdn_chunk_scratch);
+#endif
+        s->bytes+=bytes;
+        s->group_capacity=n;
+        break;
+    }
+    if (s->group_capacity) {
+        /* QKV has the largest combined input and output. The expert
+           phase reuses this buffer after the last panel is routed. */
+        unsigned size=s->group_capacity*QG_CHUNK*(2*QG_H+sizeof(((token_row *)0)->qkv));
+        s->wide=malloc(size);
+        if (s->wide) s->wide_bytes=size;
     }
 #endif
-    if (s->count>SLAB_EXPERT_ROWS) {
-        unsigned rows=s->count<QX_PREFILL_MAX_ROWS?s->count:QX_PREFILL_MAX_ROWS;
-        size_t bytes=rows*QG_H*(sizeof(uint16_t)+sizeof(float));
-        s->wide=malloc(bytes);
-        if (s->wide) s->bytes+=bytes;
+    if (!s->wide && rows>SLAB_EXPERT_ROWS) {
+        unsigned size=rows*QG_H*(sizeof(uint16_t)+sizeof(float));
+        s->wide=malloc(size);
+        if (s->wide) s->wide_bytes=size;
     }
+    s->bytes+=s->wide_bytes;
     g->slab=s; g->active=1; g->logit_rows=0; *allocated=s->bytes; record_peak(g,0); return 0;
 no_memory:
     free_slab(s);
@@ -67,12 +84,14 @@ static void slab_load_rows(prefill_slab *s,unsigned offset,unsigned count,token_
     }
 }
 static token_row *slab_rows(graph *g) {
-    return g->slab->pair==SLAB_PAIR_SECOND?g->slab->pair_rows:g->rows;
+    return slab_group_rows(g,g->slab->panel);
 }
 static int slab_panel(qx_dsp_context *ctx,graph *g,const qg_request *p) {
     prefill_slab *s=g->slab;
     if (s->stage!=SLAB_PANELS || p->start!=s->cursor || !p->rows || p->rows>QG_CHUNK ||
         p->rows>s->count-s->cursor || g->indexed[s->layer]!=s->base+s->cursor) return -1;
+    s->phase=SLAB_SINGLE;
+    s->group_panels=1; s->panel=s->ple_panel=0;
     slab_position(g,s->cursor); g->count=p->rows;
     if (prepare_rows(g,g->count)) return -2;
     QX_PROFILE_START(ctx,start);
@@ -82,7 +101,7 @@ static int slab_panel(qx_dsp_context *ctx,graph *g,const qg_request *p) {
 }
 static int slab_save(qx_dsp_context *ctx,graph *g) {
     prefill_slab *s=g->slab;
-    unsigned extra=s->pair==SLAB_PAIR_FIRST?QG_CHUNK:0;
+    unsigned extra=s->phase==SLAB_ROUTING?(s->group_panels-s->panel-1)*QG_CHUNK:0;
     if (s->stage!=SLAB_ROUTED || g->indexed[s->layer]!=g->pos+g->count+extra) return -1;
     token_row *rows=slab_rows(g);
     QX_PROFILE_START(ctx,start);

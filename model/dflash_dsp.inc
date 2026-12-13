@@ -49,10 +49,8 @@ static int df_capture(graph *g,unsigned layer,unsigned tap) {
     if (!df || df->windows!=QX_DF_SECTIONS || tap>=QX_DF_LAYERS || layer!=20+4*tap) return -1;
     if (df->disabled) return 0;
     unsigned first=g->pos;
-    /* Non-positional operations of the second panel normally share the
-       first panel's cursor. The tap, like KV, needs its absolute position. */
-    if (g->slab && g->slab->pair==SLAB_PAIR_PREFIX && g->rows==g->slab->pair_rows)
-        first+=QG_CHUNK;
+    /* Row-local operations share the group cursor. Taps use absolute positions. */
+    if (g->slab && g->slab->phase==SLAB_PREFIX) first+=g->slab->panel*QG_CHUNK;
     if (first<df->state.projected || first>g->limit || g->count>g->limit-first) return -1;
     for (unsigned j=0;j<g->count;++j) {
         unsigned pos=first+j,page=pos/QG_CHUNK,row=pos%QG_CHUNK;

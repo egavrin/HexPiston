@@ -7,16 +7,14 @@ static int slab_wait(graph *g,unsigned kind,unsigned count,qg_slab_reply *reply)
 }
 
 static token_row *slab_ple_buffer(graph *g) {
-    return g->slab->pair_ple_second?g->slab->pair_rows:slab_rows(g);
+    return slab_group_rows(g,g->slab->ple_panel);
 }
 
 static void slab_ple_advance(graph *g) {
     prefill_slab *s=g->slab;
-    if (s->pair==SLAB_PAIR_PREFIX) {
-        /* Each panel has its own read ticket at the same cursor and PC. */
-        s->pair_ple_second=!s->pair_ple_second;
-        if (s->pair_ple_second) return;
-    }
+    /* Every panel has its own read ticket at the same group cursor and PC. */
+    if (s->phase==SLAB_PREFIX && ++s->ple_panel<s->group_panels) return;
+    s->ple_panel=0;
     ++g->pc;
 }
 
@@ -24,9 +22,9 @@ static int slab_ple(graph *g,qg_slab_reply *reply) {
     prefill_slab *s=g->slab;
     token_row *rows=slab_ple_buffer(g),*saved=g->rows;
     g->rows=rows;
-    if (s->pair_ple_second) slab_position(g,s->cursor+QG_CHUNK);
+    if (s->ple_panel) slab_position(g,s->cursor+s->ple_panel*QG_CHUNK);
     ple_rows(g,reply->ple_ids);
-    if (s->pair_ple_second) slab_position(g,s->cursor);
+    if (s->ple_panel) slab_position(g,s->cursor);
     g->rows=saved;
     unsigned missing=0;
     for (unsigned i=0;i<g->count*16;++i) {
@@ -46,9 +44,9 @@ static int slab_ple(graph *g,qg_slab_reply *reply) {
     return 0;
 }
 
-#ifdef QG_GDN_CHUNK
+#ifdef QG_SLAB_GROUPS
 /* Before attention, run row-local instructions and advance PLE in token order. */
-static int slab_pair_prefix(const graph *g) {
+static int slab_group_prefix(const graph *g) {
     unsigned attention=g->slab->layer%4==3?QG_QSA:QG_GDN;
     for (unsigned pc=g->pc;pc<g->plan_count;++pc) {
         const qg_instruction *ins=g->plan+pc;
@@ -66,7 +64,7 @@ static int slab_pair_prefix(const graph *g) {
 }
 #endif
 
-static int slab_pair_suffix(const qg_instruction *ins) {
+static int slab_group_suffix(const qg_instruction *ins) {
     switch (ins->op) {
     case QG_INJECT: case QG_HC_DOWN: case QG_HC_MIX: return 1;
     case QG_COMPACT_MATRIX: return !ins->p.flag;
@@ -123,12 +121,14 @@ static int slab_step(qx_dsp_context *ctx,graph *g,qg_slab_reply *reply) {
                 p.rows=s->count-s->cursor;
                 if (p.rows>QG_CHUNK) p.rows=QG_CHUNK;
                 rc=slab_panel(ctx,g,&p);
-#ifdef QG_GDN_CHUNK
-                if (!rc && s->pair_rows && s->count-s->cursor>=GDN_TOKENS && slab_pair_prefix(g)) {
+#ifdef QG_SLAB_GROUPS
+                unsigned panels=(s->count-s->cursor)/(2*QG_CHUNK)*2;
+                if (panels>s->group_capacity) panels=s->group_capacity;
+                if (!rc && s->extra_rows && panels && slab_group_prefix(g)) {
                     QX_PROFILE_START(ctx,load);
-                    slab_load_rows(s,s->cursor+QG_CHUNK,QG_CHUNK,s->pair_rows);
+                    slab_load_rows(s,s->cursor+QG_CHUNK,(panels-1)*QG_CHUNK,s->extra_rows);
                     QX_PROFILE_END(ctx,load,QX_DSP_ACTIVATION);
-                    s->pair=SLAB_PAIR_PREFIX;
+                    s->phase=SLAB_PREFIX; s->group_panels=panels;
                 }
 #endif
             }
@@ -136,14 +136,13 @@ static int slab_step(qx_dsp_context *ctx,graph *g,qg_slab_reply *reply) {
             rc=slab_save(ctx,g);
             if (!rc) {
                 ++s->panels;
-                if (s->pair==SLAB_PAIR_FIRST) {
-                    /* Resume the second panel at the first unpaired instruction. */
+                if (s->phase==SLAB_ROUTING && ++s->panel<s->group_panels) {
+                    /* Route one panel at a time under the original plan. */
                     slab_position(g,s->cursor);
-                    s->pair=SLAB_PAIR_SECOND;
                     s->stage=SLAB_PANEL_ACTIVE;
-                    g->pc=s->pair_next_pc;
+                    g->pc=s->route_pc;
                 } else {
-                    s->pair=SLAB_SINGLE;
+                    s->phase=SLAB_SINGLE; s->panel=0;
                     if (s->cursor<s->count) g->pc=s->layer_pc;
                 }
             }
@@ -219,9 +218,9 @@ static int slab_step(qx_dsp_context *ctx,graph *g,qg_slab_reply *reply) {
         } else {
             if (g->pc>=g->plan_count) return -1;
             qg_instruction *ins=g->plan+g->pc;
-            if (s->pair==SLAB_PAIR_SUFFIX && !slab_pair_suffix(ins)) {
-                s->pair=SLAB_PAIR_FIRST;
-                s->pair_next_pc=g->pc;
+            if (s->phase==SLAB_SUFFIX && !slab_group_suffix(ins)) {
+                s->phase=SLAB_ROUTING;
+                s->route_pc=g->pc;
             }
             p=ins->p;
             if (ins->op==QG_PLE_ROWS) {
@@ -237,20 +236,22 @@ static int slab_step(qx_dsp_context *ctx,graph *g,qg_slab_reply *reply) {
                     if (p.id==QG_BANKS) return suspend_decode(g,QG_NEED_BANK,&key,1,&reply->step);
                     ins->p.id=p.id;
                 }
-                s->dense_pair_done=0;
+                s->dense_done=0;
                 rc=slab_instruction(ctx,g,ins->op,&p,slab_rows(g));
-                if (!rc && (s->pair==SLAB_PAIR_PREFIX || s->pair==SLAB_PAIR_SUFFIX)) {
+                if (!rc && (s->phase==SLAB_PREFIX || s->phase==SLAB_SUFFIX)) {
                     unsigned param=ins->op==QG_COMPACT_PARAM?p.src:0;
-                    if (param==QG_GDN) {
-                        s->pair=SLAB_PAIR_SUFFIX;
-                    } else if (!s->dense_pair_done) {
-                        /* The second QSA panel reads the cache that the first panel updates. */
-                        int uses_position=param==QG_PLE || param==QG_QSA;
-                        if (uses_position) slab_position(g,s->cursor+QG_CHUNK);
-                        rc=slab_instruction(ctx,g,ins->op,&p,s->pair_rows);
-                        if (uses_position) slab_position(g,s->cursor);
-                        if (!rc && param==QG_QSA) s->pair=SLAB_PAIR_SUFFIX;
+                    if (!s->dense_done && param!=QG_GDN) {
+                        /* PLE and causal QSA consume the preceding panel's
+                           cache. GDN already advanced every full pair. */
+                        int positional=param==QG_PLE || param==QG_QSA;
+                        for (s->panel=1;s->panel<s->group_panels && !rc;++s->panel) {
+                            if (positional) slab_position(g,s->cursor+s->panel*QG_CHUNK);
+                            rc=slab_instruction(ctx,g,ins->op,&p,slab_rows(g));
+                        }
+                        s->panel=0;
+                        if (positional) slab_position(g,s->cursor);
                     }
+                    if (!rc && (param==QG_GDN || param==QG_QSA)) s->phase=SLAB_SUFFIX;
                 }
                 if (!rc) ++g->pc;
             }
