@@ -282,7 +282,9 @@ static void check_schedule(unsigned rows,unsigned vtcm,unsigned expect_hmx,unsig
         assert(rc==0);
     }
     if (!fail_panel && !fail_suffix) {
-        assert(slab->gdn_hmx_chunks==expect_hmx && ctx.tiles==15360ull*expect_hmx);
+        /* Two Gram products per shared Q/K pair save 16 * (2 * 4 * 13)
+           tiles per chunk. Each value head keeps its separate state. */
+        assert(slab->gdn_hmx_chunks==expect_hmx && ctx.tiles==13696ull*expect_hmx);
         assert(g->indexed[LAYER]==BASE+rows && slab->panels==(rows+QG_CHUNK-1)/QG_CHUNK && ple_reads==slab->panels);
         assert(memcmp(reference->ple_history,g->ple_history,9*sizeof(*g->ple_history))==0);
         for (unsigned j=0;j<rows;++j) {
