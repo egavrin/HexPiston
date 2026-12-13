@@ -5,6 +5,7 @@
 #define QX_SIM_HMX
 #define QX_SIM_EXTENDED
 #define QX_SIM_TABLE_PAGES
+#define QX_SIM_TIME_WORKERS
 #include "standalone.inc"
 #include "qx_k_panel.h"
 #include "activation_table.h"
@@ -184,11 +185,25 @@ static void failures(void) {
 /* A 33- or 257-row expert runs through HMX and then one integer row.
    Hold the packed data across that boundary. An expert above 64 rows
    also has to work when the wide heap allocation is unavailable. */
+/* Exercise the real allocator too. The short page must have the same
+   vector alignment as the first, including every alternate row. */
+static void check_pages(void) {
+    memset(&g,0,sizeof(g));g.limit=QG_CONTEXT;g.last=39;
+    uint64_t bytes=0;
+    qg_request p={.rows=QG_CHUNK+3};
+    assert(!slab_open(&g,&p,&bytes) && bytes>=p.rows*sizeof(slab_row));
+    for (unsigned i=0;i<p.rows;++i) {
+        slab_row *r=slab_at(g.slab,i);
+        assert(!(((uintptr_t)r->input|(uintptr_t)r->result|(uintptr_t)r->hyper)&127));
+    }
+    free_slab(g.slab);g.slab=NULL;
+    puts("PASS full and short slab pages with vector-aligned activations and accumulators");
+}
 static void check_slab(unsigned grant,int wide,unsigned m) {
     enum { MAX_ROWS=515 };
     const unsigned lengths[N]={33,71,137,m};
     static prefill_slab slab;
-    static slab_row tokens[MAX_ROWS];
+    static slab_row tokens[MAX_ROWS] __attribute__((aligned(128)));
     static float golden[MAX_ROWS][QG_H];
     available=grant;
     qx_dsp_context ctx={0};
@@ -246,6 +261,7 @@ static void check_slab(unsigned grant,int wide,unsigned m) {
     HVX_Vector *top=(HVX_Vector *)(vtcm+grant-QX_GATE_TABLE_BYTES);
     int table=wide && grant==VTCM_BYTES;
     if (table) memset(top,0xff,QX_GATE_TABLE_BYTES);
+    uint64_t longest=async_longest,callbacks=worker_cycles;
     uint64_t start=hexagon_sim_read_pcycles();
     assert(!slab_step(&ctx,&g,&reply));
     uint64_t cycles=hexagon_sim_read_pcycles()-start;
@@ -265,11 +281,14 @@ static void check_slab(unsigned grant,int wide,unsigned m) {
     assert(!qx_dsp_release(&ctx));
     printf("slab_stream wide=%u grant=%u records=%u transfers=%u bytes=%u overlap=%u cycles=%llu rows=%u\n",
            wide,grant,N,sim_transfers,(unsigned)sim_read,sim_overlap,cycles,m);
+    printf("slab workers total=%llu longest=%llu\n",(unsigned long long)(worker_cycles-callbacks),
+           (unsigned long long)(async_longest-longest));
     assert(sim_read==N*BYTES && sim_transfers==N && sim_overlap>=N-1);
     free(slab.wide);
 }
 int main(void) {
     sim_enable_hmx();worker_count=4;
+    check_pages();
     uint32_t seed=54839;
     for (unsigned i=0;i<N;++i) {
         for (unsigned j=0;j<BYTES;++j) weights[i][j]=(seed=seed*1664525u+1013904223u)>>24;
