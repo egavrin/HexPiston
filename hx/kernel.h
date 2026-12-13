@@ -33,7 +33,7 @@ static inline uint64_t qx_profile_details(const uint64_t *profile) {
 enum { QX_EXPERT_AUTO, QX_EXPERT_REFERENCE, QX_EXPERT_FORCE };
 struct qx_dsp_context {
     compute_res_attr_t res;
-    unsigned resource, vtcm_bytes;
+    unsigned resource, vtcm_bytes, vtcm_page;
 #ifdef QX_PREFILL_PROFILE
     uint64_t *profile;
 #endif

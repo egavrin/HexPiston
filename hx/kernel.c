@@ -12,6 +12,7 @@
 #include "kernel.h"
 #include "compact_workers.h"
 #include "activation.h"
+#include "activation_table.h"
 #include "q5_head_tile.h"
 #include "q5_head_argmax.h"
 #include "int_panels.h"
@@ -28,21 +29,22 @@ enum { HMX_WORKSPACE=2u<<20, STREAM_WORKSPACE=8u<<20 };
 enum { IQ4_NARROW_ROWS=3, IQ4_GROUPS=256/WIDTH };
 enum { DEEP_GROUP=8, DEEP_BYTES=DEEP_GROUP*TILE };
 
-static int request_workspace(qx_dsp_context *ctx,unsigned bytes,int verify) {
+static int request_workspace(qx_dsp_context *ctx,unsigned bytes,unsigned page) {
     int rc=HAP_compute_res_attr_init(&ctx->res);
-    if (!rc) rc=verify ? HAP_compute_res_attr_set_vtcm_param_v2(&ctx->res,bytes,bytes,0) :
+    if (!rc) rc=page ? HAP_compute_res_attr_set_vtcm_param_v2(&ctx->res,bytes,page,0) :
                          HAP_compute_res_attr_set_vtcm_param(&ctx->res,bytes,bytes==MIN_WORKSPACE);
     if (!rc) rc=HAP_compute_res_attr_set_hmx_param(&ctx->res,1);
     if (rc) return rc;
-    ctx->resource=HAP_compute_res_acquire(&ctx->res,100000);
+    /* A fragmented optional grant must not delay the ordinary request. */
+    ctx->resource=HAP_compute_res_acquire(&ctx->res,page && page<bytes?1000:100000);
     if (!ctx->resource) return AEE_ENOMEMORY;
     void *base=NULL;
     unsigned grant=bytes;
-    if (verify) rc=HAP_compute_res_attr_get_vtcm_ptr_v2(&ctx->res,&base,&grant);
+    if (page) rc=HAP_compute_res_attr_get_vtcm_ptr_v2(&ctx->res,&base,&grant);
     else base=HAP_compute_res_attr_get_vtcm_ptr(&ctx->res);
     if (!rc && (!base || (uintptr_t)base%TILE || grant<MIN_WORKSPACE)) rc=AEE_EBADSTATE;
     if (rc) {
-        if (verify) {
+        if (page) {
             int release=HAP_compute_res_release(ctx->resource);
             if (release) return release;
             ctx->resource=0;
@@ -53,7 +55,8 @@ static int request_workspace(qx_dsp_context *ctx,unsigned bytes,int verify) {
     ctx->vtcm_bytes=grant;
     if (ctx->counters) ++ctx->counters->workspace_acquires;
     if (ctx->counters && grant>ctx->counters->vtcm_max_bytes) ctx->counters->vtcm_max_bytes=grant;
-    ctx->vtcm_verified=verify;
+    ctx->vtcm_verified=page==bytes;
+    ctx->vtcm_page=page;
     return 0;
 }
 
@@ -73,10 +76,21 @@ static int lock_workspace(qx_dsp_context *ctx) {
 }
 
 /* The largest free VTCM block up to 8 MiB. A request for more than the free block can wait for the full timeout. */
-static unsigned stream_bytes(void) {
+static unsigned stream_bytes(unsigned *page) {
     unsigned total=0,avail=0;
-    compute_res_vtcm_page_t total_layout,avail_layout;
+    compute_res_vtcm_page_t total_layout={0},avail_layout={0};
     if (HAP_compute_res_query_VTCM(0,&total,&total_layout,&avail,&avail_layout)) return 0;
+    /* The layout is a hint. Only an acquired v2 grant with an explicit
+       minimum page can authorize a vector gather across the lookup table. */
+    if (avail>=STREAM_WORKSPACE && avail_layout.page_list_len<=8 &&
+        compute_resource_attr_set_vtcm_param_v2 && compute_resource_attr_get_vtcm_ptr_v2) {
+        uint64_t large=0;
+        for (unsigned i=0;i<avail_layout.page_list_len;++i) {
+            compute_res_vtcm_page_def_t def=avail_layout.page_list[i];
+            if (def.page_size>=QX_GATE_TABLE_BYTES) large+=(uint64_t)def.page_size*def.num_pages;
+        }
+        if (large>=STREAM_WORKSPACE) *page=QX_GATE_TABLE_BYTES;
+    }
     return (avail<STREAM_WORKSPACE?avail:STREAM_WORKSPACE)&~4095u;
 }
 
@@ -86,9 +100,12 @@ static int acquire(qx_dsp_context *ctx,unsigned tiles,unsigned preferred) {
     /* Use the original four-tile workspace when the panel exceeds 1 MiB or the larger request fails. */
     unsigned bytes=MIN_WORKSPACE;
     if (tiles<=MAX_WORKSPACE/TILE-3) bytes=((tiles+3)*TILE+4095u)&~4095u;
-    unsigned stream=stream_bytes();
+    unsigned page=0,stream=stream_bytes(&page);
     int rc=AEE_ENOMEMORY;
-    if (stream>HMX_WORKSPACE && stream>preferred && stream>bytes) rc=request_workspace(ctx,stream,0);
+    if (stream>HMX_WORKSPACE && stream>preferred && stream>bytes) {
+        if (page) rc=request_workspace(ctx,stream,page);
+        if (rc && !ctx->resource) rc=request_workspace(ctx,stream,0);
+    }
     if (rc && !ctx->resource) rc=request_workspace(ctx,preferred>bytes?preferred:bytes,0);
     if (rc && !ctx->resource && preferred>bytes) rc=request_workspace(ctx,bytes,0);
     if (rc && !ctx->resource && bytes>MIN_WORKSPACE) rc=request_workspace(ctx,MIN_WORKSPACE,0);
@@ -125,7 +142,7 @@ int qx_dsp_release(qx_dsp_context *ctx) {
     if (ctx->counters) ++ctx->counters->workspace_releases;
     QX_PROFILE_END(ctx,start,QX_DSP_RELEASE);
     /* A failed release is not retried. The PD owns the resource until teardown. */
-    ctx->resource=ctx->vtcm_bytes=0;
+    ctx->resource=ctx->vtcm_bytes=ctx->vtcm_page=0;
     ctx->vtcm=NULL;
     ctx->powered=ctx->locked=ctx->vtcm_verified=0;
     return rc;
@@ -137,6 +154,7 @@ void qx_dsp_begin(qx_dsp_context *ctx) {
     ctx->res=held.res;
     ctx->resource=held.resource;
     ctx->vtcm_bytes=held.vtcm_bytes;
+    ctx->vtcm_page=held.vtcm_page;
     ctx->vtcm=held.vtcm;
     ctx->powered=held.powered;
     ctx->locked=held.locked;
@@ -601,8 +619,8 @@ int qx_dsp_dense_matmul(qx_dsp_context *ctx,unsigned version,unsigned type,unsig
         if (!ctx->locked) {
             unsigned serial_page=deep_page_bytes(serial_bytes);
             unsigned page=workers?deep_page_bytes(parallel_bytes):serial_page;
-            rc=request_workspace(ctx,page,1);
-            if (rc && !ctx->resource && page>serial_page) rc=request_workspace(ctx,serial_page,1);
+            rc=request_workspace(ctx,page,page);
+            if (rc && !ctx->resource && page>serial_page) rc=request_workspace(ctx,serial_page,serial_page);
             if (!rc) {
                 rc=lock_workspace(ctx);
                 if (rc) return rc;
