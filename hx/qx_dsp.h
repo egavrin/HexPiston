@@ -35,7 +35,9 @@ void qx_dsp_gdn_matmul_pair(qx_dsp_context *ctx,unsigned m,unsigned n,unsigned k
 
 /* A normalized, rotated Qwen4 query with 16 interleaved 256-channel
    query/gate pairs. keep selects complete four-token groups at this position.
-   A zero return requests FP32 reduction using these same prepared queries. */
+   Supply 1..32 rows or 2/4/6/8 consecutive complete 32-row panels.
+   On zero, retry smaller panels or FP32 using these same prepared queries.
+   A declined call can already have written part of the output. */
 typedef struct {
     const float *q;
     float *out;

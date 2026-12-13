@@ -1,6 +1,6 @@
 /* Four queries times eight heads sharing a KV head fill the 32 rows of
    an HMX activation. Keep score tiles in VTCM, mask/softmax them in place,
-   then pack values over the keys and use the same tiles as activations. */
+   then multiply by the values using the same tiles as activations. */
 #include "qsa_hvx.h"
 #include "qx_dflash.h"
 
@@ -178,68 +178,96 @@ static void qsa_finish_heads(void *arg,unsigned index,unsigned workers) {
     if (qsa_any(bad)) b->bad[index]=1;
 }
 
+/* Keep the score bank sized for one 32-token panel. With more panels,
+   keys and values get separate banks. Each panel uses its own causal
+   depth, with a fixed pitch between output stripes in the value bank. */
+static inline __attribute__((always_inline)) int qsa_panel_hmx(qx_dsp_context *ctx,qsa_batch *b,
+                                               uint16_t *q,const uint16_t *values,unsigned dim) {
+    unsigned depth=dim/32,live=(b->blocks+7)&~7u,panels=(b->count+3)/4;
+    for (unsigned p=0;p<panels;++p) {
+        qsa_pack_queries(b,p*4,(HVX_Vector *)q);
+        HVX_Vector *scores=b->scores+p*b->stride*16;
+        for (unsigned t=0;t<b->blocks;++t) {
+            Q6_mxclracc_hf();
+            const uint16_t *keys=b->weights+t*32*dim;
+            if (depth==DEEP_GROUP) hmx_mac_deep(q,keys);
+            else for (unsigned d=0;d<depth;++d) hmx_mac(q+d*(TILE/2),keys+d*(TILE/2));
+            Q6_bias_mxmem2_A(ctx->vtcm+2*TILE);
+            Q6_mxmem_AR_after_hf(scores+t*16,0);
+            __asm__ volatile("" ::: "memory");
+            ctx->tiles+=depth;
+        }
+        memset(scores+b->blocks*16,0,(live-b->blocks)*TILE);
+    }
+    qx_workers_run(ctx,qsa_softmax,b);
+    for (unsigned i=0;i<QX_WORKER_MAX;++i) if (b->bad[i]) return 0;
+    if (values==b->weights) qx_workers_run(ctx,qsa_pack_values,b);
+    for (unsigned p=0;p<panels;++p) {
+        for (unsigned d=0;d<depth;++d) {
+            Q6_mxclracc_hf();
+            for (unsigned t=0;t<live;t+=8)
+                hmx_mac_deep((const uint16_t *)(b->scores+(p*b->stride+t)*16),values+(d*b->stride+t)*(TILE/2));
+            ctx->tiles+=live;
+            const uint16_t *result=(const uint16_t *)store_hmx_result(ctx);
+            for (unsigned r=0;r<4 && p*4+r<b->count;++r)
+                qx_store_prefill_output(result+r*8*32,8,b->rows[p*4+r].out+b->head*8*dim+d*32,dim);
+        }
+    }
+    qx_workers_run(ctx,qsa_finish_heads,b);
+    for (unsigned i=0;i<QX_WORKER_MAX;++i) if (b->bad[i]) return 0;
+    return 1;
+}
+
 /* The target and draft use the same grouped queries and KV layout.
    Only the head width, query gate and visibility rule differ. */
 static inline __attribute__((always_inline)) int qsa_hmx(qx_dsp_context *ctx,const uint16_t *kv,
                                 const qx_qsa_row *rows,unsigned count,unsigned dim) {
     unsigned total=rows[count-1].pos+1,depth=dim/32;
-    unsigned blocks=(total+31)/32,stride=(blocks+7)&~7u,panels=(count+3)/4;
+    unsigned blocks=(total+31)/32,stride=(blocks+7)&~7u;
+    unsigned batch=count>32?32:count,panels=(batch+3)/4,banks=count>32?2:1;
     if (acquire(ctx,8,HMX_WORKSPACE)) return -1;
     uintptr_t offset=(((uintptr_t)ctx->vtcm+3*TILE+DEEP_BYTES-1)&~(uintptr_t)(DEEP_BYTES-1))-(uintptr_t)ctx->vtcm;
-    unsigned bytes=2*DEEP_BYTES+(depth+panels)*stride*TILE+count*blocks*sizeof(uint32_t);
+    unsigned bytes=2*DEEP_BYTES+(banks*depth+panels)*stride*TILE+count*blocks*sizeof(uint32_t);
     if (ctx->vtcm_bytes<offset+bytes) return 0;
     uint16_t *q=(uint16_t *)(ctx->vtcm+offset);
-    qsa_batch b={.kv=kv,.rows=rows,.count=count,.total=total,.blocks=blocks,.stride=stride,.dim=dim};
+    uint16_t *keys=q+DEEP_BYTES,*values=keys+(banks-1)*depth*stride*(TILE/2);
+    qsa_batch b={.kv=kv,.count=batch,.total=total,.stride=stride,.dim=dim};
     b.tail=q+DEEP_BYTES/2;
-    b.weights=q+DEEP_BYTES;
-    b.scores=(HVX_Vector *)(b.weights+depth*stride*(TILE/2));
-    b.masks=(uint32_t *)(b.scores+panels*stride*16);
-    for (unsigned i=0;i<count;++i)
-        for (unsigned t=0;t<blocks;++t)
-            b.masks[i*blocks+t]=dim==256?qsa_mask(rows+i,t):draft_mask(rows[i].pos+1,t);
-
+    b.scores=(HVX_Vector *)(values+depth*stride*(TILE/2));
+    uint32_t *masks=(uint32_t *)(b.scores+panels*stride*16);
+    /* Give each panel a compact, independent mask. A group contains
+       whole panels only. The one-panel path may have a partial tail. */
+    for (unsigned first=0;first<count;first+=batch) {
+        unsigned n=(rows[first+batch-1].pos+32)/32;
+        for (unsigned i=0;i<batch;++i)
+            for (unsigned t=0;t<n;++t)
+                masks[first*blocks+i*n+t]=dim==256?qsa_mask(rows+first+i,t):draft_mask(rows[first+i].pos+1,t);
+    }
     for (b.head=0;b.head<2;++b.head) {
+        b.blocks=blocks;
+        b.weights=keys;
         qx_workers_run(ctx,qsa_pack_keys,&b);
-        for (unsigned p=0;p<panels;++p) {
-            qsa_pack_queries(&b,p*4,(HVX_Vector *)q);
-            HVX_Vector *scores=b.scores+p*stride*16;
-            for (unsigned t=0;t<blocks;++t) {
-                Q6_mxclracc_hf();
-                const uint16_t *keys=b.weights+t*32*dim;
-                if (depth==DEEP_GROUP) hmx_mac_deep(q,keys);
-                else for (unsigned d=0;d<depth;++d) hmx_mac(q+d*(TILE/2),keys+d*(TILE/2));
-                Q6_bias_mxmem2_A(ctx->vtcm+2*TILE);
-                Q6_mxmem_AR_after_hf(scores+t*16,0);
-                __asm__ volatile("" ::: "memory");
-                ctx->tiles+=depth;
-            }
-            memset(scores+blocks*16,0,(stride-blocks)*TILE);
+        if (banks==2) {
+            b.weights=values;
+            qx_workers_run(ctx,qsa_pack_values,&b);
+            b.weights=keys;
         }
-        qx_workers_run(ctx,qsa_softmax,&b);
-        for (unsigned i=0;i<QX_WORKER_MAX;++i) if (b.bad[i]) return 0;
-        qx_workers_run(ctx,qsa_pack_values,&b);
-        for (unsigned p=0;p<panels;++p) {
-            for (unsigned d=0;d<depth;++d) {
-                Q6_mxclracc_hf();
-                for (unsigned t=0;t<stride;t+=8)
-                    hmx_mac_deep((const uint16_t *)(b.scores+(p*stride+t)*16),b.weights+(d*stride+t)*(TILE/2));
-                ctx->tiles+=stride;
-                const uint16_t *result=(const uint16_t *)store_hmx_result(ctx);
-                for (unsigned r=0;r<4 && p*4+r<count;++r)
-                    qx_store_prefill_output(result+r*8*32,8,rows[p*4+r].out+b.head*8*dim+d*32,dim);
-            }
+        for (unsigned first=0;first<count;first+=batch) {
+            b.rows=rows+first;
+            b.blocks=(b.rows[batch-1].pos+32)/32;
+            b.masks=masks+first*blocks;
+            if (!qsa_panel_hmx(ctx,&b,q,values,dim)) return 0;
         }
-        qx_workers_run(ctx,qsa_finish_heads,&b);
-        for (unsigned i=0;i<QX_WORKER_MAX;++i) if (b.bad[i]) return 0;
     }
     return 1;
 }
 
 int qx_dsp_qsa_prefill(qx_dsp_context *ctx,const uint16_t *kv,const qx_qsa_row *rows,unsigned count) {
-    if (!ctx || !kv || !rows || !count || count>32 || rows[count-1].pos>=4096) return 0;
+    if (!ctx || !kv || !rows || !count || count>256 || (count>32 && count%64) || rows[count-1].pos>=4096) return 0;
     unsigned total=rows[count-1].pos+1;
     for (unsigned i=0;i<count;++i)
-        if (!rows[i].q || !rows[i].out || !rows[i].keep || rows[i].pos>=total) return 0;
+        if (!rows[i].q || !rows[i].out || !rows[i].keep || rows[i].pos>=total ||
+            (count>32 && rows[i].pos+count!=total+i)) return 0;
     return qsa_hmx(ctx,kv,rows,count,256);
 }
 
