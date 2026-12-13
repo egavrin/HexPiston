@@ -234,8 +234,9 @@ static void check_accumulation(qx_dsp_context *ctx,unsigned m,const uint32_t typ
     unsigned grant=ctx->vtcm_bytes;
     ctx->vtcm_bytes=8192;
     assert(qx_dsp_accumulate_expert(ctx,m,rows,weights,types)==0 && !pending);
-    ctx->vtcm_bytes=grant;
     assert(qx_dsp_accumulate_expert(ctx,6,rows,weights,types)==0 && !pending);
+    ctx->vtcm_bytes=grant;
+    assert(qx_dsp_accumulate_expert(ctx,0,rows,weights,types)==0 && !pending);
     assert(qx_dsp_accumulate_expert(ctx,QX_GRAPH_MAX_ROWS+1,rows,weights,types)==0 && !pending);
     float *last=rows[m-1].result;rows[m-1].result=NULL;
     assert(qx_dsp_accumulate_expert(ctx,m,rows,weights,types)==0 && !pending);
@@ -244,6 +245,15 @@ static void check_accumulation(qx_dsp_context *ctx,unsigned m,const uint32_t typ
     for (unsigned i=0;i<m;++i) {
         unsigned j=m-1-i;
         hyper_inject(want+j*STRIDE+1,rows[i].scale,expected+j*H,H);
+    }
+    /* Prefixes of a 7-row projection must match the materialized HMX
+       result, including guards. The reversed rows leave a clean prefix. */
+    if (m==7) for (unsigned n=1;n<=QX_INT_MAX_ROWS;++n) {
+        unsigned first=(m-n)*STRIDE;
+        assert(qx_dsp_accumulate_expert(ctx,n,rows,weights,types)==1 && !pending);
+        for (unsigned i=0;i<first;++i) assert(actual[i]==((int)(i%211)-97)*0x1.0p-8f);
+        assert(!memcmp(actual+first,want+first,n*STRIDE*sizeof(float)));
+        for (unsigned i=first;i<m*STRIDE;++i) actual[i]=((int)(i%211)-97)*0x1.0p-8f;
     }
     const unsigned grants[]={grant,4u<<20,2u<<20};
     for (unsigned t=0;t<(worker_count==8?3u:1u);++t) {

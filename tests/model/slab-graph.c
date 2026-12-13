@@ -267,13 +267,14 @@ static void check_expert_widths(void) {
     assert(slab_expert_width(4096,QG_EXPERTS,tiled_shared)==256);
     for (unsigned count=1;count<=QG_SLAB_MAX;++count) {
         unsigned fallback=slab_expert_width(count,0,tiled);
-        unsigned direct=slab_scatter_width(count,fallback);
+        unsigned direct=slab_scatter_width(count);
         assert(direct>=fallback && direct<=count && direct<=QX_GRAPH_MAX_ROWS);
-        assert(slab_scatter_width(count,fallback<64?fallback:64)<=64);
-        if (count>=QX_GRAPH_MAX_ROWS) assert(direct==QX_GRAPH_MAX_ROWS);
-        else if (count>=QX_PREFILL_MAX_ROWS) assert(direct==count-slab_integer_tail(count));
-        else assert(direct==fallback);
-        if (direct>fallback) assert(slab_integer_tail(count-direct)==slab_integer_tail(count));
+        assert(direct==(count<QX_GRAPH_MAX_ROWS?count:QX_GRAPH_MAX_ROWS));
+        /* A short workspace still uses the materialized path. */
+        unsigned tail=slab_integer_tail(count);
+        if (count>QG_CHUNK+QX_INT_MAX_ROWS && count<QX_PREFILL_MAX_ROWS)
+            assert(fallback==count-tail);
+        if (count>=QX_PREFILL_MAX_ROWS) assert(fallback==QX_PREFILL_MAX_ROWS);
     }
     const uint32_t q2k[]={10,10,12},mixed[]={10,10,21};
     assert(slab_expert_width(33,0,q2k)==33 && slab_expert_width(63,0,q2k)==63 && slab_expert_width(64,0,q2k)==32);

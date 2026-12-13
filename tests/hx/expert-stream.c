@@ -257,24 +257,22 @@ static void check_slab(unsigned grant,int wide,unsigned m,unsigned records) {
         }
     }
     slab.counts[QG_EXPERTS]=m;slab.expert=ids[N-records];
-    /* Build a golden with materialized inputs/outputs, independently of
-       the direct route. Preserve the integer tails at 33, 257 and 515. */
-    uint16_t *x=memalign(128,m*QG_H*2);
-    float *out=memalign(128,m*QG_H*4);
+    /* Use full materialized panels as an independent reference. A short
+       group and the tail of a long one must round in exactly the same way. */
+    uint16_t *x=memalign(128,QG_CHUNK*QG_H*2);
+    float *out=memalign(128,QG_CHUNK*QG_H*4);
     assert(x && out);
-    for (unsigned j=0;j<m;++j) memcpy(x+j*QG_H,tokens[j].input,QG_H*2);
     for (unsigned i=N-records;i<N;++i) {
-        unsigned offset=0;
-        while (offset<lengths[i]) {
-            unsigned n=slab_expert_width(lengths[i]-offset,ids[i],types);
-            if (!wide && n>SLAB_EXPERT_ROWS) n=SLAB_EXPERT_ROWS;
+        for (unsigned offset=0;offset<lengths[i];offset+=QG_CHUNK) {
+            unsigned n=lengths[i]-offset<QG_CHUNK?lengths[i]-offset:QG_CHUNK;
+            for (unsigned j=0;j<n;++j) memcpy(x+j*QG_H,tokens[offset+j].input,QG_H*2);
+            memset(x+n*QG_H,0,(QG_CHUNK-n)*QG_H*2);
             uint32_t tiles=0;
-            assert(!qx_dsp_slab_expert(&ctx,n,0,x+offset*QG_H,weights[i],types,out,NULL,&tiles));
+            assert(!qx_dsp_slab_expert(&ctx,QG_CHUNK,0,x,weights[i],types,out,NULL,&tiles));
             for (unsigned j=0;j<n;++j) {
                 slab_row *r=tokens+offset+j;
                 hyper_inject(r->result,r->route[i],out+j*QG_H,QG_H);
             }
-            offset+=n;
         }
     }
     free(x);free(out);
