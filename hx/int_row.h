@@ -93,6 +93,29 @@ static inline int8_t qx_int_code(float q) {
     return (int8_t)(c < -127 ? -127 : c > 127 ? 127 : c);
 }
 
+/* Only the draft FFN contracts 6,144 channels. With these longer
+   reductions, activation rounding error can accumulate in Q4_K's affine
+   term. Refit the common scale once before packing the final bytes. For
+   fixed units u and rounded codes q the least-squares scale is
+   sum(x*u*q)/sum((u*q)^2). Each group sums 32 products in lane order.
+   This path leaves every target projection on its original quantizer. */
+enum { QX_INT_DRAFT_FFN = 6144 };
+static inline void qx_int_refit(qx_int_row *row,unsigned block,const float *products,
+                                const float *squares,float *inverses) {
+#pragma clang fp contract(off)
+    float sum=0,norm=0;
+    for (unsigned g=0;g<8;++g) {
+        float u=(float)qx_int_unit(row,8*block+g);
+        sum+=products[g]*u;
+        norm+=squares[g]*(u*u);
+    }
+    if (!norm) return;
+    float step=sum/norm;
+    row->scale[block]=step;
+    for (unsigned g=0;g<8;++g)
+        inverses[g]=1.0f/(step*(float)qx_int_unit(row,8*block+g));
+}
+
 /* k is a multiple of 32, at most QX_INT_ROW_K. Returns nonzero for a non-finite input.
    The caller then uses the FP16 path. This is the reference of qx_int_quantize. */
 static inline int qx_int_quantize_scalar(const uint16_t *input, unsigned k, qx_int_row *row) {
@@ -111,6 +134,15 @@ static inline int qx_int_quantize_scalar(const uint16_t *input, unsigned k, qx_i
             }
         }
         qx_int_units(peaks, b, groups, row, inverses);
+        if (k==QX_INT_DRAFT_FFN) {
+            float products[8]={0},squares[8]={0};
+            for (unsigned g=0;g<8;++g) for (unsigned i=0;i<32;++i) {
+                float x=values[32*g+i],q=(float)qx_int_code(x*inverses[g]);
+                products[g]+=x*q;
+                squares[g]+=q*q;
+            }
+            qx_int_refit(row,b,products,squares,inverses);
+        }
         for (unsigned g = 0; g < groups; ++g) {
             int8_t bytes[32];
             int32_t half[2] = {0, 0};
@@ -215,6 +247,23 @@ static inline int qx_int_quantize(const uint16_t *input, unsigned k, qx_int_row 
         memcpy(peaks, &peak, 128);
         for (unsigned g = 0; g < groups; g += 8) qx_int_units(peaks + g, (g0+g)/8, groups-g < 8 ? groups-g : 8, row, inverses + g);
         HVX_Vector inverse = qx_int_load(inverses);
+        if (k==QX_INT_DRAFT_FFN) {
+            HVX_Vector products=zero,squares=zero;
+            for (unsigned i=0;i<32;++i) {
+                HVX_Vector scaled=Q6_Vsf_vmpy_VsfVsf(x[i],inverse);
+                HVX_Vector round=Q6_V_vmux_QVV(Q6_Q_vcmp_gt_VsfVsf(zero,scaled),down,up);
+                HVX_Vector code=Q6_Vw_equals_Vsf(Q6_Vsf_vadd_VsfVsf(scaled,round));
+                HVX_Vector q=Q6_Vsf_equals_Vw(Q6_Vw_vmin_VwVw(Q6_Vw_vmax_VwVw(code,least),most));
+                products=Q6_Vsf_vadd_VsfVsf(products,Q6_Vsf_vmpy_VsfVsf(q,x[i]));
+                squares=Q6_Vsf_vadd_VsfVsf(squares,Q6_Vsf_vmpy_VsfVsf(q,q));
+            }
+            // Final codes have not been packed yet. Reuse two scratch vectors.
+            float *p=row->work+1024;
+            memcpy(p,&products,128);
+            memcpy(p+32,&squares,128);
+            for (unsigned g=0;g<32;g+=8) qx_int_refit(row,(g0+g)/8,p+g,p+32+g,inverses+g);
+            inverse=qx_int_load(inverses);
+        }
         /* Word c of group g holds values 4c to 4c+3. */
         for (unsigned i = 0; i < 32; ++i) {
             HVX_Vector q = Q6_Vsf_vmpy_VsfVsf(x[i], inverse);
