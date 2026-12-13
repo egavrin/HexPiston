@@ -2,6 +2,7 @@
    The DMA stub copies memory on wait and can fail one start, one wait, or every wait from one on.
    The row-major kernel and the routed expert run the production code of compact.o and kernel.o. */
 #include <assert.h>
+#include <hexagon_sim_timer.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -152,7 +153,8 @@ static void fill_rows(unsigned type,unsigned k,uint8_t *raw,size_t count,uint32_
         }
         return;
     }
-    unsigned block=stride/(k/256),at=type==10?80:type==14?208:0,count_d=type==14||type==16||type==22?1:2;
+    unsigned block=stride/(k/256),at=type==10?80:type==11?108:type==14?208:0;
+    unsigned count_d=type==11||type==14||type==16||type==22?1:2;
     for (size_t b=0;b<bytes;b+=block)
         for (unsigned c=0;c<count_d;++c) { raw[b+at+2*c]=0; raw[b+at+2*c+1]=0x20; }
 }
@@ -427,6 +429,53 @@ static void check_extended(unsigned m) {
     assert(!memcmp(reference,streamed,m*2048*sizeof(float)) && !copy_dma.active);
 }
 
+/* The phone's v5 layout uses the Q3_K down projection. Gate/up see
+   the same input across experts, while every intermediate is different.
+   Compare an uncached pointer with a resident session and a 40-bit source.
+   Scratch must not escape into the live DMA ring, or displace the cached
+   activation with a unique intermediate. */
+static void check_v5(void) {
+    enum { BYTES=1138688, GATE_UP=1024*672 };
+    static const uint32_t types[3]={QX_TYPE_Q2_K_TILED,QX_TYPE_Q2_K_TILED,QX_TYPE_Q3_K_TILED};
+    uint32_t state=897;
+    assert(qx_dsp_row_bytes(11,512)*2048+GATE_UP==BYTES);
+    fill_rows(10,2048,source,1024,&state);
+    fill_rows(11,512,source+GATE_UP,2048,&state);
+    qx_k_tile_rows(10,1024,2048,tiled,source,1);
+    qx_k_tile_rows(11,2048,512,tiled+GATE_UP,source+GATE_UP,1);
+    extended_bytes=tiled;
+    source_begin=tiled;source_end=tiled+BYTES;
+    ring_begin=vtcm+(2u<<20);ring_end=vtcm+VTCM_BYTES;
+    unsigned defects=0;
+    for (unsigned m=1;m<=QX_INT_MAX_ROWS;++m) {
+        qx_dsp_context ref={.expert_pipeline_mode=QX_EXPERT_REFERENCE};
+        int_inputs(&state,2048,input);
+        assert(!qx_dsp_compact_expert(&ref,m,input,tiled,types,reference));
+        assert(!qx_dsp_release(&ref));
+        qx_row_cache cache={0};
+        qx_dsp_context ctx={.stream_dma=dma,.stream_rows=counters,.row_cache=&cache};
+        memset(vtcm,0x5d,sizeof(vtcm));
+        memset(counters,0,sizeof(counters));starts=waits=0;
+        uint64_t cycles=0;
+        for (unsigned pass=0;pass<2;++pass) {
+            uint64_t start=hexagon_sim_read_pcycles();
+            assert(!qx_dsp_extended_expert(&ctx,m,input,EXTENDED_VA,BYTES,types,streamed));
+            cycles+=hexagon_sim_read_pcycles()-start;
+            assert(!memcmp(reference,streamed,m*2048*sizeof(float)));
+            assert(!ctx.extended && !ctx.stream_expert && !ctx.expert_banks);
+        }
+        assert(starts==32 && waits==32 && counters[2]==6144 && !counters[3]);
+        printf("v5 m=%u cycles2=%llu heap=%u row_hits=%u row_misses=%u\n",m,
+               (unsigned long long)cycles,(unsigned)qx_dsp_expert_heap_bytes(&ctx),
+               (unsigned)cache.hits,(unsigned)cache.misses);
+        defects+=qx_dsp_expert_heap_bytes(&ctx)!=0 || cache.hits!=1 || cache.misses!=1;
+        assert(!qx_dsp_release(&ctx));
+        qx_row_cache_free(&cache);
+    }
+    assert(!defects);
+    puts("PASS v5 Q2_K/Q3_K expert, 1..6 rows, no intermediate heap allocation or row-cache pollution");
+}
+
 /* The head pick equals a scalar scan of the window logits: the first row with the largest value. */
 static void check_pick(void) {
     static float logits[512] __attribute__((aligned(128)));
@@ -487,6 +536,7 @@ static void check_six_rows(void) {
 }
 
 int main(void) {
+    check_v5();
     check_pick();
     check_six_rows();
     puts("PASS six head and dense rows take the integer routes and equal one row each");
