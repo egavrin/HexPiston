@@ -41,9 +41,9 @@ static inline void dense_int_tail(unsigned rows,unsigned k,const uint8_t *panel,
 #pragma clang loop unroll(full)
             for (unsigned c=0;c<4;++c) {
                 uint16_t bits=(uint16_t)(block[c]|block[4+c]<<8);
-                __fp16 d; memcpy(&d,&bits,2);
+                HVX_Vector scale=Q6_V_lo_W(Q6_Wsf_vcvt_Vhf(Q6_Vh_vsplat_R(bits)));
                 HVX_Vector code=Q6_Vsf_equals_Vw(Q6_Vw_vasr_VwR(Q6_Vw_vasl_VwR(codes,24-8*c),24));
-                acc[c]=Q6_Vsf_vadd_VsfVsf(acc[c],Q6_Vsf_vmpy_VsfVsf(Q6_Vsf_vmpy_VsfVsf(code,values),qx_int_splat((float)d)));
+                acc[c]=Q6_Vsf_vadd_VsfVsf(acc[c],Q6_Vsf_vmpy_VsfVsf(Q6_Vsf_vmpy_VsfVsf(code,values),scale));
             }
         }
         for (unsigned c=0;c<4;++c) out[(size_t)j*stride+c]=qx_int_total(acc[c]);
