@@ -141,6 +141,8 @@ typedef struct {
     float ready[QG_TOP+1][QG_H];
     uint16_t input[QG_H];
     unsigned checked,ready_called,ready_mask,filled,group_end;
+    unsigned indexed;
+    uint8_t selected[QG_EXPERTS];
     routed_stage_record stage[QG_TOP];
     unsigned stage_remaining;
 } routed_batch;
@@ -1167,6 +1169,7 @@ static void route_scores(float *scores,const float *x,const void *w,int bf16) {
 /* Keep the aligned activation tile on the 256 KiB queue stack. A worker
    owns only its partition of the output and reads the same six rows. */
 static __attribute__((noinline)) void route(qx_dsp_context *ctx,graph *g,const void *w,int bf16,uint32_t *ids) {
+    if (g->batch) g->batch->indexed=0;
 #if defined(__HEXAGON_ARCH__) && __HEXAGON_ARCH__ >= 81
     float input[QX_INT_MAX_ROWS][QG_H] __attribute__((aligned(128)));
     float tile[QX_INT_MAX_ROWS][QG_EXPERTS+1];

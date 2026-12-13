@@ -1,5 +1,21 @@
 static int resident_expert_selected(const graph *g,unsigned expert) {
     if (g->running==QG_SLAB_START) return g->slab->counts[expert]!=0;
+    /* Verification visits the same 256 IDs for execution and lookahead.
+       All groups of a layer share the router output, including after a
+       yield or a host read. Rebuild the union on the next router call. */
+    routed_batch *b=g->batch;
+    if (b) {
+        if (!b->indexed) {
+            memset(b->selected,0,sizeof(b->selected));
+            for (unsigned j=0;j<g->count;++j)
+                for (unsigned k=0;k<QG_TOP;++k) {
+                    unsigned e=g->rows[j].experts[k];
+                    if (e<QG_EXPERTS) b->selected[e]=1;
+                }
+            b->indexed=1;
+        }
+        return b->selected[expert];
+    }
     for (unsigned j=0;j<g->count;++j)
         for (unsigned k=0;k<QG_TOP;++k)
             if (g->rows[j].experts[k]==expert) return 1;
