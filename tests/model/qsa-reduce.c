@@ -104,6 +104,8 @@ int main(void) {
         for (unsigned i=0;i<POSITIONS*1024;++i) noise(&state);
         for (unsigned j=0;j<2;++j) for (unsigned i=0;i<16*512;++i) rows[j].qkv[i]=rows[j+2].qkv[i]=noise(&state);
     }
+    free(rows);
+    free(c.kv);
     printf("%s qsa_reduce bit-equal to the former head loop\n",failures?"FAIL":"PASS");
     return failures!=0;
 }
