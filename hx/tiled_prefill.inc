@@ -38,26 +38,60 @@ static void expand_prefill_bank(void *arg,unsigned index,unsigned workers) {
     }
 }
 
-int qx_dsp_tiled_prefill(qx_dsp_context *ctx,unsigned type,unsigned m,unsigned n,unsigned k,
-                         const uint16_t *input,const uint8_t *weights,float *out) {
+enum prefill_stage { PREFILL_LINEAR, PREFILL_GATE_UP, PREFILL_DOWN };
+enum { EXPERT_H=2048, EXPERT_F=512 };
+typedef struct {
+    const HVX_Vector *pairs;
+    HVX_Vector *out;
+    unsigned panels;
+} swiglu_tiles;
+
+/* A pair of FP16 HMX output tiles already interleaves adjacent token
+   rows in the order required by the next HMX activation. Convert both
+   halves to FP32 for SwiGLU, then round once back into that same order. */
+static void pack_expert_middle(void *arg,unsigned index,unsigned workers) {
+    const swiglu_tiles *job=arg;
+    enum { VECTORS=EXPERT_F*WIDTH/64 };
+    for (unsigned p=0;p<job->panels;++p) {
+        const HVX_Vector *gate=job->pairs+p*2*VECTORS;
+        for (unsigned i=index;i<VECTORS;i+=workers) {
+            HVX_VectorPair g=Q6_Wsf_vcvt_Vhf(gate[i]);
+            HVX_VectorPair u=Q6_Wsf_vcvt_Vhf(gate[i+VECTORS]);
+            HVX_Vector a=Q6_Vsf_vmpy_VsfVsf(qx_silu_hvx(Q6_V_lo_W(g)),Q6_V_lo_W(u));
+            HVX_Vector b=Q6_Vsf_vmpy_VsfVsf(qx_silu_hvx(Q6_V_hi_W(g)),Q6_V_hi_W(u));
+            job->out[p*VECTORS+i]=Q6_Vhf_vcvt_VsfVsf(a,b);
+        }
+    }
+}
+
+static int project_tiled(qx_dsp_context *ctx,unsigned type,unsigned m,unsigned n,unsigned k,
+                         const uint16_t *input,const uint8_t *weights,float *out,enum prefill_stage stage) {
     unsigned base=qx_k_tile_base(type);
     if (!base || m<=QX_INT_MAX_ROWS || m>QX_PREFILL_MAX_ROWS || n<WIDTH || n>248320 ||
         (base!=8 && n%WIDTH) || !k || k%256 || k>8192 ||
-        !ctx || !input || !weights || !out) return 0;
+        !ctx || (!input && stage!=PREFILL_DOWN) || !weights || !out) return 0;
     unsigned panels=(m+WIDTH-1)/WIDTH,columns=(n+WIDTH-1)/WIDTH,depth=k/WIDTH;
     unsigned stripe_words=WIDTH*k,stripe_bytes=stripe_words*2;
     /* The original non-streaming path still works with a smaller grant. */
     int rc=acquire(ctx,depth,HMX_WORKSPACE);
     if (rc) return -1;
     uintptr_t offset=(((uintptr_t)ctx->vtcm+3*TILE+DEEP_BYTES-1)&~(uintptr_t)(DEEP_BYTES-1))-(uintptr_t)ctx->vtcm;
-    if (ctx->vtcm_bytes<offset+(panels+2)*stripe_bytes) return 0;
-    unsigned batch=(ctx->vtcm_bytes-offset-panels*stripe_bytes)/(2*stripe_bytes);
+    /* Gate/up tiles live after the first projection's activations. The
+       next projection packs its smaller input below them before reusing
+       that storage for weights. Both calls share a locked VTCM grant. */
+    unsigned reserve=stage==PREFILL_GATE_UP?panels*WIDTH*2*EXPERT_F*sizeof(uint16_t):0;
+    if (ctx->vtcm_bytes<offset+(panels+2)*stripe_bytes+reserve) return 0;
+    unsigned batch=(ctx->vtcm_bytes-offset-panels*stripe_bytes-reserve)/(2*stripe_bytes);
     if (batch>16) batch=16;
     if (batch>columns) batch=columns;
     uint16_t *a=(uint16_t *)(ctx->vtcm+offset);
-    uint16_t *banks=a+panels*stripe_words;
+    uint16_t *banks=a+panels*stripe_words+reserve/sizeof(uint16_t);
+    uint16_t *pairs=stage==PREFILL_LINEAR?NULL:a+panels*WIDTH*EXPERT_H;
     QX_PROFILE_START(ctx,pack);
-    for (unsigned p=0;p<panels;++p)
+    if (stage==PREFILL_DOWN) {
+        swiglu_tiles job={(const HVX_Vector *)pairs,(HVX_Vector *)a,panels};
+        qx_workers_run(ctx,pack_expert_middle,&job);
+    } else for (unsigned p=0;p<panels;++p)
         qx_pack_prefill_input(a+p*stripe_words,input+p*stripe_words,span(m-p*WIDTH),k);
     QX_PROFILE_END(ctx,pack,QX_DSP_ACTIVATION_PACK);
 
@@ -84,7 +118,11 @@ int qx_dsp_tiled_prefill(qx_dsp_context *ctx,unsigned type,unsigned m,unsigned n
                         hmx_mac_deep(a+p*stripe_words+t*(TILE/2),weight+t*(TILE/2));
                     ctx->tiles+=depth;
                     unsigned col=(first-batch+j)*WIDTH;
-                    direct_store(ctx,span(m-p*WIDTH),span(n-col),out+p*WIDTH*n+col,n);
+                    if (stage==PREFILL_GATE_UP) {
+                        Q6_bias_mxmem2_A(ctx->vtcm+2*TILE);
+                        Q6_mxmem_AR_after_hf(pairs+(p*n+col)*WIDTH,0);
+                        __asm__ volatile("" ::: "memory");
+                    } else direct_store(ctx,span(m-p*WIDTH),span(n-col),out+p*WIDTH*n+col,n);
                 }
             }
         }
@@ -98,15 +136,23 @@ int qx_dsp_tiled_prefill(qx_dsp_context *ctx,unsigned type,unsigned m,unsigned n
     return 1;
 }
 
-/* Gate and up occupy adjacent panels of the same format in a v5 record.
-   The full output allocation is twice the size of the fused intermediate,
-   so its first half can hold gate/up until the SiLU pass finishes. */
+int qx_dsp_tiled_prefill(qx_dsp_context *ctx,unsigned type,unsigned m,unsigned n,unsigned k,
+                         const uint16_t *input,const uint8_t *weights,float *out) {
+    return project_tiled(ctx,type,m,n,k,input,weights,out,PREFILL_LINEAR);
+}
+
+/* Gate and up occupy adjacent panels of the same format in a v5 record. */
 static int tiled_prefill_expert(qx_dsp_context *ctx,unsigned m,const uint16_t *x,const uint8_t *weights,
                                 const uint32_t types[3],float *y) {
-    enum { H=2048,F=512 };
+    enum { H=EXPERT_H,F=EXPERT_F };
     if (m<=QX_INT_MAX_ROWS || m>QX_PREFILL_MAX_ROWS || types[0]!=types[1] ||
         !qx_k_tile_base(types[0]) || !qx_k_tile_base(types[2])) return 0;
-    int handled=qx_dsp_tiled_prefill(ctx,types[0],m,2*F,H,x,weights,y);
+    int handled=project_tiled(ctx,types[0],m,2*F,H,x,weights,y,PREFILL_GATE_UP);
+    if (handled<0) return handled;
+    if (handled) return project_tiled(ctx,types[2],m,H,F,NULL,
+                                     weights+2*F*qx_dsp_row_bytes(types[0],H),y,PREFILL_DOWN);
+    /* A small grant can still fit the original two separate projections. */
+    handled=qx_dsp_tiled_prefill(ctx,types[0],m,2*F,H,x,weights,y);
     if (handled<=0) return handled;
     uint16_t *middle=memalign(128,m*F*sizeof(*middle));
     if (!middle) return 0;
