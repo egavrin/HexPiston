@@ -83,6 +83,34 @@ static void slab_load_rows(prefill_slab *s,unsigned offset,unsigned count,token_
         memcpy(rows[i].hyper,r->hyper,sizeof(r->hyper)); rows[i].token=r->token;
     }
 }
+typedef struct { prefill_slab *slab; unsigned offset,count; token_row *rows; } slab_io;
+static void slab_load_job(void *arg,unsigned index,unsigned workers) {
+    const slab_io *j=arg;
+    unsigned first=j->count*index/workers,end=j->count*(index+1)/workers;
+    if (end>first) slab_load_rows(j->slab,j->offset+first,end-first,j->rows+first);
+}
+static void slab_load(qx_dsp_context *ctx,prefill_slab *s,unsigned offset,unsigned count,token_row *rows) {
+    slab_io job={s,offset,count,rows};
+    graph_rows_run(ctx,count,slab_load_job,&job);
+}
+static void slab_save_job(void *arg,unsigned index,unsigned workers) {
+    const slab_io *j=arg;
+    for (unsigned i=index;i<j->count;i+=workers) {
+        slab_row *r=slab_at(j->slab,j->offset+i);
+        const token_row *src=j->rows+i;
+        memcpy(r->hyper,src->hyper,sizeof(r->hyper));
+        qx_half_rows(src->mixed,QG_H,r->input);
+        memset(r->result,0,sizeof(r->result));
+    }
+}
+static void slab_advance_job(void *arg,unsigned index,unsigned workers) {
+    prefill_slab *s=arg;
+    for (unsigned i=index;i<s->count;i+=workers) {
+        slab_row *r=slab_at(s,i);
+        inject(r->hyper,r->inject,r->result);
+    }
+}
+
 static token_row *slab_rows(graph *g) {
     return slab_group_rows(g,g->slab->panel);
 }
@@ -95,7 +123,7 @@ static int slab_panel(qx_dsp_context *ctx,graph *g,const qg_request *p) {
     slab_position(g,s->cursor); g->count=p->rows;
     if (prepare_rows(g,g->count)) return -2;
     QX_PROFILE_START(ctx,start);
-    slab_load_rows(s,s->cursor,g->count,g->rows);
+    slab_load(ctx,s,s->cursor,g->count,g->rows);
     QX_PROFILE_END(ctx,start,QX_DSP_ACTIVATION);
     s->stage=SLAB_PANEL_ACTIVE; return 0;
 }
@@ -107,15 +135,15 @@ static int slab_save(qx_dsp_context *ctx,graph *g) {
     QX_PROFILE_START(ctx,start);
     for (unsigned i=0;i<g->count;++i) {
         slab_row *r=slab_at(s,s->cursor+i); token_row *src=rows+i;
-        memcpy(r->hyper,src->hyper,sizeof(r->hyper)); memcpy(r->inject,src->down+256,sizeof(r->inject));
+        memcpy(r->inject,src->down+256,sizeof(r->inject));
         memcpy(r->route,src->route,sizeof(r->route)); r->shared=src->shared;
         for (unsigned k=0;k<QG_TOP;++k) {
             unsigned e=src->experts[k]; if (e>=QG_EXPERTS) return -1;
             r->expert[k]=e; ++s->counts[e];
         }
-        qx_half_rows(src->mixed,QG_H,r->input);
-        memset(r->result,0,sizeof(r->result));
     }
+    slab_io job={s,s->cursor,g->count,rows};
+    graph_rows_run(ctx,g->count,slab_save_job,&job);
     QX_PROFILE_END(ctx,start,QX_DSP_ACTIVATION);
     s->cursor+=g->count; s->stage=SLAB_PANELS; return 0;
 }
@@ -157,6 +185,20 @@ static unsigned slab_expert_width(unsigned rows,unsigned e,const uint32_t types[
     }
     return rows<QG_CHUNK?rows:QG_CHUNK;
 }
+typedef struct {
+    slab_row *const *rows;
+    unsigned count;
+    uint16_t *input;
+    const float *output,*scales;
+} slab_expert_io;
+static void slab_expert_rows(void *arg,unsigned index,unsigned workers) {
+    const slab_expert_io *job=arg;
+    for (unsigned i=index;i<job->count;i+=workers) {
+        slab_row *r=job->rows[i];
+        if (job->input) memcpy(job->input+i*QG_H,r->input,sizeof(r->input));
+        else hyper_inject(r->result,job->scales[i],job->output+i*QG_H,QG_H);
+    }
+}
 static int slab_apply_expert(qx_dsp_context *ctx,graph *g,unsigned e,const uint8_t *weights,
                              const uint32_t types[3],unsigned limit,const routed_stage_record *staged) {
     prefill_slab *s=g->slab;
@@ -178,8 +220,9 @@ static int slab_apply_expert(qx_dsp_context *ctx,graph *g,unsigned e,const uint8
                 unsigned entry=s->members[s->starts[e]+row]; row=entry/QG_TOP; rank=entry%QG_TOP;
             }
             rows[i]=slab_at(s,row); scales[i]=e==QG_EXPERTS?rows[i]->shared:rows[i]->route[rank];
-            memcpy(input+i*QG_H,rows[i]->input,sizeof(rows[i]->input));
         }
+        slab_expert_io job={rows,n,input,output,scales};
+        graph_rows_run(ctx,n,slab_expert_rows,&job);
         QX_PROFILE_END(ctx,gather,QX_DSP_ACTIVATION);
         qx_expert_dma_counts dma={0};
         uint32_t wide_tiles=0;
@@ -195,8 +238,10 @@ static int slab_apply_expert(qx_dsp_context *ctx,graph *g,unsigned e,const uint8
         s->dma.handoffs+=dma.handoffs;
         record_peak(g,qx_dsp_expert_heap_bytes(ctx));
         QX_PROFILE_START(ctx,reduce);
-        for (unsigned i=0;i<n;++i)
-            hyper_inject(rows[i]->result,scales[i],output+i*QG_H,QG_H);
+        /* The router selects distinct experts per row. Complete this
+           reduction before starting the next expert in ID order. */
+        job.input=NULL;
+        graph_rows_run(ctx,n,slab_expert_rows,&job);
         QX_PROFILE_END(ctx,reduce,QX_DSP_SLAB_REDUCE);
         s->expert_offset+=n;
         if (one_batch) break;
@@ -237,7 +282,7 @@ static int slab_command(qx_dsp_context *ctx,graph *g,unsigned op,const qg_reques
     case QG_SLAB_ADVANCE: {
         if (s->stage!=SLAB_GROUPED || s->expert!=QG_EXPERTS+1) return -1;
         QX_PROFILE_START(ctx,start);
-        for (unsigned i=0;i<s->count;++i) { slab_row *r=slab_at(s,i); inject(r->hyper,r->inject,r->result); }
+        graph_rows_run(ctx,s->count,slab_advance_job,s);
         QX_PROFILE_END(ctx,start,QX_DSP_ADVANCE);
         memset(s->counts,0,sizeof(s->counts)); s->cursor=0;
         s->stage=++s->layer==40?SLAB_COMPLETE:SLAB_PANELS;

@@ -582,16 +582,44 @@ static int begin(graph *g,const qg_request *p,const uint8_t *data,size_t bytes) 
     return 0;
 }
 
+/* Each job writes disjoint rows and joins before the graph advances.
+   A one-row decode stays on the queue thread. */
+static inline void graph_rows_run(qx_dsp_context *ctx,unsigned count,qx_worker_job job,void *args) {
+#if defined(__hexagon__) || defined(QG_ROW_WORKERS)
+    if (ctx && count>=4) { qx_workers_run(ctx,job,args); return; }
+#else
+    (void)ctx; (void)count;
+#endif
+    job(args,0,1);
+}
+
+typedef struct {
+    token_row *rows;
+    unsigned count,src,k;
+    uint16_t *a;
+    const float *y;
+    const qg_request *p;
+} projection_io;
+static void projection_rows(void *arg,unsigned index,unsigned workers) {
+    const projection_io *j=arg;
+    const qg_request *p=j->p;
+    unsigned first=j->count*index/workers,end=j->count*(index+1)/workers;
+    for (unsigned i=first;i<end;++i) {
+        if (p) memcpy(reg(j->rows+i,p->dst)+p->start,j->y+i*p->rows,p->rows*sizeof(float));
+        else qx_half_rows(reg(j->rows+i,j->src),j->k,j->a+i*j->k);
+    }
+}
 static void matrix_input(qx_dsp_context *ctx,token_row *rows,unsigned src,unsigned m,unsigned k,uint16_t *a) {
     QX_PROFILE_START(ctx,input_start);
-    for (unsigned j=0;j<m;++j) qx_half_rows(reg(rows+j,src),k,a+j*k);
+    projection_io job={.rows=rows,.count=m,.src=src,.k=k,.a=a};
+    graph_rows_run(ctx,m,projection_rows,&job);
     QX_PROFILE_END(ctx,input_start,QX_DSP_PROJECTION_IO);
 }
 
 static void matrix_output(qx_dsp_context *ctx,token_row *rows,const qg_request *p,unsigned m,const float *y) {
     QX_PROFILE_START(ctx,output_start);
-    for (unsigned j=0;j<m;++j)
-        memcpy(reg(rows+j,p->dst)+p->start,y+j*p->rows,p->rows*sizeof(*y));
+    projection_io job={.rows=rows,.count=m,.y=y,.p=p};
+    graph_rows_run(ctx,m,projection_rows,&job);
     QX_PROFILE_END(ctx,output_start,QX_DSP_PROJECTION_IO);
 }
 
@@ -788,9 +816,13 @@ static void inject_norm(graph *g,const float *w) {
     }
 }
 
-static void hyper(graph *g,unsigned op,const float *w) {
-    for (unsigned j=0; j<g->count; ++j) {
-        token_row *r=g->rows+j;
+typedef struct { token_row *rows; unsigned count,op; const float *w; } hyper_job;
+static void hyper_rows(void *arg,unsigned index,unsigned workers) {
+    const hyper_job *job=arg;
+    unsigned op=job->op;
+    const float *w=job->w;
+    for (unsigned j=index; j<job->count; j+=workers) {
+        token_row *r=job->rows+j;
         if (op==QG_HC_DOWN) {
             hyper_silu_quarter(r->down,256);
             for (unsigned i=256; i<260; ++i) r->down[i]=2*qx_sigmoid(r->down[i]*0.25f);
@@ -1638,7 +1670,8 @@ static int command_impl(qx_dsp_context *ctx,void **state,uint32_t op,const void 
     case QG_HC_NORM: case QG_HC_DOWN: case QG_HC_MIX: case QG_INJECT: {
         if (no || bytes!=(op==QG_HC_NORM ? QG_X*4 : 0)) return -1;
         QX_PROFILE_START(ctx,start);
-        hyper(g,op,w);
+        hyper_job job={g->rows,g->count,op,w};
+        graph_rows_run(ctx,g->count,hyper_rows,&job);
         QX_PROFILE_END(ctx,start,QX_DSP_HYPER);
         if (op==QG_HC_MIX && p.flag) return df_capture(g,p.layer,p.flag-1);
         return 0;

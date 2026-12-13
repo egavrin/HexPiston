@@ -126,7 +126,7 @@ static int slab_step(qx_dsp_context *ctx,graph *g,qg_slab_reply *reply) {
                 if (panels>s->group_capacity) panels=s->group_capacity;
                 if (!rc && s->extra_rows && panels && slab_group_prefix(g)) {
                     QX_PROFILE_START(ctx,load);
-                    slab_load_rows(s,s->cursor+QG_CHUNK,(panels-1)*QG_CHUNK,s->extra_rows);
+                    slab_load(ctx,s,s->cursor+QG_CHUNK,(panels-1)*QG_CHUNK,s->extra_rows);
                     QX_PROFILE_END(ctx,load,QX_DSP_ACTIVATION);
                     s->phase=SLAB_PREFIX; s->group_panels=panels;
                 }
