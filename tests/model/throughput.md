@@ -10,13 +10,15 @@ Each [run](results/oppo-prefill.csv) used the same CPH2765, v5 Q3_K pack, tokeni
 
 Each run uses 33 predictions without a draft. The 3,340-token input makes 1,068,800 expert assignments, eight per token in each of 40 layers. The table reports prompt tokens/s.
 
-| Prompt tokens | GDN `862da19` | Grouped router `426265b` | Short experts `456ec6e` | Fused normalization `da7ab67` |
-|---:|---:|---:|---:|---:|
-| 77 | 36.93 | 23.62 | 37.29 | 36.17 |
-| 1,224 | 206.56 | 182.12 | 208.96 | 211.54 |
-| 3,340 | 277.46 / 283.34 | 286.35 / 253.53 / 292.10 / 278.85 | 294.78 / 272.00 | 310.88 / 300.08 |
+| Prompt tokens | Short experts `456ec6e` | Fused normalization `da7ab67` | Layer lookahead `d025ed8` |
+|---:|---:|---:|---:|
+| 77 | 37.29 | 36.17 | 36.84 |
+| 1,224 | 208.96 | 211.54 / 208.13 | 256.86 / 247.28 |
+| 3,340 | 294.78 / 272.00 | 310.88 / 300.08 / 301.00 | 311.52 / 308.72 |
 
-The 3,340-token target is 6.680 s. The latest runs took 10.744 and 11.130 s, with `456ec6e` at 11.554 s between them. A separate profile measured 9.843 s on the DSP out of 10.934 s total. Experts and routing took 2.930 s, dense projections including fused normalization 2.609 s, Gated DeltaNet 1.390 s and sparse attention 1.249 s. I/O stalls and temperature varied.
+The lookahead runs on 1,224 tokens took 4.765 and 4.950 s. The previous build took 5.881 s between them. On 3,340 tokens they took 10.722 and 10.819 s, with the previous build at 11.096 s between them. The goal is 6.680 s. The DSP alone took 9.825 and 9.982 s.
+
+For prompts of at least 1,024 tokens, idle readers stage the next layer during dense work. The first 36 records go directly into the existing cache. The rest use up to 239 MiB of temporary aligned storage on v5 Q3_K, released before decode. Only requested records move from there into cache slots. The prefill read counter rose from 12.07 to 13.29–13.30 GB on 1,224 tokens and from 12.73 to 13.31 GB on 3,340 tokens. The counter includes unused reads. The 32 decode steps read 8.15 GB versus 8.16 GB on the medium input and 7.92–7.96 GB versus 7.95 GB on the long input.
 
 For an 8 MiB grant with large pages, the 8,192-to-260 projections keep all nine weight strips in VTCM. Workers normalize three 32-row panels at a time and write both FP32 values for mixing and FP16 pairs for HMX. The previous panels run concurrently. The 33 predictions and output bytes matched `456ec6e` at each length.
 
@@ -60,7 +62,7 @@ At `862da19`, the same input generated a different continuation. The target alon
 
 At `456ec6e` the target ran at 7.90 and 8.02 tokens/s. The Q4_K draft accepted 76 of 97 proposals in 52 rounds, reaching 9.45 and 11.08 tokens/s. Both pairs produced identical 129 IDs and bytes. For comparison with short-context results, the 77-token prompt produced 9.00 and 9.88 tokens/s with the same output length. The draft accepted 60 of 112 proposals in 68 rounds. It matched all target IDs and bytes.
 
-At `da7ab67`, the 1,224-token prompt reached 8.02 tokens/s without a draft and 10.94 with Q4_K. All 129 predictions and output bytes matched `456ec6e` in both runs.
+At `da7ab67`, the 1,224-token prompt reached 8.02 tokens/s without a draft and 10.94 with Q4_K. With `d025ed8`, the pair reached 6.24 and 10.49. All 129 predictions and output bytes matched `456ec6e` throughout. The lookahead buffer is released before these decode timings.
 
 ### Output quality
 
