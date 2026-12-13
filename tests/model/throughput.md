@@ -15,14 +15,21 @@ The phone ran each text with 3,340 input tokens and 129 predictions. Decode coun
 | README | `6b0dfd4` target alone | 293.89 | 9.30 |
 | README | `6b0dfd4` Q4_K | 307.29 / 297.35 | 19.54 / 19.41 |
 | README | `fa9c1af` Q4_K with lookup | 300.21 / 295.39 | 21.72 / 20.38 |
+| README | `9409a17` Q4_K | 300.43 | 22.65 |
+| README | `0efc936` Q4_K | 297.44 | 23.05 |
 | Library log in Russian | `6b0dfd4` target alone | 292.32 | 9.31 |
 | Library log in Russian | `6b0dfd4` Q4_K | 298.38 / 300.04 | 11.19 / 11.45 |
 | Library log in Russian | `fa9c1af` Q4_K with lookup | 296.84 / 296.67 | 11.90 / 12.63 |
+| Library log in Russian | `9409a17` Q4_K | 296.45 | 12.21 |
+| Library log in Russian | `0efc936` Q4_K | 300.20 | 12.46 |
 
-**The two tasks exercise different behavior.** The model continues the README instead of summarizing it. The last 122 predictions repeat a passage from the prompt. On the library log the model writes a report. Each pair of numbers gives the runs in chronological order. Variation in prefill also reflects file cache and temperature. Both changes below affect decode only.
+**The two tasks exercise different behavior.** The model continues the README instead of summarizing it. The last 122 predictions repeat a passage from the prompt. On the library log the model writes a report. Each pair of numbers gives the runs in chronological order. Variation in prefill also reflects file cache and temperature. The lookup policy and Q8 scale change affect decode only.
 
 - `6b0dfd4` copies each 2,048-value expert sum with HVX. At 4,480 MiB the mean six-position verification time on the README fell from 259.3 to 241.4 ms. The Russian task averaged 139.3 then 132.8 ms over all widths.
 - `fa9c1af` proposes from committed tokens when the last 12 tokens match. With a six-token match it requires agreement with the draft before extending it. The target still verifies every proposal. The README went from 97 accepted out of 104 proposals in 30 rounds to 101 of 102 in 26, with one final unassisted step in both cases. It used lookup 19 times and skipped the draft network 18 times. The library log went from 58 of 78 in 70 rounds to 65 of 89 in 63. Four rounds used lookup and one skipped the network. On the 1,224-token case lookup never fired, with 216.35 / 15.35 tokens/s and the same 76 accepted out of 97 in 52 rounds.
+- `9409a17` uses the same bounded HVX copy for the activation cache, the convolution ring and the PLE snapshots. `0efc936` broadcasts each FP16 scale of the four Q8 injection channels in HVX. On the README the 20 full-width rounds averaged 74.9 then 68.9 ms in dense projections and 234.0 then 229.3 ms in the complete target check. On the library log the 23 anchor-only rounds still pay for a draft and a regular decode.
+
+The 1,224-token run at `0efc936` slowed to 205.06 / 14.30 tokens/s. The same 52 rounds spent 32.4 ms per round outside DSP calls, up from 23.2 ms at `fa9c1af`, with about 130 MB read per round in both. Comparisons between individual runs include storage variability.
 
 A smaller cache can hide the kernel gain behind storage waits. At 3,440 MiB the README measured 299.32 / 17.13 tokens/s on `6b0dfd4` and 316.18 / 17.66, 305.63 / 17.49 and 301.63 / 17.26 on `5792ae3`. File-cache state and temperature varied. The change only affects decode.
 
