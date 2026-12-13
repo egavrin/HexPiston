@@ -161,7 +161,9 @@ printf '%s  %s\n' 7587b40b64f8c69a0c107e793544dde9e51e87070700a0926cf56231c16062
 
 For the Q8_0 pack, omit `--q4-k` and use the second filename and checksum above.
 
-Set `QX_DFLASH_PACK` on the device for each run that should use speculative decoding. The draft reads five intermediate target features and proposes up to five tokens. The target evaluates the anchor and proposals in a single batch of up to six rows, using its full vocabulary. Only target predictions are emitted. A mismatch commits the verified prefix or rewinds and replays the accepted input rows. A one-token tail or a low-confidence first proposal uses ordinary target decode. Check `dflash_round` in stderr for the actual number of emitted predictions and `dflash_unavailable` for a fallback if the head could not stay resident.
+Set `QX_DFLASH_PACK` on the device to use speculative decoding. The draft reads five intermediate target features and proposes up to five tokens. The target evaluates the anchor and proposals in a batch of up to six rows. Only target predictions are emitted. A mismatch commits the verified prefix or rewinds and replays the accepted input rows. A one-token tail uses ordinary decode.
+
+If the last 12 tokens including the anchor match an earlier passage, the next proposals come directly from committed history. A six-token match can also extend a short draft when the earlier passage agrees with its retained predictions, including at least the first one. Otherwise an uncertain first proposal triggers ordinary decode. In stderr, `dflash_round` reports emitted tokens and `lookup=1` marks a history match. A round with zero draft rows skipped the draft network and still ran the target. `dflash_unavailable` reports a fallback if the head could not stay resident.
 
 ```sh
 adb -t "$ANDROID_TRANSPORT_ID" shell 'cd /data/local/tmp/hexpiston-v81 &&
