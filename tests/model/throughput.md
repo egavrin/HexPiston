@@ -24,6 +24,8 @@ For an 8 MiB grant with large pages, the 8,192-to-260 projections keep all nine 
 
 `4dab352` stores the existing FP16 outputs of eight routed experts and the shared expert in the idle dense buffers. Each worker sums a token in ascending expert order in FP32, adds the shared contribution last and updates all four residuals. On 3,340 tokens the slab grows by 2.58 MiB. A prototype with separate storage reached 329.27 and 316.98 tokens/s on the phone. The final buffer reuse and fallback have only been checked off-device.
 
+`79cfbe9` unpacks four Q3_K groups from each pair of packed vectors. In the v81 `hx/prefill-tiles` simulation, aligned Q3_K expansion fell from 6,135 to 3,237 cycles at K=512 and from 24,009 to 12,417 at K=2,048. All 40 cases passed. These are kernel measurements. End-to-end impact on the OPPO is unmeasured.
+
 ### Earlier prefill results on 3,340 tokens
 
 The table uses the target alone and 33 predictions. Every input ID, output ID and output byte matched `5594f3a`. That control is an earlier build from this branch.
@@ -66,7 +68,7 @@ At `456ec6e` the target ran at 7.90 and 8.02 tokens/s. The Q4_K draft accepted 7
 
 At `da7ab67`, the 1,224-token prompt reached 8.02 tokens/s without a draft and 10.94 with Q4_K. With `d025ed8`, the pair reached 6.24 and 10.49. All 129 predictions and output bytes matched `456ec6e` throughout. The lookahead buffer is released before these decode timings.
 
-The `d025ed8` draft run committed 128 timed tokens in 52 rounds, or 2.46 per round. Drafting took 12.2 ms and target verification including commit took 221.1 ms per round. At this acceptance rate, 30 tokens/s allows 82.1 ms for the entire round. The measured DSP service time alone was 162.4 ms per round.
+The `d025ed8` draft run committed 128 timed tokens in 52 rounds, or 2.46 per round. Drafting took 12.2 ms and target verification including commit took 221.1 ms per round. At this acceptance rate, 30 tokens/s allows 82.1 ms for the entire round. The measured DSP service time alone was 162.4 ms per round. Eleven of these rounds verified six positions each and committed 62 tokens in 4.21 s. Even 66 tokens in that time would yield 15.7 tokens/s. At six tokens per round the budget is 200 ms and DSP work averaged 259 ms.
 
 ### Output quality
 
@@ -126,7 +128,7 @@ The output directory must be new. `manifest.json` records the revision, build, c
 
 ### Frozen comparison with master
 
-The [reference outputs](results/loopback-v5.csv) contain the prediction count and four SHA-256 digests for each prompt. Hash each list of IDs as decimal integers separated by commas without a trailing newline. The [input hashes](results/loopback-v5.sha256) identify the packs and tokenizer. The [original record](https://github.com/egavrin/HexPiston/blob/67ccd951d2010bd0f8279124f97180e0b005487a/tests/model/results/loopback-v5.json) also lists historical binary hashes and failures. The baseline used production sources from `8738cd4` and the loopback harness from `2a529e5` with `qx_dflash` omitted from its link list. The baseline used 2,040 MiB of expert cache. The comparison used 4,480 MiB. These runs test output identity only. The hardware and CPU can produce different IDs even for the same revision. For example, master first differs between the phone and CPU at prediction 5 on the 77-token input.
+The [reference outputs](results/loopback-v5.csv) contain the prediction count and four SHA-256 digests for each prompt. Hash each list of IDs as decimal integers separated by commas without a trailing newline. The [input hashes](results/loopback-v5.sha256) identify the packs and tokenizer. The [original record](https://github.com/egavrin/HexPiston/blob/67ccd951d2010bd0f8279124f97180e0b005487a/tests/model/results/loopback-v5.json) also lists historical binary hashes and failures. The baseline used production sources from `8738cd4` and the loopback harness from `2a529e5` with `qx_dflash` omitted from its link list. The baseline used 2,040 MiB of expert cache. The `48b41da` comparison used 4,480 MiB and the `2bd3c48` repeat used 2,040 MiB. These runs test output identity only. The hardware and CPU can produce different IDs even for the same revision. For example, master first differs between the phone and CPU at prediction 5 on the 77-token input.
 
 Generate the prompts once with `python3 tests/model/throughput-prompts.py /tmp/qx-inputs`. From a clean checkout with the target, draft and tokenizer above, run the following in Bash. Use new output paths for each draft.
 
@@ -142,7 +144,7 @@ python3 tests/model/loopback/run.py "${common[@]}" --count 33 --out /tmp/qx-long
 python3 tests/model/loopback/check-v5.py /tmp/qx-short /tmp/qx-long
 ```
 
-The CPU target and Q4_K draft at `48b41da` each matched all 1,139 predictions and output bytes on the 19 prompts. The checker compares each mode independently with the frozen master. The [earlier report](https://github.com/egavrin/HexPiston/blob/81d6a78d051af994efb41e15c6cba9ada7f40e16/tests/model/throughput.md) includes draft calibration, expert cache experiments, embedding reads and individual simulator cycle counts.
+The CPU target and Q4_K draft at both `48b41da` and `2bd3c48` matched all 1,139 predictions and output bytes on the 19 prompts. The checker compares each mode independently with the frozen master. The [earlier report](https://github.com/egavrin/HexPiston/blob/81d6a78d051af994efb41e15c6cba9ada7f40e16/tests/model/throughput.md) includes draft calibration, expert cache experiments, embedding reads and individual simulator cycle counts.
 
 ### Expert cache calibration
 
