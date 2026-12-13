@@ -23,8 +23,11 @@ The table uses the target alone and 33 predictions. Every input ID, output ID an
 | `2144108` | Keep a lone staged expert in VTCM | 14.602 / 14.757 | 228.73 / 226.33 |
 | `8931091` | Allow a single expert to span the grouping limit | 14.174 / 14.591 | 235.64 / 228.91 |
 | `a76487a` | Prepare shared RoPE angles in parallel | 13.911 / 14.200 | 240.09 / 235.21 |
+| `48b41da` | Queue the next two expert groups while the DSP runs | 13.360 / 13.714 | 250.00 / 243.54 |
 
-At `a76487a` the 77 and 1,224-token prompts took 2.660 and 7.248 s (28.94 and 168.86 tokens/s). On 3,340 tokens the previous build ran at 231.42 tokens/s between the two new runs. The 500 tokens/s budget is 6.680 s. A separate trace measured 14.205 s total and 12.680 s of DSP service. Experts and routing took 3.83 s, dense projections 2.91 s, Gated DeltaNet 2.37 s and sparse attention 1.26 s. Computing the position angles took 81 ms, down from 419 ms.
+At `48b41da` the 77 and 1,224-token prompts took 2.454 and 6.589 s (31.37 and 185.77 tokens/s). On 3,340 tokens the previous build ran at 236.62 tokens/s between the two new runs. The goal of 500 tokens/s requires 6.680 s. A separate trace of the queue measured 104 ms of reader stalls, down from 879 ms. DSP work took 12.71 s, including 3.85 s for experts and routing, 2.90 s for dense projections, 2.37 s for Gated DeltaNet and 1.27 s for sparse attention.
+
+The DSP knows which experts the current layer needs. It returns up to 16 future IDs in the existing reply. On prompts of at least 1,024 tokens the host also reads up to 36 low-numbered experts of the next layer before it knows the routing. These guesses cost an extra 107 MB on 3,340 tokens and 219 MB on 1,224 in the trace. The latter prompt also passed with just 720 MiB of cache (171.68 tokens/s).
 
 ### Decode on 1,224 input tokens
 
@@ -36,7 +39,7 @@ The same 129 predictions included 128 timed decode steps. All runs reproduced th
 | `b3e8c54` | None | 16.004 | 8.00 |
 | `b3e8c54` | Q4_K | 8.758 / 8.904 | 14.62 / 14.37 |
 
-DFlash2 delivered 1.80–1.83× on this input. With the calibration switches removed, `2144108` reproduced all 129 predictions at 14.39 tokens/s. Both candidate runs accepted 98 of 102 proposals and emitted 4.27 tokens per round. Target verification took 279–284 ms per round and drafting took 12–13 ms. At this acceptance rate 30 tokens/s would require 142 ms total per round.
+DFlash2 delivered 1.80–1.83× on this input. With the calibration switches removed, `2144108` and `48b41da` reproduced all 129 predictions at 14.39 and 14.46 tokens/s respectively. Both candidate runs accepted 98 of 102 proposals and emitted 4.27 tokens per round. Target verification took 279–284 ms per round and drafting took 12–13 ms. At this acceptance rate 30 tokens/s would require 142 ms total per round.
 
 ### Output quality
 
@@ -106,7 +109,7 @@ python3 tests/model/loopback/run.py "${common[@]}" --count 33 --out /tmp/qx-long
 python3 tests/model/loopback/check-v5.py /tmp/qx-short /tmp/qx-long
 ```
 
-The CPU target and Q4_K draft at `fbb0096` each matched all 1,139 predictions and output bytes on the 19 prompts. The checker compares each mode independently with the frozen master. The [earlier report](https://github.com/egavrin/HexPiston/blob/81d6a78d051af994efb41e15c6cba9ada7f40e16/tests/model/throughput.md) includes draft calibration, expert cache experiments, embedding reads and individual simulator cycle counts.
+The CPU target and Q4_K draft at `2144108` each matched all 1,139 predictions and output bytes on the 19 prompts. The checker compares each mode independently with the frozen master. The [earlier report](https://github.com/egavrin/HexPiston/blob/81d6a78d051af994efb41e15c6cba9ada7f40e16/tests/model/throughput.md) includes draft calibration, expert cache experiments, embedding reads and individual simulator cycle counts.
 
 ### Expert cache calibration
 
