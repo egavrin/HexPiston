@@ -20,9 +20,8 @@ enum { DF_H=QX_DF_H, DF_F=QX_DF_F, DF_K=QX_DF_KV, DF_D=QX_DF_HEAD,
 typedef struct {
     uint16_t input[DF_N*DF_H];
     float x[DF_N*DF_H],tmp[DF_N*DF_H];
-    float key[DF_N*DF_K],val[DF_N*DF_K];
     float q[DF_B*DF_H],attn[DF_B*DF_H],proj[DF_B*DF_H],coeff[DF_B*512];
-    float gate[DF_B*DF_F],up[DF_B*DF_F];
+    float gate_up[DF_B*2*DF_F];
     float cosine[DF_N][64],sine[DF_N][64];
     float scores[QX_WORKER_MAX][QX_DF_WINDOW];
 } qx_df_work;
@@ -70,18 +69,24 @@ static inline void df_norm_rotate(qx_df_work *w,float *row,const float *gain,uns
     df_norm(row,row,gain,DF_D);
     row_rotate(row,w->cosine[j],w->sine[j],64);
 }
-static int df_kv(qx_dsp_context *ctx,qx_df_state *state,const qx_df_layer *b,
-                 unsigned l,unsigned pos,unsigned m) {
+/* The Q8 planes are contiguous and every projection ends at a complete
+   32-channel tile. Append needs K/V, proposal generation needs Q/K/V.
+   The normalized input is already packed, leaving tmp free for both
+   DF_N*(2*DF_K) and DF_B*(DF_H+2*DF_K) outputs. */
+static int df_project_kv(qx_dsp_context *ctx,qx_df_state *state,const qx_df_layer *b,
+                         unsigned l,unsigned pos,unsigned m,int queries) {
     qx_df_work *w=state->work;
-    int rc=df_mat(ctx,b->k,m,DF_K,DF_H,w->input,w->key);
-    if (!rc) rc=df_mat(ctx,b->v,m,DF_K,DF_H,w->input,w->val);
+    unsigned width=(queries?DF_H:0)+2*DF_K;
+    int rc=df_mat(ctx,queries?b->q:b->k,m,width,DF_H,w->input,w->tmp);
     if (rc) return rc;
     for (unsigned j=0;j<m;++j) {
-        uint16_t *entry=state->kv[l]+(pos+j)*2*DF_K;
-        for (unsigned h=0;h<2;++h)
-            df_norm_rotate(w,w->key+j*DF_K+h*DF_D,b->kn,j);
-        qx_half_rows(w->key+j*DF_K,DF_K,entry);
-        qx_half_rows(w->val+j*DF_K,DF_K,entry+DF_K);
+        float *row=w->tmp+j*width;
+        if (queries) {
+            memcpy(w->q+j*DF_H,row,DF_H*sizeof(float));
+            row+=DF_H;
+        }
+        for (unsigned h=0;h<2;++h) df_norm_rotate(w,row+h*DF_D,b->kn,j);
+        qx_half_rows(row,2*DF_K,state->kv[l]+(pos+j)*2*DF_K);
     }
     return 0;
 }
@@ -104,7 +109,7 @@ static int qx_df_append(qx_dsp_context *ctx,qx_df_state *state,unsigned pos,unsi
     df_angles(w,pos,m);
     for (unsigned l=0;l<DF_L;++l) {
         qx_df_layer b=df_layer(state->section[l+1]);
-        int rc=df_kv(ctx,state,&b,l,pos,m);
+        int rc=df_project_kv(ctx,state,&b,l,pos,m,0);
         if (rc) return rc;
     }
     state->projected+=m;
@@ -229,8 +234,7 @@ static int qx_df_forward(qx_dsp_context *ctx,qx_df_state *state,unsigned pos,uns
     for (unsigned l=0;l<DF_L;++l) {
         qx_df_layer b=df_layer(state->section[l+1]);
         int rc=df_prepare(ctx,w,m,b.rn,b.att_base,b.att_conv);
-        if (!rc) rc=df_mat(ctx,b.q,m,DF_H,DF_H,w->input,w->q);
-        if (!rc) rc=df_kv(ctx,state,&b,l,pos,m);
+        if (!rc) rc=df_project_kv(ctx,state,&b,l,pos,m,1);
         if (rc) return rc;
         df_attention_job job={w,state->kv[l],b.qn,pos,m};
 #if defined(__hexagon__)
@@ -252,10 +256,12 @@ static int qx_df_forward(qx_dsp_context *ctx,qx_df_state *state,unsigned pos,uns
         if (rc) return rc;
         df_convolve(w,m,b.att_base,w->proj,1,w->x);
         rc=df_prepare(ctx,w,m,b.fn,b.ff_base,b.ff_conv);
-        if (!rc) rc=df_mat(ctx,b.gate,m,DF_F,DF_H,w->input,w->gate);
-        if (!rc) rc=df_mat(ctx,b.up,m,DF_F,DF_H,w->input,w->up);
+        if (!rc) rc=df_mat(ctx,b.gate,m,2*DF_F,DF_H,w->input,w->gate_up);
         if (rc) return rc;
-        qx_swiglu_half(w->gate,w->up,m*DF_F,w->input);
+        for (unsigned j=0;j<m;++j) {
+            const float *gate=w->gate_up+j*2*DF_F;
+            qx_swiglu_half(gate,gate+DF_F,DF_F,w->input+j*DF_F);
+        }
         rc=df_mat(ctx,b.down,m,DF_H,DF_F,w->input,w->proj);
         if (rc) return rc;
         df_convolve(w,m,b.ff_base,w->proj,1,w->x);
