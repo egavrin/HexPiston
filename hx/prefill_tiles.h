@@ -153,8 +153,8 @@ static __attribute__((noinline)) void qx_load_bf16_pairs(
    then transpose their 32 pairs into two consecutive HMX tiles. As in
    the scalar packer, canonicalize NaNs while preserving the sign. */
 static inline __attribute__((always_inline)) void qx_prefill_bf16(
-        const uint8_t *src,unsigned rows,unsigned k,HVX_Vector *out) {
-    for (unsigned i=0;i<k;i+=64) {
+        const uint8_t *src,unsigned rows,unsigned k,HVX_Vector *out,unsigned first,unsigned end) {
+    for (unsigned i=first*256;i<end*256;i+=64) {
         HVX_Vector lane[32];
         qx_load_bf16_pairs(src+2*i,rows,k,lane);
         qx_int_transpose(lane,5);
@@ -163,20 +163,25 @@ static inline __attribute__((always_inline)) void qx_prefill_bf16(
     }
 }
 
-/* One complete 32-row panel. K is a multiple of 256. The input may be an
-   unaligned staged record. The caller provides 32*k halfwords in VTCM. */
-static inline void qx_prefill_weights(unsigned base,const uint8_t *panel,unsigned k,uint16_t *dst) {
+/* Expand [first,end) in units of 256 input channels. The original
+   panel depth determines the BF16 row stride and the Q3_K scale prefix. */
+static inline void qx_prefill_blocks(unsigned base,const uint8_t *panel,unsigned k,uint16_t *dst,
+                                     unsigned first,unsigned end) {
     HVX_Vector *out=(HVX_Vector *)dst;
-    if (base==30) qx_prefill_bf16(panel,32,k,out);
+    if (base==30) qx_prefill_bf16(panel,32,k,out,first,end);
     else if (base==8) {
-        for (unsigned i=0;i<k/32;++i) qx_prefill_q8(panel+32*34*i,out+16*i);
+        for (unsigned i=8*first;i<8*end;++i) qx_prefill_q8(panel+32*34*i,out+16*i);
     } else if (base==10) {
-        for (unsigned b=0;b<k/256;++b) qx_prefill_q2(panel+QX_Q2_K_TILE_BYTES*b,out+128*b);
+        for (unsigned b=first;b<end;++b) qx_prefill_q2(panel+QX_Q2_K_TILE_BYTES*b,out+128*b);
     } else if (base==11) {
         const uint8_t *tiles=panel+64*(k/256);
-        for (unsigned b=0;b<k/256;++b) qx_prefill_q3(tiles+QX_Q3_K_TILE_BYTES*b,panel+64*b,out+128*b);
+        for (unsigned b=first;b<end;++b) qx_prefill_q3(tiles+QX_Q3_K_TILE_BYTES*b,panel+64*b,out+128*b);
     } else {
-        for (unsigned b=0;b<k/256;++b) qx_prefill_q4(panel+QX_Q4_K_TILE_BYTES*b,out+128*b);
+        for (unsigned b=first;b<end;++b) qx_prefill_q4(panel+QX_Q4_K_TILE_BYTES*b,out+128*b);
     }
+}
+
+static inline void qx_prefill_weights(unsigned base,const uint8_t *panel,unsigned k,uint16_t *dst) {
+    qx_prefill_blocks(base,panel,k,dst,0,k/256);
 }
 #endif

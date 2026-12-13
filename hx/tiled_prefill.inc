@@ -30,7 +30,15 @@ static void expand_short_q8(const uint8_t *src,unsigned lanes,unsigned k,uint16_
 static void expand_prefill_bank(void *arg,unsigned index,unsigned workers) {
     const prefill_job *job=arg;
     if (job->build) qx_gate_table(job->build,index,workers,QX_GATE_MIX);
-    for (unsigned p=index;p<job->panels;p+=workers) {
+    /* Long projections fit only one to three output panels per bank.
+       Split their depth as well, so a single 8192-wide panel can occupy
+       all eight HVX contexts. A partial panel never shares an output tile. */
+    unsigned blocks=job->k/256,tasks=job->panels*blocks;
+    unsigned begin=tasks*index/workers,stop=tasks*(index+1)/workers;
+    for (unsigned p=begin/blocks;begin<stop;++p) {
+        unsigned first=begin-p*blocks,end=stop-p*blocks;
+        if (end>blocks) end=blocks;
+        begin+=end-first;
         /* Emit matching channel blocks of all four residual streams
            together, without changing the on-disk matrix. */
         unsigned block=job->mix?p/4+(p%4)*64:p;
@@ -39,9 +47,10 @@ static void expand_prefill_bank(void *arg,unsigned index,unsigned workers) {
         if (p+1==job->panels && job->last_lanes<WIDTH) {
             /* Both injection matrices end in four unpadded channels.
                Never read a plane or row beyond the mapped weights. */
-            if (job->base==30) qx_prefill_bf16(src,job->last_lanes,job->k,(HVX_Vector *)dst);
-            else expand_short_q8(src,job->last_lanes,job->k,dst);
-        } else qx_prefill_weights(job->base,src,job->k,dst);
+            if (job->base==30) qx_prefill_bf16(src,job->last_lanes,job->k,(HVX_Vector *)dst,first,end);
+            else expand_short_q8(src+first*8*34*job->last_lanes,job->last_lanes,
+                                 (end-first)*256,dst+first*256*WIDTH);
+        } else qx_prefill_blocks(job->base,src,job->k,dst,first,end);
     }
 }
 
