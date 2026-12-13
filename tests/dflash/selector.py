@@ -48,7 +48,7 @@ with tempfile.TemporaryDirectory() as work:
                         scores.fill(1)
                     f.write(feature.tobytes() + ids.tobytes() + scores.tobytes())
                     transition = lookup(1, ids) @ (lookup(0, token) * feature)
-                    logits = scores + transition
+                    logits = scores + 0.75 * transition
                     token = int(ids[np.argmax(logits)])
                     survival /= float(np.exp(logits - logits.max()).sum())
                     if survival >= 0.25:

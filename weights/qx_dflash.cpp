@@ -79,7 +79,9 @@ int qx_df_select(const qx_df_pack *pack,uint32_t anchor,const qx_df_candidates *
             codebook(after,r.ids[i],candidate);
             float sum=0;
             for (unsigned d=0;d<QX_DF_RANK;++d) sum+=candidate[d]*context[d];
-            float score=r.logits[i]+sum;
+            // Calibrated for the Q8 draft and this target's greedy paths.
+            // This changes proposals and their width only. See throughput.md.
+            float score=r.logits[i]+0.75f*sum;
             if (!std::isfinite(score)) return -1;
             scores[i]=score;
             if (score>best) { best=score; anchor=r.ids[i]; }
