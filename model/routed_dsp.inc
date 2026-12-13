@@ -296,7 +296,12 @@ static int consume_record(void *owner,unsigned i,const uint8_t *data) {
     staged_run *run=owner;
     graph *g=run->g;
     routed_stage_record *r=run->record[i];
-    int rc=expert(run->ctx,g,run->id[i],data,r->spec.type,0,r->length);
+    int rc;
+    if (g->running==QG_SLAB_START) {
+        if (g->slab->expert!=run->id[i]) return -1;
+        /* One staged record covers every wide batch and the integer tail. */
+        rc=slab_apply_expert(run->ctx,g,run->id[i],data,r->spec.type,QG_SLAB_MAX,NULL);
+    } else rc=expert(run->ctx,g,run->id[i],data,r->spec.type,0,r->length);
     if (!rc) rc=stage_consumed(run->ctx,g,r);
     if (rc) return rc;
     g->expert_cursor=run->id[i];
@@ -309,9 +314,12 @@ static int consume_record(void *owner,unsigned i,const uint8_t *data) {
 static int stream_stage(qx_dsp_context *ctx,graph *g,routed_stage_record *first,unsigned e,int *handled) {
     staged_run run={.ctx=ctx,.g=g};
     uint64_t sources[QG_RESUME_REFS];
-    unsigned layer=g->plan[g->pc].p.layer,n=0;
+    prefill_slab *s=g->running==QG_SLAB_START?g->slab:NULL;
+    unsigned layer=s?s->layer:g->plan[g->pc].p.layer,n=0,rows=0;
     for (;e<QG_EXPERTS && n<g->batch->stage_remaining;++e) {
         if (!resident_expert_selected(g,e)) continue;
+        /* Return to the plan's yield check even for very hot experts. */
+        if (s && (rows+=s->counts[e])>4*QX_PREFILL_MAX_ROWS) break;
         routed_stage_record *r=n?stage_expert(g,qg_expert_key(layer,e)):first;
         if (!r || !r->source || r->length!=first->length ||
             r->spec.type[0]!=QX_TYPE_Q2_K_TILED || r->spec.type[1]!=QX_TYPE_Q2_K_TILED ||

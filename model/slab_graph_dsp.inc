@@ -177,15 +177,20 @@ static int slab_step(qx_dsp_context *ctx,graph *g,qg_slab_reply *reply) {
                 }
                 uint64_t before=QG_CLOCK_US();
                 QX_PROFILE_COMPUTE_BEGIN(ctx,1,details);
-                if (staged) {
+                int handled=0;
+#ifdef __hexagon__
+                if (staged && staged->source && g->batch->stage_remaining>1 && !g->stage_lease.held)
+                    rc=stream_stage(ctx,g,staged,e,&handled);
+#endif
+                if (staged && !handled) {
                     rc=slab_apply_expert(ctx,g,e,staged->data,staged->spec.type,QG_CHUNK,staged);
                     if (!rc && s->expert!=e) rc=stage_consumed(ctx,g,staged);
-                } else rc=slab_expert(ctx,g,&p,QG_CHUNK);
+                } else if (!staged) rc=slab_expert(ctx,g,&p,QG_CHUNK);
                 if (!rc) {
                     uint64_t elapsed=QG_CLOCK_US()-before;
                     g->service_us[QG_TIME_MOE]+=elapsed;
                     QX_PROFILE_COMPUTE_END(ctx,details,elapsed);
-                    g->resident_experts+=s->expert!=e;
+                    if (!handled) g->resident_experts+=s->expert!=e;
                 }
             }
         } else if ((s->stage==SLAB_COMPLETE && !s->want_head) ||

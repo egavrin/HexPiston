@@ -959,8 +959,10 @@ int qx_dsp_compact_expert(qx_dsp_context *ctx,unsigned m,const uint16_t *x,
 
 static int wait_record(qx_dsp_context *ctx,qx_dma *dma) {
     uint64_t start=qx_dsp_ticks();
+    QX_PROFILE_START(ctx,wait);
     int rc=qx_dma_wait(dma,QX_INT_DMA_TIMEOUT_US);
     if (rc && dma->active) qx_dma_wait(dma,QX_INT_DMA_TIMEOUT_US);
+    QX_PROFILE_END(ctx,wait,QX_DSP_DMA_WAIT);
     if (ctx->counters)
         ctx->counters->kernel[QX_KERNEL_EXPERT].dma_wait_us+=qx_dsp_ticks()-start;
     return rc;
@@ -974,15 +976,15 @@ int qx_dsp_record_stream(qx_dsp_context *ctx,const uint64_t *sources,unsigned n,
                          qx_record_consumer consume,void *owner,int *handled) {
     *handled=0;
     unsigned grant=ctx->vtcm_bytes;
-    qx_dma *dma=ctx->expert_dma;
+    qx_dma *dma=ctx->expert_dma,*stream=ctx->stream_dma;
     if (n<2 || !bytes || (bytes&127) || !ctx->locked || !dma || !ctx->stream_dma ||
         grant<=MAX_WORKSPACE || bytes>(grant-MAX_WORKSPACE)/2 || dma_busy(ctx) || qx_dma_open(dma)) return 0;
     unsigned off=(grant-2*bytes)&~127u;
     *handled=1;
     int rc=qx_dma_start64(dma,sources[0],ctx->vtcm,grant,off,bytes);
     if (rc) return rc;
-    ctx->vtcm_bytes=off<HMX_WORKSPACE?off:HMX_WORKSPACE;
-    ctx->expert_dma=NULL;
+    ctx->vtcm_bytes=off;
+    ctx->expert_dma=ctx->stream_dma=NULL;
     ctx->staged_expert=1;
     for (unsigned i=0;i<n;++i) {
         if ((rc=wait_record(ctx,dma))) break;
@@ -998,6 +1000,7 @@ int qx_dsp_record_stream(qx_dsp_context *ctx,const uint64_t *sources,unsigned n,
     }
     ctx->staged_expert=0;
     ctx->expert_dma=dma;
+    ctx->stream_dma=stream;
     ctx->vtcm_bytes=grant;
     return rc;
 }
