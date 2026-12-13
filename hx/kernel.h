@@ -52,6 +52,8 @@ struct qx_dsp_context {
     int stream_expert,staged_expert;
     /* Borrowed only for the current routed Q2_K gate/up call. */
     const void *expert_gate_rows;
+    /* Reserved above both DMA slots until the ordered prefill stream drains. */
+    void *expert_silu;
     /* Nonzero during qx_dsp_extended_expert: the 40-bit DSP address of QX_EXTENDED_BASE. */
     uint64_t extended;
     size_t expert_heap_peak;
@@ -85,7 +87,7 @@ extern "C" {
 /* Run ordered consumers on two alternating packed records. An unsupported
    grant leaves handled clear and the caller can stream individual panels. */
 typedef int (*qx_record_consumer)(void *owner,unsigned index,const uint8_t *data);
-int qx_dsp_record_stream(qx_dsp_context *ctx,const uint64_t *sources,unsigned n,unsigned bytes,
+int qx_dsp_record_stream(qx_dsp_context *ctx,const uint64_t *sources,unsigned n,unsigned bytes,unsigned prefill_rows,
                          qx_record_consumer consume,void *owner,int *handled);
 /* Strictly increasing token indices and their matching router weights.
    A successful call can consume a prefix. Resume at the first unused ID. */

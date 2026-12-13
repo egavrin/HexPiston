@@ -375,18 +375,19 @@ static int stream_stage(qx_dsp_context *ctx,graph *g,routed_stage_record *first,
     for (;e<QG_EXPERTS && n<g->batch->stage_remaining;++e) {
         if (!resident_expert_selected(g,e)) continue;
         /* Return to the plan's yield check even for very hot experts. */
-        if (s && (rows+=s->counts[e])>4*QX_PREFILL_MAX_ROWS) break;
+        if (s && rows+s->counts[e]>4*QX_PREFILL_MAX_ROWS) break;
         routed_stage_record *r=n?stage_expert(g,qg_expert_key(layer,e)):first;
         if (!r || !r->source || r->length!=first->length ||
             r->spec.type[0]!=QX_TYPE_Q2_K_TILED || r->spec.type[1]!=QX_TYPE_Q2_K_TILED ||
             r->spec.type[2]!=QX_TYPE_Q3_K_TILED) break;
+        if (s) rows+=s->counts[e];
         run.record[n]=r;run.id[n]=(uint8_t)e;sources[n++]=r->source;
     }
     if (!s && n>=4) {
         int rc=run_expert_union(&run,sources,n,handled);
         if (rc || *handled) return rc;
     }
-    return qx_dsp_record_stream(ctx,sources,n,first->length,consume_record,&run,handled);
+    return qx_dsp_record_stream(ctx,sources,n,first->length,rows,consume_record,&run,handled);
 }
 #endif
 static int consume_stage_expert(qx_dsp_context *ctx,graph *g,routed_stage_record *record,unsigned expert_id) {

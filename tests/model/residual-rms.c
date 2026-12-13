@@ -37,7 +37,7 @@ int qx_dsp_expert_union(qx_dsp_context *c,const uint64_t *s,unsigned n,unsigned 
                         const qx_expert_route *r,const void *p,float *const *o,unsigned *d) { abort(); }
 int qx_dsp_accumulate_expert(qx_dsp_context *c,unsigned m,const qx_expert_row *r,
                              const uint8_t *w,const uint32_t t[3]) { abort(); }
-int qx_dsp_record_stream(qx_dsp_context *c,const uint64_t *s,unsigned n,unsigned b,
+int qx_dsp_record_stream(qx_dsp_context *c,const uint64_t *s,unsigned n,unsigned b,unsigned rows,
                          qx_record_consumer f,void *o,int *h) { abort(); }
 int HAP_mem_request(HAP_mem_req_payload_t *p) { abort(); }
 int qurt_mem_cache_clean(qurt_addr_t a,qurt_size_t n,qurt_mem_cache_op_t op,qurt_mem_cache_type_t t) {

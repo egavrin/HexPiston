@@ -999,17 +999,24 @@ static int wait_record(qx_dsp_context *ctx,qx_dma *dma) {
    the owner thread has already submitted the next into the other slot.
    Keep both slots out of all scratch and panel DMA allocations, including
    any fallback if a row cannot be quantized. No transfer crosses a yield. */
-int qx_dsp_record_stream(qx_dsp_context *ctx,const uint64_t *sources,unsigned n,unsigned bytes,
+int qx_dsp_record_stream(qx_dsp_context *ctx,const uint64_t *sources,unsigned n,unsigned bytes,unsigned prefill_rows,
                          qx_record_consumer consume,void *owner,int *handled) {
     *handled=0;
     unsigned grant=ctx->vtcm_bytes;
     qx_dma *dma=ctx->expert_dma,*stream=ctx->stream_dma;
     if (n<2 || !bytes || (bytes&127) || !ctx->locked || !dma || !ctx->stream_dma ||
         grant<=MAX_WORKSPACE || bytes>(grant-MAX_WORKSPACE)/2 || dma_busy(ctx) || qx_dma_open(dma)) return 0;
-    unsigned off=(grant-2*bytes)&~127u;
+    /* Two complete 128-row experts already amortize the 65,536-entry
+       table. Compute it once while the first compressed record is in flight. */
+    HVX_Vector *table=prefill_rows>=256?
+        activation_region(ctx,ctx->vtcm+MAX_WORKSPACE+2*bytes):NULL;
+    unsigned top=table?(unsigned)((uint8_t *)(table-GATE_SCRATCH_VECTORS*QX_WORKER_MAX)-ctx->vtcm):grant;
+    unsigned off=(top-2*bytes)&~127u;
     *handled=1;
     int rc=qx_dma_start64(dma,sources[0],ctx->vtcm,grant,off,bytes);
     if (rc) return rc;
+    if (table) qx_workers_run(ctx,build_expert_silu,table);
+    ctx->expert_silu=table;
     ctx->vtcm_bytes=off;
     ctx->expert_dma=ctx->stream_dma=NULL;
     ctx->staged_expert=1;
@@ -1026,6 +1033,7 @@ int qx_dsp_record_stream(qx_dsp_context *ctx,const uint64_t *sources,unsigned n,
         }
     }
     ctx->staged_expert=0;
+    ctx->expert_silu=NULL;
     ctx->expert_dma=dma;
     ctx->stream_dma=stream;
     ctx->vtcm_bytes=grant;

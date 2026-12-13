@@ -29,7 +29,7 @@ static void expand_short_q8(const uint8_t *src,unsigned lanes,unsigned k,uint16_
 
 static void expand_prefill_bank(void *arg,unsigned index,unsigned workers) {
     const prefill_job *job=arg;
-    if (job->build) qx_gate_table(job->build,index,workers);
+    if (job->build) qx_gate_table(job->build,index,workers,QX_GATE_MIX);
     for (unsigned p=index;p<job->panels;p+=workers) {
         /* Emit matching channel blocks of all four residual streams
            together, without changing the on-disk matrix. */
@@ -48,10 +48,26 @@ static void expand_prefill_bank(void *arg,unsigned index,unsigned workers) {
 enum prefill_stage { PREFILL_LINEAR, PREFILL_GATE_UP, PREFILL_DOWN };
 enum { EXPERT_H=2048, EXPERT_F=512, PREFILL_STRIPES=16,
        GATE_SCRATCH_VECTORS=2*PREFILL_STRIPES };
+/* A naturally aligned 256 KiB subrange cannot span two pages of
+   that size or larger. Separate every worker's gather destination from
+   both the table and the live HMX banks or expert DMA records below. */
+static HVX_Vector *activation_region(const qx_dsp_context *ctx,const uint8_t *low) {
+    if (ctx->vtcm_page<QX_GATE_TABLE_BYTES || ctx->vtcm_bytes<QX_GATE_TABLE_BYTES) return NULL;
+    uintptr_t end=(uintptr_t)ctx->vtcm+ctx->vtcm_bytes;
+    uintptr_t at=(end-QX_GATE_TABLE_BYTES)&~(uintptr_t)(QX_GATE_TABLE_BYTES-1);
+    size_t scratch=GATE_SCRATCH_VECTORS*QX_WORKER_MAX*sizeof(HVX_Vector);
+    return at>=(uintptr_t)low+scratch?(HVX_Vector *)at:NULL;
+}
+
+static void build_expert_silu(void *table,unsigned index,unsigned workers) {
+    qx_gate_table(table,index,workers,QX_GATE_SILU);
+}
+
 typedef struct {
     const HVX_Vector *pairs;
     HVX_Vector *out;
     unsigned rows;
+    HVX_Vector *table;
 } swiglu_tiles;
 
 /* A pair of FP16 HMX output tiles already interleaves adjacent token
@@ -67,11 +83,26 @@ static void pack_expert_middle(void *arg,unsigned index,unsigned workers) {
         HVX_Vector *out=job->out+tile*VECTORS;
         /* Skip padded row pairs at the end of the last activation tile. */
         unsigned pairs=(span(job->rows-p*WIDTH)+1)/2,i=0;
+        HVX_Vector *values=NULL;
+        if (job->table) {
+            _Static_assert(2*VECTORS<=GATE_SCRATCH_VECTORS,"paired expert scratch");
+            values=job->table-(index+1)*GATE_SCRATCH_VECTORS;
+            for (unsigned j=0;j<pairs;++j) qx_gate_pair(job->table,gate[j],values+2*j);
+            __asm__ volatile("" ::: "memory");
+        }
         for (;i<pairs;++i) {
-            HVX_VectorPair g=Q6_Wsf_vcvt_Vhf(gate[i]);
+            HVX_Vector even,odd;
+            if (values) {
+                even=values[2*i];
+                odd=values[2*i+1];
+            } else {
+                HVX_VectorPair g=Q6_Wsf_vcvt_Vhf(gate[i]);
+                even=qx_silu_hvx(Q6_V_lo_W(g));
+                odd=qx_silu_hvx(Q6_V_hi_W(g));
+            }
             HVX_VectorPair u=Q6_Wsf_vcvt_Vhf(gate[i+COLUMNS*VECTORS]);
-            HVX_Vector a=Q6_Vsf_vmpy_VsfVsf(qx_silu_hvx(Q6_V_lo_W(g)),Q6_V_lo_W(u));
-            HVX_Vector b=Q6_Vsf_vmpy_VsfVsf(qx_silu_hvx(Q6_V_hi_W(g)),Q6_V_hi_W(u));
+            HVX_Vector a=Q6_Vsf_vmpy_VsfVsf(even,Q6_V_lo_W(u));
+            HVX_Vector b=Q6_Vsf_vmpy_VsfVsf(odd,Q6_V_hi_W(u));
             out[i]=Q6_Vhf_vcvt_VsfVsf(a,b);
         }
         for (;i<VECTORS;++i) out[i]=Q6_V_vzero();
@@ -286,7 +317,7 @@ static int project_tiled(qx_dsp_context *ctx,unsigned type,unsigned m,unsigned n
     uint16_t *pairs=stage==PREFILL_LINEAR?NULL:a+panels*WIDTH*EXPERT_H;
     QX_PROFILE_START(ctx,pack);
     if (stage==PREFILL_DOWN) {
-        swiglu_tiles job={(const HVX_Vector *)pairs,(HVX_Vector *)a,m};
+        swiglu_tiles job={(const HVX_Vector *)pairs,(HVX_Vector *)a,m,ctx->expert_silu};
         qx_workers_run(ctx,pack_expert_middle,&job);
     } else if (expert) {
         expert_gather job={expert,(HVX_Vector *)a,m};
@@ -307,16 +338,7 @@ static int project_tiled(qx_dsp_context *ctx,unsigned type,unsigned m,unsigned n
     uint16_t *outputs=banks+2*batch*stripe_words;
     if (stage==PREFILL_GATE_UP || (!expert && !norm && (!workers || m<WIDTH || columns<8 ||
         (size_t)((uint8_t *)outputs-ctx->vtcm)+4*output_words>ctx->vtcm_bytes))) outputs=NULL;
-    HVX_Vector *table=NULL;
-    if (norm && ctx->vtcm_page>=QX_GATE_TABLE_BYTES && ctx->vtcm_bytes>=QX_GATE_TABLE_BYTES) {
-        /* A naturally aligned 256 KiB subrange cannot span two pages
-           of that size or larger. The preceding per-worker gathers
-           must fit above both of the live HMX output banks. */
-        uintptr_t end=(uintptr_t)ctx->vtcm+ctx->vtcm_bytes;
-        uintptr_t at=(end-QX_GATE_TABLE_BYTES)&~(uintptr_t)(QX_GATE_TABLE_BYTES-1);
-        size_t scratch=GATE_SCRATCH_VECTORS*QX_WORKER_MAX*sizeof(HVX_Vector);
-        if (at>=(uintptr_t)(outputs+2*output_words)+scratch) table=(HVX_Vector *)at;
-    }
+    HVX_Vector *table=norm?activation_region(ctx,(const uint8_t *)(outputs+2*output_words)):NULL;
     prefill_output previous={0};
     prefill_job jobs[2];
     for (unsigned first=0,bank=0;;first+=batch,bank^=1) {

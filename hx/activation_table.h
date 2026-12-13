@@ -3,12 +3,12 @@
 
 #include "activation.h"
 
-enum { QX_GATE_TABLE_BYTES=65536*sizeof(float) };
+enum { QX_GATE_TABLE_BYTES=65536*sizeof(float), QX_GATE_MIX=0, QX_GATE_SILU=1 };
 
 /* HMX yields a binary16 gate. There are only 65,536 possible encodings.
-   Use the same FP32 polynomial and scaling as hyper_mix for every entry.
+   Use the FP32 operations of hyper_mix or expert SwiGLU for every entry.
    Even and odd half lanes become two consecutive 32-element vectors. */
-static inline void qx_gate_table(HVX_Vector *table,unsigned index,unsigned workers) {
+static inline void qx_gate_table(HVX_Vector *table,unsigned index,unsigned workers,int silu) {
     static const uint16_t order[64] __attribute__((aligned(128)))={
          0,32, 1,33, 2,34, 3,35, 4,36, 5,37, 6,38, 7,39,
          8,40, 9,41,10,42,11,43,12,44,13,45,14,46,15,47,
@@ -19,8 +19,9 @@ static inline void qx_gate_table(HVX_Vector *table,unsigned index,unsigned worke
     for (unsigned b=index;b<1024;b+=workers) {
         HVX_Vector packed=Q6_V_vor_VV(low,Q6_Vh_vsplat_R(b*64));
         HVX_VectorPair f=Q6_Wsf_vcvt_Vhf(packed);
-        table[2*b]=Q6_Vsf_vmpy_VsfVsf(quarter,qx_sigmoid_hvx(Q6_V_lo_W(f)));
-        table[2*b+1]=Q6_Vsf_vmpy_VsfVsf(quarter,qx_sigmoid_hvx(Q6_V_hi_W(f)));
+        HVX_Vector a=Q6_V_lo_W(f),c=Q6_V_hi_W(f);
+        table[2*b]=silu?qx_silu_hvx(a):Q6_Vsf_vmpy_VsfVsf(quarter,qx_sigmoid_hvx(a));
+        table[2*b+1]=silu?qx_silu_hvx(c):Q6_Vsf_vmpy_VsfVsf(quarter,qx_sigmoid_hvx(c));
     }
 }
 
