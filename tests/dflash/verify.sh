@@ -26,7 +26,7 @@ print("PASS CLI emitted 50 complete token records")
 PY
 clang++ -std=c++17 "$@" "${flags[@]}" -c weights/qx_weights.cpp -o "$work/weights.o"
 clang -std=gnu11 "$@" "${flags[@]}" -c weights/q5_head.c -o "$work/head.o"
-for check in target resident; do
+for check in target resident ../hx/gdn-verify; do
     clang -std=gnu11 "$@" "${flags[@]}" -c "tests/dflash/$check.c" -o "$work/check.o"
     clang++ "$@" -Wl,--gc-sections "$work/check.o" "$work/weights.o" "$work/head.o" -lm -pthread -o "$work/check"
     "$work/check"

@@ -1,0 +1,120 @@
+/* A verifier must leave exactly the state of a one-token-at-a-time run.
+   Start from populated, different layer states. Cover every rejected suffix,
+   ring wrap, full commit and a rewind when the optional prefix is lost.
+   A stale gate or a partially overwritten shadow can corrupt only a later
+   token, so compare every convolution slot and every FP32 state element. */
+#ifdef __hexagon__
+#define QX_SIM_HMX
+#include "standalone.inc"
+#include "../../model/graph_dsp.c"
+#define TICKS() hexagon_sim_read_pcycles()
+static qx_dsp_context device;
+#define CTX (&device)
+#else
+#define main graph_fixture_main
+#include "../model/slab-graph.c"
+#undef main
+#define CTX NULL
+#define TICKS() 0
+#endif
+
+static graph state;
+static df_session draft;
+static mtp_state mtp;
+static delta_cache live[30],shadow[30],initial,expected;
+static token_row raw[QX_DF_VERIFY],rows[QX_DF_VERIFY],reference[QX_DF_VERIFY];
+static float weights[8192*4+32+32+128],ple_history[9][QG_X];
+static unsigned rng=81;
+static float draw(void) {
+    rng=rng*1664525u+1013904223u;
+    return (int32_t)rng*0x1p-31f;
+}
+static void seed_layer(delta_cache *s,unsigned layer) {
+    *s=initial;
+    s->memory[layer%32][layer][0]=0.05f*(float)layer;
+    s->conv[2][layer]=-(float)layer;
+}
+static void exercise(unsigned base,unsigned count,unsigned used) {
+    graph *g=&state;
+    g->pos=base; g->count=count; g->running=0;
+    mtp.replay_limit=0;
+    for (unsigned l=0;l<40;++l) if (l%4!=3) {
+        seed_layer(g->delta[l],l);
+        memset(mtp.saved[l],0xff,sizeof(delta_cache));
+    }
+    qg_request mark={.rows=count};
+    unsigned long long start=TICKS();
+    assert(!mtp_command(CTX,g,QG_VERIFY_MARK,&mark,NULL,0,0));
+    unsigned long long marked=TICKS();
+    mtp.prefix=calloc(1,sizeof(mtp_prefix));
+    assert(mtp.prefix);
+    g->running=QG_VERIFY_START;
+    unsigned long long verified=0;
+    for (unsigned l=0;l<40;++l) {
+        if (l%4==3) { mtp.prefix->layers|=UINT64_C(1)<<l; continue; }
+        memcpy(rows,raw,count*sizeof(*rows));
+        unsigned long long t=TICKS();
+        mtp_capture_gdn(g,l,g->bank+l);
+        assert(!gdn(CTX,g,l,weights));
+        verified+=TICKS()-t;
+        seed_layer(&expected,l);
+        memcpy(reference,raw,count*sizeof(*raw));
+        for (unsigned j=0;j<count;++j) {
+            gdn_update(CTX,&expected,weights,base+j,1,reference+j);
+            assert(!memcmp(reference[j].core,rows[j].core,sizeof(rows[j].core)));
+        }
+        assert(!memcmp(&expected,g->delta[l],sizeof(expected)));
+    }
+    assert(mtp_prefix_available(g));
+    g->running=0; g->pos=base+count; mtp.resident_verified=1;
+    for (unsigned j=1;j<count;++j) mtp.picks[j-1]=rows[j].token;
+    if (!used) assert(mtp_release_prefix(g));
+    unsigned op=!used?QG_VERIFY_REWIND:used==count?QG_VERIFY_COMMIT:QG_VERIFY_PREFIX_COMMIT;
+    qg_request finish={.rows=used,.start=base,.layer=g->epoch};
+    unsigned long long end=TICKS();
+    assert(!mtp_command(CTX,g,op,&finish,NULL,0,0));
+    unsigned long long committed=TICKS();
+    assert(!mtp.prefix && !mtp.verifying && !mtp.resident_verified && g->pos==base+used);
+    for (unsigned l=0;l<40;++l) if (l%4!=3) {
+        seed_layer(&expected,l);
+        memcpy(reference,raw,count*sizeof(*raw));
+        for (unsigned j=0;j<used;++j) gdn_update(CTX,&expected,weights,base+j,1,reference+j);
+        assert(!memcmp(&expected,g->delta[l],sizeof(expected)));
+        assert(g->delta[l]!=mtp.saved[l]);
+    }
+    printf("PASS GDN layers=30 base=%u verify=%u commit=%u prefix_bytes=%u mark=%llu run=%llu finish=%llu\n",
+           base,count,used,(unsigned)sizeof(mtp_prefix),marked-start,verified,committed-end);
+    fflush(stdout);
+}
+int main(void) {
+    state.limit=QG_CONTEXT; state.last=39; state.mtp=&mtp; state.df=&draft;
+    state.rows=rows; state.ple_history=ple_history; state.epoch=7;
+    for (unsigned l=0;l<40;++l) if (l%4!=3) {
+        unsigned i=mtp_gdn_index(l);
+        state.delta[l]=live+i; mtp.saved[l]=shadow+i; state.bank[l].data=(uint8_t *)weights;
+        state.bank[l].used=l+1;
+    }
+    for (unsigned i=0;i<8192*4;++i) weights[i]=draw();
+    for (unsigned h=0;h<32;++h) {
+        weights[8192*4+h]=-ldexpf(1,(int)(h%16)-9);
+        weights[8192*4+32+h]=draw();
+        for (unsigned i=0;i<128;++i) for (unsigned d=0;d<128;++d)
+            initial.memory[h][i][d]=draw()*0.08f;
+    }
+    for (unsigned i=0;i<128;++i) weights[8192*4+64+i]=0.5f+0.3f*draw();
+    for (unsigned j=0;j<4;++j) for (unsigned i=0;i<8192;++i) initial.conv[j][i]=draw();
+    for (unsigned j=0;j<QX_DF_VERIFY;++j) {
+        raw[j].token=70+j;
+        for (unsigned i=0;i<12288;++i) raw[j].qkv[i]=draw()*2;
+        for (unsigned i=0;i<64;++i) raw[j].ba[i]=draw()*9;
+    }
+#ifdef __hexagon__
+    sim_enable_hmx();
+    worker_count=8;
+    exercise(4090,6,3);
+#else
+    for (unsigned n=2;n<=QX_DF_VERIFY;++n)
+        for (unsigned used=0;used<=n;++used) exercise(509+n+used,n,used);
+#endif
+    return 0;
+}
