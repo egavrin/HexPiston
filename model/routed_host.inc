@@ -106,10 +106,13 @@ struct routed_pool {
     routed_reader *demand;
     routed_unit units[QG_TOP*ROUTED_CHUNKS];
     qx_model *model;
+    struct slab_ple_batch *ple;
     routed_ahead ahead[AHEAD_LIMIT];
     uint8_t *bounce[ROUTED_READERS];
     size_t bounce_bytes[ROUTED_READERS];
 };
+static routed_pool *open_routed_pool(qx_model *m);
+#include "ple_host.inc"
 /* The next range of a read ahead, oldest entry first. */
 static routed_ahead *next_ahead(routed_pool *pool) {
     for (unsigned i=0;i<AHEAD_LIMIT;++i) {
@@ -156,6 +159,7 @@ static void *read_worker(void *arg) {
             pthread_cond_broadcast(&pool->changed);
             continue;
         }
+        if (slab_ple_work(pool)) continue;
         pthread_cond_wait(&pool->changed,&pool->lock);
     }
     pthread_mutex_unlock(&pool->lock);

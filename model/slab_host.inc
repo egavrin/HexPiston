@@ -244,7 +244,7 @@ static int slab_run(qx_model *m,const uint32_t *ids,unsigned count,unsigned pane
             ++m->stats.resident_misses;
             if (step->kind==QG_NEED_PLE) {
                 if (ins->op!=QG_PLE_ROWS || layer!=1 || !step->count || step->count>QG_CHUNK*16) return -1;
-                TRY(read_ple(m,m->ple_table,reply.ple_ids,step->count,(uint8_t *)payload(m)+bytes));
+                TRY(read_slab_ple(m,reply.ple_ids,step->count,(uint8_t *)payload(m)+bytes));
                 bytes+=136*step->count;
             } else if (step->kind==QG_NEED_EXPERTS) {
                 if (cursor!=count || ins->op!=QG_COMPACT_EXPERT || ins->p.layer!=layer) return -1;
@@ -278,11 +278,7 @@ static int slab_run(qx_model *m,const uint32_t *ids,unsigned count,unsigned pane
     }
 }
 
-int qx_model_prefill_slab(qx_model *m,const uint32_t *ids,unsigned count,unsigned panel,float *logits,uint32_t *next) {
-    if (panel!=QG_CHUNK || logits) return -1;
-    if (!m || m->failed ||
-        !ids || !count || count>QG_SLAB_MAX || count>m->context-m->position) return -1;
-    for (unsigned i=0;i<count;++i) if (ids[i]>=QG_VOCAB) return -1;
+static int prefill_slab_parts(qx_model *m,const uint32_t *ids,unsigned count,unsigned panel,uint32_t *next) {
     slab_replay *experiment=NULL;
 #ifdef QX_PREFILL_PROFILE
     slab_replay replay={0};
@@ -300,8 +296,8 @@ int qx_model_prefill_slab(qx_model *m,const uint32_t *ids,unsigned count,unsigne
 #endif
     if (!rc && split) {
         /* No rows were consumed. Only the last sub-slab needs logits. */
-        TRY(qx_model_prefill_slab(m,ids,QG_SLAB_FALLBACK,panel,NULL,NULL));
-        return qx_model_prefill_slab(m,ids+QG_SLAB_FALLBACK,count-QG_SLAB_FALLBACK,panel,NULL,next);
+        TRY(prefill_slab_parts(m,ids,QG_SLAB_FALLBACK,panel,NULL));
+        return prefill_slab_parts(m,ids+QG_SLAB_FALLBACK,count-QG_SLAB_FALLBACK,panel,next);
     }
     if (rc) m->failed=1;
     else {
@@ -311,5 +307,16 @@ int qx_model_prefill_slab(qx_model *m,const uint32_t *ids,unsigned count,unsigne
            Verification rounds subsequently project only newly accepted rows. */
         if (m->df && !m->df_disabled && (rc=df_project_committed(m))) m->failed=1;
     }
+    return rc;
+}
+
+int qx_model_prefill_slab(qx_model *m,const uint32_t *ids,unsigned count,unsigned panel,float *logits,uint32_t *next) {
+    if (panel!=QG_CHUNK || logits) return -1;
+    if (!m || m->failed ||
+        !ids || !count || count>QG_SLAB_MAX || count>m->context-m->position) return -1;
+    for (unsigned i=0;i<count;++i) if (ids[i]>=QG_VOCAB) return -1;
+    slab_ple_start(m,ids,count);
+    int rc=prefill_slab_parts(m,ids,count,panel,next);
+    slab_ple_finish(m);
     return rc;
 }

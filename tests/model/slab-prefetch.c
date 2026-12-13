@@ -1,6 +1,7 @@
 /* Exercise the reader pool and the slab RPC boundary without a FastRPC device. */
 #include "../../model/graph_host.c"
 #include <assert.h>
+#include "slab-ple.inc"
 
 static pthread_mutex_t lock=PTHREAD_MUTEX_INITIALIZER;
 static pthread_cond_t changed=PTHREAD_COND_INITIALIZER;
@@ -94,6 +95,7 @@ static void keep_hot(void) {
 }
 int main(void) {
     keep_hot();
+    check_slab_ple();
     uint8_t packet[sizeof(qg_request)];
     qx_model *m=calloc(1,sizeof(*m));
     assert(m);

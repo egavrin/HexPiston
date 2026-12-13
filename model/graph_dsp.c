@@ -1188,17 +1188,11 @@ static int qsa(qx_dsp_context *ctx,graph *g,unsigned layer,const float *w) {
     return 0;
 }
 
-/* The pinned GGUF stores these three multipliers and 16 prime head sizes as uint64 arrays. */
 static void ple_rows(graph *g,uint32_t *ids) {
-    static const uint32_t sizes[]={10000019,10000079,10000103,10000121,10000139,10000141,10000169,10000189,
-                                   10000223,10000229,10000247,10000253,10000261,10000271,10000303,10000339};
     uint32_t prev=g->previous[0], older=g->previous[1];
     for (unsigned j=0; j<g->count; ++j) {
         uint32_t token=g->rows[j].token;
-        uint64_t bigram=(token*UINT64_C(23703573157769))^(prev*UINT64_C(20109073645365));
-        uint64_t trigram=bigram^(older*UINT64_C(8052911324071));
-        uint32_t offset=0;
-        for (unsigned h=0; h<16; ++h) { ids[j*16+h]=offset+(h<8 ? bigram : trigram)%sizes[h]; offset+=sizes[h]; }
+        qg_ple_keys(token,prev,older,ids+j*16);
         older=token==QG_EOS ? QG_EOS : prev; prev=token;
     }
 }

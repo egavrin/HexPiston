@@ -8,6 +8,19 @@
 enum { QG_H = 2048, QG_X = 8192, QG_VOCAB = 248320, QG_CONTEXT = 4096,
        QG_CHUNK = 32, QG_SLAB_MAX=QG_CONTEXT, QG_SLAB_FALLBACK=2048, QG_EXPERTS = 256, QG_TOP = 8, QG_EOS = 248044 };
 enum { QG_ROUTER_VALUES=(QG_EXPERTS+1)*QG_H };
+/* The pinned GGUF stores these three multipliers and 16 prime head sizes
+   as uint64 arrays. Host read-ahead and DSP demand use the same keys. */
+static inline void qg_ple_keys(uint32_t token,uint32_t prev,uint32_t older,uint32_t *ids) {
+    static const uint32_t sizes[]={10000019,10000079,10000103,10000121,10000139,10000141,10000169,10000189,
+                                   10000223,10000229,10000247,10000253,10000261,10000271,10000303,10000339};
+    uint64_t bigram=(token*UINT64_C(23703573157769))^(prev*UINT64_C(20109073645365));
+    uint64_t trigram=bigram^(older*UINT64_C(8052911324071));
+    uint32_t offset=0;
+    for (unsigned h=0;h<16;++h) {
+        ids[h]=offset+(h<8?bigram:trigram)%sizes[h];
+        offset+=sizes[h];
+    }
+}
 /* Inline QG_ROUTER selects the weight format in qg_request.dst. */
 enum { QG_ROUTER_FP32=0, QG_ROUTER_BF16=1 };
 /* Keep the request numbers of supported operations stable. */
