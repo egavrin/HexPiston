@@ -409,7 +409,9 @@ static void check_extended(unsigned m) {
 
     assert(!extended_expert(m,streamed,NULL,types));
     assert(!memcmp(reference,streamed,m*2048*sizeof(float)));
-    assert(counters[2]==3072 && !counters[3] && starts==16 && waits==16);
+    /* Each of the two workers receives 16 gate/up panels of 21,504
+       bytes and 32 down panels of 9,216 bytes, in groups of three. */
+    assert(counters[2]==3072 && !counters[3] && starts==54 && waits==54);
 
     start64_failure=6;
     assert(extended_expert(m,streamed,NULL,types)==AEE_EFAILED && !counters[3]);
@@ -473,7 +475,9 @@ static void check_v5(void) {
             assert(!memcmp(pass?second:reference,streamed,m*2048*sizeof(float)));
             assert(!ctx.extended && !ctx.stream_expert && !ctx.expert_banks);
         }
-        assert(starts==32 && waits==32 && counters[2]==6144 && !counters[3]);
+        /* Two passes, two workers each. A worker takes 16 gate/up
+           panels and eight groups of four 7,040-byte down panels. */
+        assert(starts==96 && waits==96 && counters[2]==6144 && !counters[3]);
         printf("v5 m=%u cycles2=%llu heap=%u row_hits=%u row_misses=%u\n",m,
                (unsigned long long)cycles,(unsigned)qx_dsp_expert_heap_bytes(&ctx),
                (unsigned)cache.hits,(unsigned)cache.misses);
