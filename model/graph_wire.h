@@ -110,7 +110,20 @@ typedef struct {
 /* DFlash2 uses separate read-only bank leases. Each WINDOW carries a span.
    PROJECT consumes a consecutive range of verified target taps. DRAFT
    takes BF16 anchor and mask embeddings, and returns zero candidates if
-   the shared target head is not completely resident. */
+   the shared target head is not completely resident. DRAFT.flag can select
+   groups of eight vocabulary windows, zero requests the full draft head.
+   The target head always visits all rows. */
+enum { QG_DF_BAND=8*QG_HEAD_ROWS, QG_DF_BANDS=(QG_VOCAB+QG_DF_BAND-1)/QG_DF_BAND };
+static inline int qg_df_head_selected(uint32_t mask,unsigned start) {
+    return start<QG_VOCAB && (!mask || ((mask>>(start/QG_DF_BAND))&1));
+}
+static inline unsigned qg_df_head_rows(uint32_t mask) {
+    if (!mask) return QG_VOCAB;
+    unsigned rows=0;
+    for (unsigned i=0;i<QG_VOCAB;i+=QG_DF_BAND)
+        if (qg_df_head_selected(mask,i)) rows+=QG_VOCAB-i<QG_DF_BAND?QG_VOCAB-i:QG_DF_BAND;
+    return rows;
+}
 typedef struct {
     uint32_t count;
     qx_df_candidates row[QX_DF_VERIFY-1];

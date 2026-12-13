@@ -288,7 +288,7 @@ int qx_model_prefill_slab(qx_model *m,const uint32_t *ids,unsigned count,unsigne
     }
     if (rc) m->failed=1;
     else {
-        if (m->mtp) memcpy(m->mtp_ids+m->position,ids,count*4);
+        if (m->mtp || m->df) memcpy(m->draft_ids+m->position,ids,count*4);
         m->position+=count;
         /* The first prediction includes the complete draft context cost.
            Verification rounds subsequently project only newly accepted rows. */

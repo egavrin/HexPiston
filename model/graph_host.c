@@ -40,14 +40,14 @@ struct qx_model {
     unsigned mtp_target_only_at;
     const qx_df_pack *df;
     qx_hmx_bank *df_windows[QX_DF_SECTIONS];
-    unsigned df_pos,df_disabled,df_fixed;
+    unsigned df_pos,df_disabled,df_fixed,df_full_head;
     unsigned fixed_prepared;
     fixed_catalog *catalog;
     qx_hmx_bank *windows[QG_WINDOWS], *route_stage;
     int stage_disabled,mtp_map_staging,route_stage_pending;
     routed_pool *readers;
     int readers_disabled;
-    uint32_t mtp_ids[QG_CONTEXT];
+    uint32_t draft_ids[QG_CONTEXT];
     qg_instruction *plan;
     unsigned param_ordinals[QG_TENSORS][4];
     uint32_t *next;
@@ -740,7 +740,7 @@ int qx_model_forward(qx_model *m,const uint32_t *ids,unsigned count,const float 
     if (!m || m->failed || !ids || !count || count>QG_CHUNK || count>m->context-m->position) return -1;
     for (unsigned i=0; i<count; ++i) if (ids[i]>=QG_VOCAB) return -1;
     m->count=count;
-    if (m->mtp) memcpy(m->mtp_ids+m->position,ids,count*4);
+    if (m->mtp || m->df) memcpy(m->draft_ids+m->position,ids,count*4);
     int rc=forward(m,ids);
     if (rc) m->failed=1; else m->position+=count;
     return rc;
@@ -768,7 +768,7 @@ int qx_model_predict(qx_model *m,const uint32_t *ids,unsigned count,float *trace
         count>QG_CHUNK || count>m->context-m->position) return -1;
     if (m->epoch && count==1) {
         if (*ids>=QG_VOCAB) return -1;
-        if (m->mtp) m->mtp_ids[m->position]=*ids;
+        if (m->mtp || m->df) m->draft_ids[m->position]=*ids;
         uint64_t hits=m->cache.hits,misses=m->cache.misses,hit_bytes=m->cache.hit_bytes,read_bytes=m->cache.read_bytes;
         int rc=resident_plan(m,QG_DECODE_START,ids,1,next,NULL);
         fprintf(stderr,"expert_cache_pos=%u budget_bytes=%zu hits=%llu misses=%llu hit_bytes=%llu source_read_bytes=%llu rc=%d\n",

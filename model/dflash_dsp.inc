@@ -3,6 +3,7 @@
 static unsigned resident_slot(const graph *g,unsigned key,unsigned hint);
 _Static_assert(QG_H==QX_DF_H && QG_VOCAB==QX_DF_VOCAB && QG_CHUNK==DF_N,"draft geometry");
 _Static_assert(QX_DF_LAYER_BYTES+QG_WINDOW_TAIL<=QX_HMX_BANK_MAX_PAYLOAD,"draft window size");
+_Static_assert(QG_DF_BANDS<=32,"draft head selection mask");
 _Static_assert(QX_DF_VERIFY<=QX_INT_MAX_ROWS,"preserve the target integer decode path");
 
 static int df_window(qx_dsp_context *ctx,graph *g,unsigned i,const uint8_t *data,size_t bytes) {
@@ -90,10 +91,11 @@ static int df_project(qx_dsp_context *ctx,graph *g,unsigned start,unsigned rows)
     return 0;
 }
 
-static int df_draft(qx_dsp_context *ctx,graph *g,unsigned m,const uint8_t *embeddings,qg_df_reply *reply) {
+static int df_draft(qx_dsp_context *ctx,graph *g,unsigned m,uint32_t mask,const uint8_t *embeddings,qg_df_reply *reply) {
     *reply=(qg_df_reply){0};
     qx_df_state *s=&g->df->state;
     qx_df_work *w=s->work;
+    if (mask && !(mask&1u)) return -1; /* df_top initializes at window zero. */
     if (!g->plan || m<2 || m>QX_DF_VERIFY || s->projected!=g->pos || m>g->limit-g->pos) return -1;
     /* A fragmented PD may not have mapped the entire head. In that case
        decline before running the draft. The target can refill those banks. */
@@ -120,7 +122,11 @@ static int df_draft(qx_dsp_context *ctx,graph *g,unsigned m,const uint8_t *embed
         const qg_instruction *ins=g->plan+i;
         const qg_request *p=&ins->p;
         if (ins->op!=QG_COMPACT_MATRIX || !p->flag) continue;
-        if (p->start!=done) return -1;
+        if (p->start!=done || done>=QG_VOCAB || p->rows>QG_VOCAB-done) return -1;
+        if (mask) {
+            if (done%QG_HEAD_ROWS || (p->rows!=QG_HEAD_ROWS && done+p->rows!=QG_VOCAB)) return -1;
+            if (!qg_df_head_selected(mask,done)) { done+=p->rows; continue; }
+        }
         const compact_bank *b=g->bank+resident_slot(g,p->layer,p->id);
         if (b->head.version)
             rc=qx_dsp_q5_head_matmul(ctx,&b->head,n,w->input,b->data,b->bytes,w->tmp,n*p->rows,NULL,NULL);
@@ -144,5 +150,5 @@ static int df_command(qx_dsp_context *ctx,graph *g,unsigned op,qg_request p,cons
     if (!g->df || g->df->windows!=QX_DF_SECTIONS || !g->epoch || p.layer!=g->epoch) return -1;
     if (op==QG_DF_PROJECT) return bytes || no?-1:df_project(ctx,g,p.start,p.rows);
     if (op!=QG_DF_DRAFT || p.start!=g->pos || bytes!=2*QG_EMBED_BYTES || no!=sizeof(qg_df_reply)) return -1;
-    return df_draft(ctx,g,p.rows,data,out);
+    return df_draft(ctx,g,p.rows,p.flag,data,out);
 }
