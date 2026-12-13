@@ -72,8 +72,48 @@ static void check(unsigned op,unsigned m,unsigned cached) {
     printf("op=%u rows=%u cached=%u requests=%u groups=%u pcycles=%llu\n",
            op,m,cached,n,groups,(unsigned long long)elapsed);
 }
+/* PLE requests scan 512 keys for each 32-token panel. Exercise cold
+   misses and insertions, warm hits, duplicate keys, FIFO replacement
+   through several wraps, and unequal IDs that share low bits. */
+static void check_ple(void) {
+    uint8_t raw[136]={0};
+    enum { N=QG_PLE_CACHE };
+    uint32_t keys[N];
+    uint64_t lookup=0,insert=0,hits=0;
+    for (unsigned panel=0;panel<4;++panel) {
+        for (unsigned i=0;i<N;++i)
+            keys[i]=panel==3 ? 160003583-i*1024 : (panel*N+i)*7919;
+        uint64_t start=hexagon_sim_read_pcycles();
+        for (unsigned i=0;i<N;++i) assert(!cached_ple(&g,keys[i]));
+        lookup+=hexagon_sim_read_pcycles()-start;
+        start=hexagon_sim_read_pcycles();
+        for (unsigned i=0;i<N;++i) {
+            memcpy(raw,keys+i,4);
+            raw[135]=(uint8_t)i;
+            remember_ple(&g,keys[i],raw);
+        }
+        insert+=hexagon_sim_read_pcycles()-start;
+        start=hexagon_sim_read_pcycles();
+        for (unsigned i=0;i<N;++i) {
+            const uint8_t *hit=cached_ple(&g,keys[i]);
+            assert(hit && !memcmp(hit,keys+i,4) && hit[135]==(uint8_t)i);
+        }
+        hits+=hexagon_sim_read_pcycles()-start;
+        for (unsigned i=N;i--;) remember_ple(&g,keys[i],raw);
+        assert(g.ple_next==(panel+1)*N);
+    }
+    for (unsigned i=0;i<N;++i) {
+        remember_ple(&g,i,raw);
+        assert(!cached_ple(&g,keys[i]) && cached_ple(&g,i));
+        if (i+1<N) assert(cached_ple(&g,keys[i+1]));
+    }
+    printf("PLE rows=%u miss=%llu insert=%llu hit=%llu pcycles=%llu\n",
+           4*N,lookup,insert,hits,lookup+insert+hits);
+}
+
 int main(void) {
     sim_enable_hmx();
+    check_ple();
     for (unsigned cached=0;cached<2;++cached) {
         check(QG_SLAB_START,32,cached);
         for (unsigned m=1;m<=QX_INT_MAX_ROWS;++m)
