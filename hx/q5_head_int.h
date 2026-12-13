@@ -11,7 +11,7 @@
    The low plane of groups 2t and 2t+1 loads twice, so that one group of codes stays in registers. */
 static inline __attribute__((always_inline)) void q5_int_window_rows(int aligned, const uint8_t *tile, unsigned rows,
                                  const qx_int_row *in, unsigned m, float *logits, size_t stride) {
-    const HVX_Vector low_mask = Q6_V_vsplat_R(0x0f0f0f0f), high_mask = Q6_V_vsplat_R(0x10101010);
+    const HVX_Vector low_mask = Q6_V_vsplat_R(0x0f0f0f0f);
     const size_t panel_bytes = 32*QX_Q5_HEAD_ROW_BYTES;
     for (unsigned first = 0; first < rows; first += 32) {
         /* The first panel of each worker asks for itself too: the head kernel went from 19.8 to 21.2 GB/s on the phone. */
@@ -20,7 +20,7 @@ static inline __attribute__((always_inline)) void q5_int_window_rows(int aligned
         for (unsigned j = 0; j < m; ++j) total[j] = Q6_V_vzero();
         for (unsigned block = 0; block < QX_Q5_HEAD_K/256; ++block, tile += 32*QX_Q5_HEAD_BLOCK_BYTES) {
             q5_tile_params p;
-            q5_load_params(tile, &p);
+            q5_load_params(aligned ? (const uint8_t *)__builtin_assume_aligned(tile, 128) : tile, &p);
             /* Plane order: code vectors 2t and 2t+1 hold the even and odd depths of values 8t to 8t+7. */
             HVX_Vector high[8];
             for (unsigned t = 0; t < 4; ++t) qx_int_plane_pair(tile + 32*(16+8*t), aligned, high + 2*t);
@@ -32,11 +32,9 @@ static inline __attribute__((always_inline)) void q5_int_window_rows(int aligned
                 for (unsigned t = 0; t < 4; ++t) qx_int_plane_pair(tile + 32*(48+32*(g/2)+8*t), aligned, lows + 2*t);
 #pragma clang loop unroll(full)
                 for (unsigned v = 0; v < 8; ++v) {
-                    HVX_Vector low_bits = lows[v];
-                    if (g&1) low_bits = Q6_Vuw_vlsr_VuwR(low_bits, 4);
-                    /* Bit g of the high plane becomes bit 4 of the same byte. */
-                    HVX_Vector bit = g < 4 ? Q6_Vw_vasl_VwR(high[v], 4-g) : Q6_Vuw_vlsr_VuwR(high[v], g-4);
-                    codes[v] = Q6_V_vor_VV(Q6_V_vand_VV(low_bits, low_mask), Q6_V_vand_VV(bit, high_mask));
+                    /* Merge the high plane directly with a byte predicate on bit g. */
+                    HVX_Vector low = (g&1) ? Q6_Vub_vlsr_VubR(lows[v], 4) : Q6_V_vand_VV(lows[v], low_mask);
+                    codes[v] = Q6_V_vandor_VQR(low, Q6_Q_vand_VR(high[v], 0x01010101u << g), 0x10101010);
                 }
                 q5_words scale = g < 4 ? p.scales[g] & 63u : (p.scales[g+4] & 15u) | ((p.scales[g-4] >> 6) << 4);
                 q5_words minimum = g < 4 ? p.scales[g+4] & 63u : (p.scales[g+4] >> 4) | ((p.scales[g] >> 6) << 4);

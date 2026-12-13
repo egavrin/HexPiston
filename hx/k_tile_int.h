@@ -16,7 +16,8 @@ static inline HVX_Vector k_tile_field(HVX_Vector words, unsigned shift, unsigned
 /* Multiply eight code vectors of 32-value group G by the codes of each row, in integers.
    acc gets scale*unit*dot and low gets minimum*unit*sum, both for the 32 tile rows.
    Q2_K (q2) packs the two 16-value scales and minima as halfword pairs.
-   Each signed half-dot fits in 16 bits (16*3*127), as does Q3_K below (16*7*127). planes reads the codes in plane order (the head). int32 bound for one block of Q4_K:
+   Each signed half-dot fits in 16 bits (16*3*127), as does Q3_K below (16*7*127).
+   planes selects the vocabulary head layout. The int32 bound for one block of Q4_K is
    15*127*32 * 63 * QX_INT_UNIT * 8 < 2^29. */
 static inline __attribute__((always_inline)) void k_tile_group(
         int q2, int planes, const HVX_Vector *codes, HVX_Vector scale, HVX_Vector minimum,
@@ -47,8 +48,8 @@ static inline __attribute__((always_inline)) void k_tile_group(
             low[j] = Q6_Vw_vmpyiacc_VwVwRh(low[j], minimum, pair[1]);
         }
         acc[j] = Q6_Vw_vmpyiacc_VwVwRb(acc[j], part, pair[0]);
-        /* The two-row scheduling barrier helps Q4_K and the head, but stalls Q2_K. */
-        if (!q2 && j%2 && j+1 < m) __asm__ volatile("" ::: "memory");
+        /* Only tiled Q4_K benefits from a scheduling barrier every two rows. */
+        if (!q2 && !planes && j%2 && j+1 < m) __asm__ volatile("" ::: "memory");
     }
 }
 

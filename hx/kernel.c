@@ -743,7 +743,7 @@ int qx_dsp_q5_head_matmul(qx_dsp_context *ctx, const qx_q5_head_window *window,
         (pick ? m!=1 || logits || logit_count : !logits || logit_count<(size_t)m*window->rows)) return AEE_EBADPARM;
 
     /* One to QX_INT_MAX_ROWS rows take the integer HVX path. Its logits are not bit-equal to the HMX path.
-       shortcut: each window quantizes its rows again. Hold the rows for the command if a profile shows this cost. */
+       The row cache shares quantized inputs across consecutive windows of the same head. */
     uint64_t start=qx_dsp_ticks();
     int ready=0;
     int integer=m<=QX_INT_MAX_ROWS && !(window->rows%WIDTH);
