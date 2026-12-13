@@ -33,20 +33,40 @@ python3 tests/model/loopback/run.py --pack "$pack" --draft "$draft" \
 
 The output directory must be new. `manifest.json` records the revision, build, command and input digests. Each case keeps the UTF-8 prompt, output bytes, log, token IDs, counters and a pass flag. `--compare` runs four modes in order. Each draft run must match the target's prompt IDs, output IDs, output bytes and cache size. A missing draft fails the check. Run with `--count 65` and repeat `--prompt` for each `val-*.txt` or `mtest-*.txt` for longer comparisons.
 
-On `2d1c5ca` all eight runs above passed. The two prompts had 77 and 40 input tokens respectively. Every mode produced 33 predictions per prompt. Verified rows below exclude any one-token tail. Bytes are logical expert records read during decode, including read-ahead. A hit in the operating system's page cache may satisfy a read.
+On `c127d24` all eight runs above passed. The two prompts had 77 and 40 input tokens respectively. Every mode produced 33 predictions per prompt. Verified rows below exclude any one-token tail. Bytes are logical expert records read during decode, including read-ahead. A hit in the operating system's page cache may satisfy a read.
 
 | Prompt | Draft policy | Verification rounds | Verified rows | Draft vocabulary rows | Expert bytes |
 |---|---|---:|---:|---:|---:|
 | p77 | Off | — | — | — | 792,526,848 |
-| p77 | Fixed, full head | 15 | 89 | 3,724,800 | 1,423,360,000 |
-| p77 | Adaptive, full head | 15 | 55 | 3,724,800 | 1,055,563,776 |
-| p77 | Adaptive, shortlist | 15 | 56 | 1,144,320 | 1,056,702,464 |
+| p77 | Fixed, full head | 15 | 89 | 3,724,800 | 1,431,330,816 |
+| p77 | Adaptive, full head | 15 | 54 | 3,724,800 | 1,013,432,320 |
+| p77 | Adaptive, shortlist | 15 | 54 | 1,144,320 | 1,013,432,320 |
 | val-ru | Off | — | — | — | 868,818,944 |
-| val-ru | Fixed, full head | 18 | 104 | 4,469,760 | 1,942,601,728 |
-| val-ru | Adaptive, full head | 18 | 67 | 4,469,760 | 1,452,965,888 |
-| val-ru | Adaptive, shortlist | 20 | 73 | 3,139,584 | 1,536,090,112 |
+| val-ru | Fixed, full head | 18 | 104 | 4,469,760 | 1,958,543,360 |
+| val-ru | Adaptive, full head | 18 | 63 | 4,469,760 | 1,390,338,048 |
+| val-ru | Adaptive, shortlist | 20 | 69 | 3,139,584 | 1,485,987,840 |
 
 A draft amortizes a target pass over multiple outputs but can require more expert reads than ordinary greedy decoding. On the Russian translation the shortlist cost two extra rounds. Compare policies on the actual workload before selecting one.
+
+### Calibrating proposal scores
+
+The Q8 draft uses three quarters of its rank-256 transition score when it selects a candidate and estimates the probability of keeping the prefix. This is a heuristic for these weights. It leaves the target scores unchanged. To repeat the comparison, use the 16 `val-*` and `mtest-*` prompts, 65 predictions, a 4,480 MiB cache and the default shortlist. Build `6afc3ba` and a second copy with just the selector change from `e576f09`.
+
+All 1,040 output IDs and the corresponding bytes matched. The number of verification rounds fell from 410 to 403, verified rows from 1,558 to 1,520, and logical expert records from 33,911 to 33,097. These totals are workload dependent.
+
+### Prompt embedding reads
+
+The first slab can derive every bigram and trigram key from the prompt. The host deduplicates the keys, then uses idle expert readers to fetch them while the fixed weights and the first layer are being prepared. The DSP requests missing rows in its own order. An unknown key, failed read, unavailable pool or missing scratch buffer leaves ordinary demand reads available. The temporary host index and rows take at most 9.3 MiB at 4,096 tokens.
+
+On `464a509`, the three `--count 33` draft runs with a 4,480 MiB cache matched all 99 output IDs and bytes of `7ddee6a`. The `prefill_ple` line reports logical rows supplied to the DSP after DSP cache hits and the file ranges read by the host. No panel required a retry.
+
+| Prompt tokens | Rows supplied | File ranges | Repeated rows served from memory |
+|---:|---:|---:|---:|
+| 77 | 1,216 | 1,208 | 8 |
+| 1,224 | 19,008 | 15,005 | 4,003 |
+| 3,340 | 49,952 | 37,171 | 12,781 |
+
+Run `bash tests/model/decode-pipeline.sh` to exercise the reader pool, EOS resets, failed and reordered requests, cancellation and cleanup.
 
 ### Skipping rejected suffixes
 
@@ -65,17 +85,26 @@ Use the [pinned Hexagon tools](../../README.md#build-the-expert-target) and run 
 | `bash tests/hx/gdn-chunk.sh` | 64 rows, 32 heads | `996f5b9` 81,314,019 | `c523e42` 14,198,361 |
 | `bash tests/hx/prefill-projection.sh` | Routed expert, 137 rows | `f48e1a1` 2,204,577 | `1c3b629` 2,129,925 |
 | `bash tests/hx/prefill-projection.sh` | Shared expert, 256 rows | `f48e1a1` 1,911,234 | `1c3b629` 1,749,612 |
+| `bash tests/hx/expert-schedule.sh` | 2,048 PLE misses, insertions and hits | `7706e2a` 15,954,240 | `5a21e11` 1,651,608 |
 
 The `bash tests/hx/gdn-verify.sh` case starts at position 4,090 with nonzero states in all 30 recurrent layers, verifies six tokens and commits three. It compares every state element and convolution slot with a serial run. During verification the first row writes into a shadow buffer. On partial acceptance a single pass applies the saved rank-one updates in order. The test on `6561bf4` also discards the parameter banks before commit.
 
-| Simulator region | `dd1001f` | `6561bf4` |
-|---|---:|---:|
-| Mark | 37,783,983 | 2,389,089 |
-| Verify | 90,816,840 | 108,989,820 |
-| Commit three rows | 83,515,101 | 20,566,617 |
-| Total pcycles | 212,115,924 | 131,945,526 |
+| Simulator region | `dd1001f` | `6561bf4` | `b3b29d6` |
+|---|---:|---:|---:|
+| Mark | 37,783,983 | 2,389,089 | 2,388,906 |
+| Verify | 90,816,840 | 108,989,820 | 88,838,802 |
+| Commit three rows | 83,515,101 | 20,566,617 | 19,086,801 |
+| Total pcycles | 212,115,924 | 131,945,526 | 110,314,509 |
 
-The added work during verification captures updates that avoid re-evaluating all gates on a partial commit. A full acceptance avoids the partial commit cost on both paths. The standalone worker fixture runs worker partitions sequentially.
+The final column uses aligned live and shadow matrices and starts the next key reduction while updating the current row. A full acceptance avoids the partial commit cost on every path. The standalone worker fixture runs worker partitions sequentially.
+
+### Packed expert transfers
+
+Run `bash tests/hx/expert-stream.sh` on `27d56a2`. The DMA stub copies a record only at wait. It checks that work started with a transfer outstanding, compares every result with direct execution and injects transfer errors. The simulator cannot establish memory bandwidth or wall-time overlap.
+
+* Four routed experts with one input row and 8 MiB of VTCM took 4 DMA transfers, down from 128 on `c127d24`. With 3 MiB the panel path still used 128 transfers.
+* A prefill group of 33, 71, 137 and 257 routed rows took 4 transfers and 4,554,752 bytes, down from 68 transfers and 6,832,128 bytes on `dd6cce4`. Holding a packed record across the final integer row avoids reading the same weights again.
+* The test also covers a missing expert between references, interrupted DMA and a 4 MiB grant with the wide scratch buffer disabled. The earlier revisions stop at the corresponding transfer-count assertion.
 
 The attention test checks a shorter committed prefix after overwriting a rejected suffix. The chunk test compares outputs and recurrent state. The expert test checks the fused result byte for byte against separately materialized projections and reports temporary heap use.
 
