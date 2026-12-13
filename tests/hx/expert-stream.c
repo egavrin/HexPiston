@@ -16,6 +16,17 @@ static token_row rows[QG_MTP_RESIDENT_ROWS];
 static float expected[QG_MTP_RESIDENT_ROWS][QG_H];
 static graph g;
 static routed_batch batch;
+static qx_int_row gate[2*QG_MTP_RESIDENT_ROWS],ref;
+static void verify_gate(unsigned m) {
+    assert(batch.gate_state==1);
+    for (unsigned j=0;j<m;++j) {
+        const uint16_t *in=m==1?batch.input:batch.converted+j*QG_H;
+        assert(!qx_int_quantize_scalar(in,QG_H,&ref));
+        assert(!memcmp(ref.q,gate[j].q,QG_H));
+        assert(!memcmp(ref.scale,gate[j].scale,QG_H/256*sizeof(float)));
+        assert(!memcmp(ref.uhalf,gate[j].uhalf,QG_H/32*sizeof(ref.uhalf[0])));
+    }
+}
 static qx_dma bulk,stream[QX_WORKER_MAX];
 static qg_instruction plan={.op=QG_COMPACT_EXPERT,.p={.layer=LAYER}};
 static uint64_t counts[4];
@@ -59,6 +70,10 @@ static void check(unsigned m,unsigned grant,unsigned gap) {
     }
     assert(!qx_dsp_release(&ctx));
     setup(m,gap);
+    /* The pointer path above exercises an unavailable cache. Poison
+       both the optional rows and non-contiguous gather scratch here. */
+    memset(gate,0x9a,sizeof(gate));
+    batch.gate_rows=gate;
     ctx=(qx_dsp_context){.expert_dma=&bulk,.stream_dma=stream,.stream_rows=counts};
     available=grant;
     int enabled=0;
@@ -71,6 +86,8 @@ static void check(unsigned m,unsigned grant,unsigned gap) {
         while (i<n && ids[i]<=g.expert_cursor) ++i;
     }
     uint64_t elapsed=hexagon_sim_read_pcycles()-start;
+    verify_gate(m);
+    assert(!ctx.expert_gate_rows);
     for (unsigned j=0;j<m;++j) assert(!memcmp(expected[j],rows[j].result,sizeof(expected[j])));
     assert(batch.stage_remaining==N-n && g.resident_experts==n && sim_read==(size_t)n*BYTES);
     assert(counts[2]==n*3072 && !counts[3]);
@@ -88,11 +105,11 @@ static void failures(void) {
         qx_dsp_context ctx={.expert_dma=&bulk,.stream_dma=stream};
         int enabled;
         assert(!qx_dsp_gdn_workspace(&ctx,&enabled) && enabled);
-        setup(1,0);
+        setup(1,0); batch.gate_rows=gate;
         sim_fail_after=1;sim_start_fail=!wait;sim_wait_fail=wait;
         g.expert_cursor=ids[0];
         assert(consume_stage_expert(&ctx,&g,batch.stage+N-1,ids[0])!=0);
-        assert(ctx.vtcm_bytes==VTCM_BYTES && ctx.expert_dma==&bulk && ctx.stream_dma==stream);
+        assert(!ctx.expert_gate_rows && ctx.vtcm_bytes==VTCM_BYTES && ctx.expert_dma==&bulk && ctx.stream_dma==stream);
         sim_wait_fail=sim_start_fail=sim_fail_after=0;
         if (wait) {
             assert(bulk.active && sim_pending==&bulk && qx_dsp_release(&ctx)==AEE_EBADSTATE);
@@ -169,8 +186,29 @@ int main(void) {
     sim_expert=weights[0];sim_bytes=sizeof(weights);
     check(1,VTCM_BYTES,0);
     check(6,4u<<20,0);
+    worker_count=8;
+    check(2,VTCM_BYTES,0);
+    check(4,VTCM_BYTES,0);
+    check(5,VTCM_BYTES,0);
+    worker_count=4;
     check(3,VTCM_BYTES,1);
     check(1,3u<<20,0);
+    /* A failed quantization stays declined for this set. A new router
+       must clear the decline and invalidate earlier successful rows. */
+    setup(3,0);
+    batch.gate_rows=gate;
+    batch.converted[QG_H+31]=0x7c00;
+    qx_dsp_context ctx={0};
+    unsigned picked[]={0,2};
+    assert(!prepared_gate(&ctx,&batch,3,picked,2) && batch.gate_state<0);
+    static float router[(QG_EXPERTS+1)*QG_H];
+    route(&ctx,&g,router,0,NULL);
+    assert(!batch.gate_state && !batch.prepared);
+    memset(batch.converted,0,sizeof(batch.converted));
+    assert(prepared_gate(&ctx,&batch,3,picked,2));
+    verify_gate(3);
+    route(&ctx,&g,router,0,NULL);
+    assert(!batch.gate_state);
     failures();
     check_slab(VTCM_BYTES,1);
     check_slab(4u<<20,0);

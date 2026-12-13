@@ -61,12 +61,12 @@ static void check_inverses(void) {
         HVX_Vector v=qx_int_inverse_hvx(qx_int_load(d));
         memcpy(out,&v,sizeof(out));
         if (memcmp(ref,out,sizeof(out))) {
-            if (!failures) printf("FAIL inverse base=0x%04x unit=%u\\n",base,u);
+            if (!failures) printf("FAIL inverse base=0x%04x unit=%u\n",base,u);
             ++failures;
         }
         checked+=32;
     }
-    printf("inverse denominators=%u failures=%u\\n",checked,failures);
+    printf("inverse denominators=%u failures=%u\n",checked,failures);
 }
 static void check_units(void) {
     /* The last group sets the peak. Seven preceding groups sit exactly

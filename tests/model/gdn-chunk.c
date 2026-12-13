@@ -667,5 +667,5 @@ int main(void) {
     check_qsa_schedule(3,34);
     check_qsa_schedule(3,7);
     assert(row_jobs>100);
-    printf("PASS %u row jobs under reverse worker scheduling and serial graph comparisons\\n",row_jobs);
+    printf("PASS %u row jobs under reverse worker scheduling and serial graph comparisons\n",row_jobs);
 }
