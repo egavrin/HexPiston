@@ -74,6 +74,7 @@ static void pack_expert_middle(void *arg,unsigned index,unsigned workers) {
 typedef struct {
     const float *const *input;
     float *const *output;
+    const qx_expert_row *expert;
 } prefill_rows;
 
 typedef struct {
@@ -98,6 +99,33 @@ static void gather_prefill_rows(void *arg,unsigned index,unsigned workers) {
             HVX_Vector a=even?qx_hvx_load(even+d):Q6_V_vzero();
             HVX_Vector b=odd?qx_hvx_load(odd+d):Q6_V_vzero();
             dst[d/2]=Q6_Vhf_vcvt_VsfVsf(a,b);
+        }
+    }
+}
+
+typedef struct {
+    const qx_expert_row *rows;
+    HVX_Vector *tiles;
+    unsigned m;
+} expert_gather;
+
+/* Read the routed FP16 rows once, directly into paired HMX activations.
+   Keep the last row pair and every unused pair in its panel zero-padded. */
+static void gather_expert_pairs(void *arg,unsigned index,unsigned workers) {
+    const expert_gather *job=arg;
+    unsigned pairs=((job->m+WIDTH-1)/WIDTH)*(WIDTH/2);
+    unsigned first=pairs*index/workers,end=pairs*(index+1)/workers;
+    for (unsigned i=first;i<end;++i) {
+        unsigned r=2*i;
+        HVX_Vector *dst=job->tiles+(r/WIDTH)*(EXPERT_H/2)+i%(WIDTH/2);
+        const uint16_t *even=r<job->m?job->rows[r].input:NULL;
+        const uint16_t *odd=r+1<job->m?job->rows[r+1].input:NULL;
+        for (unsigned d=0;d<EXPERT_H;d+=64) {
+            HVX_Vector a=even?qx_hvx_load(even+d):Q6_V_vzero();
+            HVX_Vector b=odd?qx_hvx_load(odd+d):Q6_V_vzero();
+            HVX_VectorPair paired=Q6_W_vshuff_VVR(b,a,-2);
+            dst[d/2]=Q6_V_lo_W(paired);
+            dst[d/2+WIDTH/2]=Q6_V_hi_W(paired);
         }
     }
 }
@@ -127,11 +155,18 @@ typedef struct {
     float *out;
     float *const *rows;
     unsigned m,n,col,columns,pitch;
+    const qx_expert_row *expert;
 } prefill_output;
 typedef struct {
     prefill_job *expand;
     prefill_output previous;
 } prefill_work;
+
+/* Preserve the two separately rounded FP32 operations of hyper_inject.
+   A worker finishes the previous expert before the next ID can contribute. */
+static inline void add_expert_tile(float *dst,HVX_Vector scale,HVX_Vector value) {
+    qx_hvx_store(dst,Q6_Vsf_vadd_VsfVsf(qx_hvx_load(dst),Q6_Vsf_vmpy_VsfVsf(scale,value)));
+}
 
 static void finish_prefill_rows(void *arg,unsigned index,unsigned workers) {
     const prefill_output *o=arg;
@@ -139,6 +174,19 @@ static void finish_prefill_rows(void *arg,unsigned index,unsigned workers) {
     unsigned first=pairs*index/workers,end=pairs*(index+1)/workers;
     for (unsigned i=first;i<end;++i) {
         unsigned r=2*i;
+        if (o->expert) {
+            const qx_expert_row *a=o->expert+r;
+            int odd=r+1<o->m;
+            HVX_Vector sa=qx_hvx_float(a[0].scale);
+            HVX_Vector sb=odd?qx_hvx_float(a[1].scale):Q6_V_vzero();
+            for (unsigned j=0;j<o->columns;++j) {
+                HVX_VectorPair y=Q6_Wsf_vcvt_Vhf(o->tiles[j*o->pitch+i]);
+                unsigned col=o->col+j*WIDTH;
+                add_expert_tile(a[0].result+col,sa,Q6_V_lo_W(y));
+                if (odd) add_expert_tile(a[1].result+col,sb,Q6_V_hi_W(y));
+            }
+            continue;
+        }
         float *even=(o->rows?o->rows[r]:o->out+r*o->n)+o->col;
         float *odd=r+1<o->m?(o->rows?o->rows[r+1]+o->col:even+o->n):NULL;
         for (unsigned j=0;j<o->columns;++j) {
@@ -161,7 +209,8 @@ static int project_tiled(qx_dsp_context *ctx,unsigned type,unsigned m,unsigned n
     if (!base || m<=QX_INT_MAX_ROWS || m>QX_PREFILL_MAX_ROWS || n<WIDTH || n>248320 ||
         (base!=8 && base!=30 && n%WIDTH) || !k || k%256 || k>8192 ||
         !ctx || !weights || (!rows && ((!input && stage!=PREFILL_DOWN) || !out))) return 0;
-    if (rows) {
+    const qx_expert_row *expert=rows?rows->expert:NULL;
+    if (rows && !expert) {
         if (!rows->input || !rows->output || stage!=PREFILL_LINEAR) return 0;
         for (unsigned i=0;i<m;++i) if (!rows->input[i] || !rows->output[i]) return 0;
     }
@@ -176,32 +225,37 @@ static int project_tiled(qx_dsp_context *ctx,unsigned type,unsigned m,unsigned n
        that storage for weights. Both calls share a locked VTCM grant. */
     unsigned reserve=stage==PREFILL_GATE_UP?panels*WIDTH*2*EXPERT_F*sizeof(uint16_t):0;
     if (ctx->vtcm_bytes<offset+(panels+2)*stripe_bytes+reserve) return 0;
-    unsigned batch=(ctx->vtcm_bytes-offset-panels*stripe_bytes-reserve)/(2*stripe_bytes);
+    unsigned extra=expert && stage==PREFILL_DOWN?panels*TILE:0;
+    unsigned batch=(ctx->vtcm_bytes-offset-panels*stripe_bytes-reserve)/(2*(stripe_bytes+extra));
+    if (!batch) return 0;
     if (batch>16) batch=16;
     if (batch>columns) batch=columns;
     uint16_t *a=(uint16_t *)(ctx->vtcm+offset);
     uint16_t *banks=a+panels*stripe_words+reserve/sizeof(uint16_t);
     uint16_t *pairs=stage==PREFILL_LINEAR?NULL:a+panels*WIDTH*EXPERT_H;
     QX_PROFILE_START(ctx,pack);
-    if (rows) {
-        prefill_gather job={rows->input,(HVX_Vector *)a,m,k};
-        qx_workers_run(ctx,gather_prefill_rows,&job);
-    } else if (stage==PREFILL_DOWN) {
+    if (stage==PREFILL_DOWN) {
         swiglu_tiles job={(const HVX_Vector *)pairs,(HVX_Vector *)a,m};
         qx_workers_run(ctx,pack_expert_middle,&job);
+    } else if (expert) {
+        expert_gather job={expert,(HVX_Vector *)a,m};
+        qx_workers_run(ctx,gather_expert_pairs,&job);
+    } else if (rows) {
+        prefill_gather job={rows->input,(HVX_Vector *)a,m,k};
+        qx_workers_run(ctx,gather_prefill_rows,&job);
     } else for (unsigned p=0;p<panels;++p)
         qx_pack_prefill_input(a+p*stripe_words,input+p*stripe_words,span(m-p*WIDTH),k);
     QX_PROFILE_END(ctx,pack,QX_DSP_ACTIVATION_PACK);
 
     size_t panel_bytes=(size_t)WIDTH*qx_dsp_row_bytes(type,k);
     qx_compact_workers *workers=qx_workers_for_dense(ctx);
-    /* Use spare VTCM only. Keep the original weight-bank size and
-       direct stores on short grants, tiny shapes or a workerless DSP.
-       HMX writes bank B while the workers drain A and expand weights A. */
+    /* Direct expert reduction reserves its output space above. Ordinary
+       projections use spare VTCM only. HMX writes bank B while the
+       workers drain A and expand weights A. */
     unsigned output_words=batch*panels*(TILE/2);
     uint16_t *outputs=banks+2*batch*stripe_words;
-    if (!workers || stage==PREFILL_GATE_UP || m<WIDTH || columns<8 ||
-        (size_t)((uint8_t *)outputs-ctx->vtcm)+4*output_words>ctx->vtcm_bytes) outputs=NULL;
+    if (stage==PREFILL_GATE_UP || (!expert && (!workers || m<WIDTH || columns<8 ||
+        (size_t)((uint8_t *)outputs-ctx->vtcm)+4*output_words>ctx->vtcm_bytes))) outputs=NULL;
     prefill_output previous={0};
     prefill_job jobs[2];
     for (unsigned first=0,bank=0;;first+=batch,bank^=1) {
@@ -216,14 +270,14 @@ static int project_tiled(qx_dsp_context *ctx,unsigned type,unsigned m,unsigned n
         }
         int submit=workers && (work.expand || work.previous.columns);
         if (submit) qx_workers_start_job(workers,prefill_worker,&work);
-        else if (work.expand) expand_prefill_bank(work.expand,0,1);
+        else if (!workers) prefill_worker(&work,0,1);
         if (first) {
             const prefill_job *ready=jobs+(bank^1);
             uint16_t *dst=outputs?outputs+(bank^1)*output_words:NULL;
             if (dst) {
                 unsigned full=ready->panels-(ready->last_lanes<WIDTH);
                 previous=(prefill_output){(const HVX_Vector *)dst,out,rows?rows->output:NULL,
-                                          m,n,(first-batch)*WIDTH,full,panels*(WIDTH/2)};
+                                          m,n,(first-batch)*WIDTH,full,panels*(WIDTH/2),expert};
             }
             for (unsigned j=0;j<ready->panels;++j) {
                 const uint16_t *weight=ready->dst+j*stripe_words;
@@ -269,8 +323,20 @@ int qx_dsp_tiled_prefill(qx_dsp_context *ctx,unsigned type,unsigned m,unsigned n
 
 int qx_dsp_tiled_rows(qx_dsp_context *ctx,unsigned type,unsigned m,unsigned n,unsigned k,
                       const float *const *input,const uint8_t *weights,float *const *output) {
-    const prefill_rows rows={input,output};
+    const prefill_rows rows={.input=input,.output=output};
     return project_tiled(ctx,type,m,n,k,NULL,weights,NULL,PREFILL_LINEAR,&rows);
+}
+
+int qx_dsp_accumulate_expert(qx_dsp_context *ctx,unsigned m,const qx_expert_row *rows,
+                             const uint8_t *weights,const uint32_t types[3]) {
+    if (!ctx || !rows || !weights || !types || m<=QX_INT_MAX_ROWS || m>QX_PREFILL_MAX_ROWS ||
+        types[0]!=types[1] || !qx_k_tile_base(types[0]) || !qx_k_tile_base(types[2])) return 0;
+    for (unsigned i=0;i<m;++i) if (!rows[i].input || !rows[i].result) return 0;
+    const prefill_rows routed={.expert=rows};
+    int rc=project_tiled(ctx,types[0],m,2*EXPERT_F,EXPERT_H,NULL,weights,NULL,PREFILL_GATE_UP,&routed);
+    if (rc<=0) return rc;
+    const uint8_t *down=weights+2*EXPERT_F*qx_dsp_row_bytes(types[0],EXPERT_H);
+    return project_tiled(ctx,types[2],m,EXPERT_H,EXPERT_F,NULL,down,NULL,PREFILL_DOWN,&routed);
 }
 
 /* Gate and up occupy adjacent panels of the same format in a v5 record. */

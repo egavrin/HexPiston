@@ -75,6 +75,11 @@ int qx_dsp_tiled_prefill(qx_dsp_context *ctx,unsigned type,unsigned m,unsigned n
    All inputs are packed before the first result, so in-place use is safe. */
 int qx_dsp_tiled_rows(qx_dsp_context *ctx,unsigned type,unsigned m,unsigned n,unsigned k,
                       const float *const *input,const uint8_t *weights,float *const *output);
+/* Each input and accumulator covers 2048 elements. Result rows must be
+   disjoint. A return of zero leaves them untouched for the fallback. */
+typedef struct { const uint16_t *input; float *result; float scale; } qx_expert_row;
+int qx_dsp_accumulate_expert(qx_dsp_context *ctx,unsigned m,const qx_expert_row *rows,
+                             const uint8_t *weights,const uint32_t types[3]);
 /* Native compact rows use GGUF type IDs. Matmul expands at most 32 rows at a time. */
 int qx_dsp_compact_matmul(qx_dsp_context *ctx, unsigned type, unsigned m, unsigned n, unsigned k,
                           const uint16_t *a, const void *weights, float *y);

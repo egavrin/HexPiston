@@ -200,17 +200,17 @@ static unsigned slab_expert_width(unsigned rows,unsigned e,const uint32_t types[
     return rows<QG_CHUNK?rows:QG_CHUNK;
 }
 typedef struct {
-    slab_row *const *rows;
+    const qx_expert_row *rows;
     unsigned count;
     uint16_t *input;
-    const float *output,*scales;
+    const float *output;
 } slab_expert_io;
 static void slab_expert_rows(void *arg,unsigned index,unsigned workers) {
     const slab_expert_io *job=arg;
     for (unsigned i=index;i<job->count;i+=workers) {
-        slab_row *r=job->rows[i];
-        if (job->input) graph_copy(job->input+i*QG_H,r->input,sizeof(r->input));
-        else hyper_inject(r->result,job->scales[i],job->output+i*QG_H,QG_H);
+        const qx_expert_row *r=job->rows+i;
+        if (job->input) graph_copy(job->input+i*QG_H,r->input,QG_H*sizeof(uint16_t));
+        else hyper_inject(r->result,r->scale,job->output+i*QG_H,QG_H);
     }
 }
 static int slab_apply_expert(qx_dsp_context *ctx,graph *g,unsigned e,const uint8_t *weights,
@@ -228,37 +228,50 @@ static int slab_apply_expert(qx_dsp_context *ctx,graph *g,unsigned e,const uint8
         if (n>SLAB_EXPERT_ROWS && !s->wide) n=SLAB_EXPERT_ROWS;
         uint16_t *input=n>SLAB_EXPERT_ROWS ? s->wide : s->input;
         float *output=n>SLAB_EXPERT_ROWS ? (float *)(s->wide+n*QG_H) : s->output;
-        slab_row *rows[QX_PREFILL_MAX_ROWS]; float scales[QX_PREFILL_MAX_ROWS];
+        qx_expert_row rows[QX_PREFILL_MAX_ROWS];
         QX_PROFILE_START(ctx,gather);
         for (unsigned i=0;i<n;++i) {
             unsigned row=offset+i,rank=0;
             if (e<QG_EXPERTS) {
                 unsigned entry=s->members[s->starts[e]+row]; row=entry/QG_TOP; rank=entry%QG_TOP;
             }
-            rows[i]=slab_at(s,row); scales[i]=e==QG_EXPERTS?rows[i]->shared:rows[i]->route[rank];
+            slab_row *r=slab_at(s,row);
+            rows[i]=(qx_expert_row){r->input,r->result,e==QG_EXPERTS?r->shared:r->route[rank]};
         }
-        slab_expert_io job={rows,n,input,output,scales};
-        graph_rows_run(ctx,n,slab_expert_rows,&job);
         QX_PROFILE_END(ctx,gather,QX_DSP_ACTIVATION);
-        qx_expert_dma_counts dma={0};
+        int direct=0;
         uint32_t wide_tiles=0;
-        int rc;
-        if (staged && staged->source) {
-            rc=qx_dsp_extended_expert(ctx,n,input,staged->source,staged->length,types,output);
-        } else rc=qx_dsp_slab_expert(ctx,n,e==QG_EXPERTS,input,weights,types,output,staged?&dma:NULL,&wide_tiles);
-        if (rc) return rc;
+#ifdef __hexagon__
+        /* The current record may live in the DMA ring. Finish all
+           contributions, including the last stripe, before it is reused. */
+        if (weights && n>QX_INT_MAX_ROWS) {
+            direct=qx_dsp_accumulate_expert(ctx,n,rows,weights,types);
+            if (direct<0) return direct;
+            if (direct && n>QG_CHUNK) wide_tiles=3*2048*512/(32*32);
+        }
+#endif
+        if (!direct) {
+            slab_expert_io job={rows,n,input,output};
+            QX_PROFILE_START(ctx,copy);
+            graph_rows_run(ctx,n,slab_expert_rows,&job);
+            QX_PROFILE_END(ctx,copy,QX_DSP_ACTIVATION);
+            qx_expert_dma_counts dma={0};
+            int rc;
+            if (staged && staged->source)
+                rc=qx_dsp_extended_expert(ctx,n,input,staged->source,staged->length,types,output);
+            else rc=qx_dsp_slab_expert(ctx,n,e==QG_EXPERTS,input,weights,types,output,staged?&dma:NULL,&wide_tiles);
+            if (rc) return rc;
+            s->dma.panels+=dma.panels;
+            s->dma.handoffs+=dma.handoffs;
+            record_peak(g,qx_dsp_expert_heap_bytes(ctx));
+            QX_PROFILE_START(ctx,reduce);
+            job.input=NULL;
+            graph_rows_run(ctx,n,slab_expert_rows,&job);
+            QX_PROFILE_END(ctx,reduce,QX_DSP_SLAB_REDUCE);
+        }
 #ifdef QX_PREFILL_PROFILE
         s->wide_expert_tiles+=wide_tiles;
 #endif
-        s->dma.panels+=dma.panels;
-        s->dma.handoffs+=dma.handoffs;
-        record_peak(g,qx_dsp_expert_heap_bytes(ctx));
-        QX_PROFILE_START(ctx,reduce);
-        /* The router selects distinct experts per row. Complete this
-           reduction before starting the next expert in ID order. */
-        job.input=NULL;
-        graph_rows_run(ctx,n,slab_expert_rows,&job);
-        QX_PROFILE_END(ctx,reduce,QX_DSP_SLAB_REDUCE);
         s->expert_offset+=n;
         if (one_batch) break;
     }
