@@ -335,7 +335,9 @@ static int read_layer(qx_model *m,const qg_reply *reply,routed_read jobs[QG_TOP]
        copy, READY would just move work from RESUME to an extra RPC. */
     int early=!usage && !jobs[0].data && exact_suffix(reply);
     if (!work) {
-        if (early) queue_ahead(m,reply);
+        /* A hot leading pair may be the first request after prefill.
+           Start the exact reads before handing the pins to the DSP. */
+        if (early && open_routed_pool(m)) queue_ahead(m,reply);
         return 0;
     }
     routed_reader workers[ROUTED_READERS]={0};

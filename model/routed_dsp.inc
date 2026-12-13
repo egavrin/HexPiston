@@ -95,6 +95,21 @@ static int suspend_expert_group(graph *g,unsigned layer,qg_reply *reply) {
     for (unsigned e=g->batch->group_end+1;e<QG_EXPERTS && next<QG_PREDICT_MAX;++e)
         if (resident_expert_selected(g,e) && resident_slot(g,qg_expert_key(layer,e),QG_BANKS)==QG_BANKS)
             ids[next++]=(uint8_t)e;
+    /* Start the first DMA pair while the host reads later records.
+       Move only as many keys as still fit in the exact suffix so the
+       maximum hot window stays intact. At a second wait the host has
+       already been reading ahead, so collect a full group again. */
+    if (!g->batch->checked && n>2 && next<QG_PREDICT_MAX) {
+        unsigned moved=n-2<QG_PREDICT_MAX-next?n-2:QG_PREDICT_MAX-next;
+        n-=moved;
+        memmove(ids+moved,ids,next);
+        unsigned base=qg_expert_key(layer,0);
+        for (unsigned i=0;i<moved;++i) ids[i]=(uint8_t)(keys[n+i]-base);
+        next+=moved;
+        g->batch->group_end=keys[n-1]-base;
+        reply->count=n;
+    }
+    g->batch->checked=1;
     if (next) {
         reply->value[QG_REPLY_PREDICT]=next;
         reply->value[QG_REPLY_SAME_LAYER]=1;
