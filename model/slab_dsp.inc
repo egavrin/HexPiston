@@ -76,6 +76,55 @@ static int slab_fill(graph *g,const qg_request *p,const uint8_t *data,size_t byt
     if (s->cursor==s->count) { s->cursor=0; s->stage=SLAB_PANELS; }
     return 0;
 }
+/* Check once per layer that every temporary read is dominated by a
+   complete write. Track only contiguous, initialized prefixes. Unsupported
+   plans, procedural calls and HYPER matrix operands retain cleared rows
+   with private residuals. The resident plan only changes slot IDs. */
+static int slab_direct_rows(const graph *g) {
+    if (g->running!=QG_SLAB_START) return 0;
+    unsigned ready[REGISTER_COUNT]={0};
+    for (unsigned pc=g->pc;pc<g->plan_count;++pc) {
+        const qg_instruction *ins=g->plan+pc;
+        const qg_request *p=&ins->p;
+        if (ins->op==QG_COMPACT_MATRIX) {
+            if (p->flag || !p->cols || !p->rows || p->src>=REGISTER_COUNT || p->dst>=REGISTER_COUNT ||
+                p->src==HYPER || p->dst==HYPER || ready[p->src]<p->cols || p->start>ready[p->dst] ||
+                p->rows>reg_width(p->dst)-p->start) return 0;
+            if (p->start+p->rows>ready[p->dst]) ready[p->dst]=p->start+p->rows;
+            continue;
+        }
+        switch (ins->op==QG_COMPACT_PARAM?p->src:ins->op) {
+        case QG_PLE_ROWS: ready[MIXED]=QG_H; break;
+        case QG_PLE:
+            if (ready[MIX_UP]<QG_X || ready[VALUE]<QG_H) return 0;
+            break;
+        case QG_HC_NORM: ready[NORMAL]=QG_X; break;
+        case QG_HC_DOWN:
+            if (ready[DOWN]<260) return 0;
+            break;
+        case QG_HC_MIX:
+            if (ready[NORMAL]<QG_X || ready[MIX_UP]<QG_X) return 0;
+            ready[MIXED]=QG_H;
+            break;
+        case QG_GDN:
+            if (ready[QKV]<12288 || ready[BETA_ALPHA]<64) return 0;
+            ready[CORE]=4096;
+            break;
+        case QG_QSA:
+            if (ready[QKV]<8192 || ready[KEY]<512 || ready[VALUE]<512 ||
+                ready[INDEX_Q]<512 || ready[INDEX_K]<128) return 0;
+            ready[CORE]=4096;
+            break;
+        case QG_INJECT:
+            if (ready[RESULT]<QG_H || ready[DOWN]<260) return 0;
+            break;
+        case QG_ROUTER: return ready[MIXED]>=QG_H && ready[DOWN]>=260;
+        default: return 0;
+        }
+    }
+    return 0;
+}
+
 static void slab_load_rows(prefill_slab *s,unsigned offset,unsigned count,token_row *rows) {
     for (unsigned i=0;i<count;++i) {
         slab_row *r=slab_at(s,offset+i);
@@ -91,6 +140,16 @@ static void slab_load_job(void *arg,unsigned index,unsigned workers) {
     if (end>first) slab_load_rows(j->slab,j->offset+first,end-first,j->rows+first);
 }
 static void slab_load(qx_dsp_context *ctx,prefill_slab *s,unsigned offset,unsigned count,token_row *rows) {
+    if (s->direct_rows) {
+        for (unsigned i=0;i<count;++i) {
+            rows[i].token=slab_at(s,offset+i)->token;
+            /* Router insertion shifts the old IDs. The index query
+               projection can be skipped while every key is visible. */
+            memset(rows[i].experts,0,sizeof(rows[i].experts));
+            if (s->layer%4==3) memset(rows[i].iq,0,sizeof(rows[i].iq));
+        }
+        return;
+    }
     slab_io job={s,offset,count,rows};
     graph_rows_run(ctx,count,slab_load_job,&job);
 }
@@ -99,7 +158,7 @@ static void slab_save_job(void *arg,unsigned index,unsigned workers) {
     for (unsigned i=index;i<j->count;i+=workers) {
         slab_row *r=slab_at(j->slab,j->offset+i);
         const token_row *src=j->rows+i;
-        graph_copy(r->hyper,src->hyper,sizeof(r->hyper));
+        if (!j->slab->direct_rows) graph_copy(r->hyper,src->hyper,sizeof(r->hyper));
         qx_half_rows(src->mixed,QG_H,r->input);
         memset(r->result,0,sizeof(r->result));
     }
@@ -124,6 +183,7 @@ static int slab_panel(qx_dsp_context *ctx,graph *g,const qg_request *p) {
     slab_position(g,s->cursor); g->count=p->rows;
     if (prepare_rows(g,g->count)) return -2;
     QX_PROFILE_START(ctx,start);
+    if (!s->cursor) s->direct_rows=slab_direct_rows(g);
     slab_load(ctx,s,s->cursor,g->count,g->rows);
     QX_PROFILE_END(ctx,start,QX_DSP_ACTIVATION);
     s->stage=SLAB_PANEL_ACTIVE; return 0;
@@ -320,6 +380,8 @@ static int slab_command(qx_dsp_context *ctx,graph *g,unsigned op,const qg_reques
     case QG_SLAB_OUTPUT: {
         if (s->stage!=SLAB_COMPLETE) return -1;
         QX_PROFILE_START(ctx,start);
+        /* The output plan is outside the layer's initialization proof. */
+        if (s->direct_rows) memset(g->rows,0,sizeof(*g->rows));
         slab_position(g,s->count-1); g->count=1; g->rows[0].token=slab_at(s,s->count-1)->token;
         memcpy(g->rows[0].hyper,slab_at(s,s->count-1)->hyper,sizeof(g->rows[0].hyper));
         QX_PROFILE_END(ctx,start,QX_DSP_ACTIVATION);

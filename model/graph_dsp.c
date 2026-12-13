@@ -87,7 +87,7 @@ typedef struct {
     /* Dense projections share weight expansions and QSA shares packed KV.
        Each cache append and routed reduction still follows token order. */
     unsigned phase,group_capacity,group_panels,panel,ple_panel,route_pc,gdn_hmx_chunks;
-    int group_done;
+    int group_done,direct_rows;
 #ifdef QX_PREFILL_PROFILE
     unsigned dense_staged,wide_expert_tiles;
 #endif
@@ -226,6 +226,15 @@ typedef struct {
 
 static token_row *slab_group_rows(graph *g,unsigned panel) {
     return panel?g->slab->extra_rows+(panel-1)*QG_CHUNK:g->rows;
+}
+
+/* A resident panel is aligned to a page. During routing the cursor
+   itself has already advanced to the panel being saved. */
+static slab_row *active_residuals(const graph *g) {
+    prefill_slab *s=g->slab;
+    if (!s || !s->direct_rows || s->stage!=SLAB_PANEL_ACTIVE) return NULL;
+    unsigned panel=s->phase==SLAB_ROUTING?0:s->panel;
+    return s->pages[s->cursor/QG_CHUNK+panel];
 }
 
 static int mtp_release_prefix(void *state) {
@@ -872,19 +881,20 @@ static void inject_norm(graph *g,const float *w) {
     }
 }
 
-typedef struct { token_row *rows; unsigned count,op; const float *w; } hyper_job;
+typedef struct { token_row *rows; unsigned count,op; const float *w; slab_row *page; } hyper_job;
 static void hyper_rows(void *arg,unsigned index,unsigned workers) {
     const hyper_job *job=arg;
     unsigned op=job->op;
     const float *w=job->w;
     for (unsigned j=index; j<job->count; j+=workers) {
         token_row *r=job->rows+j;
+        float *hyper=job->page?job->page[j].hyper:r->hyper;
         if (op==QG_HC_DOWN) {
             hyper_silu_quarter(r->down,256);
             for (unsigned i=256; i<260; ++i) r->down[i]=2*qx_sigmoid(r->down[i]*0.25f);
         } else if (op==QG_HC_NORM) {
-            for (unsigned i=0; i<QG_X; i+=QG_H) hyper_rms_finish(r->hyper+i,r->norm+i,w+i,QG_H,hyper_squares(r->hyper+i,QG_H));
-        } else if (op==QG_INJECT) inject(r->hyper,r->down+256,r->result);
+            for (unsigned i=0; i<QG_X; i+=QG_H) hyper_rms_finish(hyper+i,r->norm+i,w+i,QG_H,hyper_squares(hyper+i,QG_H));
+        } else if (op==QG_INJECT) inject(hyper,r->down+256,r->result);
         else hyper_mix(r->up,r->norm,r->mixed,QG_H);
     }
 }
@@ -1393,12 +1403,14 @@ static int ple(graph *g,const float *w) {
     if (!g->ple_history && !(g->ple_history=calloc(9,sizeof(*g->ple_history)))) return -2;
     record_peak(g,0);
     const float *conv=w+3*QG_X;
+    slab_row *page=active_residuals(g);
     for (unsigned j=0; j<g->count; ++j) {
         token_row *r=g->rows+j; unsigned p=(g->pos+j)%9;
+        float *hyper=page?page[j].hyper:r->hyper;
         for (unsigned h=0; h<4; ++h) {
             unsigned start=h*QG_H;
             float *key=r->up+start,*query=r->norm+start;
-            rms(key,key,w+start,QG_H); rms(r->hyper+start,query,w+QG_X+start,QG_H);
+            rms(key,key,w+start,QG_H); rms(hyper+start,query,w+QG_X+start,QG_H);
             float score=dot(key,query,QG_H)/sqrtf(QG_H);
             float gate=qx_sigmoid(score==0 ? 0 : copysignf(sqrtf(fmaxf(fabsf(score),1e-6f)),score));
             row_scale(query,r->value,gate,QG_H);
@@ -1411,7 +1423,7 @@ static int ple(graph *g,const float *w) {
                 HVX_Vector cv=conv4_channels(conv+4*(start+i),qx_hvx_load(oldest+i),
                                              qx_hvx_load(h1+i),qx_hvx_load(h2+i),current);
                 HVX_Vector delta=Q6_Vsf_vadd_VsfVsf(qx_hvx_load(query+i),qx_silu_hvx(cv));
-                float *out=r->hyper+start+i;
+                float *out=hyper+start+i;
                 qx_hvx_store(out,Q6_Vsf_vadd_VsfVsf(qx_hvx_load(out),delta));
                 qx_hvx_store(oldest+i,current);
             }
@@ -1420,7 +1432,7 @@ static int ple(graph *g,const float *w) {
                 unsigned at=start+i;
                 float cv=conv[at*4]*g->ple_history[p][at]+conv[at*4+1]*g->ple_history[(p+3)%9][at]+
                          conv[at*4+2]*g->ple_history[(p+6)%9][at]+conv[at*4+3]*key[i];
-                r->hyper[at]+=query[i]+qx_silu(cv); g->ple_history[p][at]=key[i];
+                hyper[at]+=query[i]+qx_silu(cv); g->ple_history[p][at]=key[i];
             }
 #endif
         }
@@ -1508,7 +1520,8 @@ static __attribute__((noinline)) void route(qx_dsp_context *ctx,graph *g,const v
 #else
         r->shared=qx_sigmoid(route_dot(r->mixed,w,QG_EXPERTS,bf16));
 #endif
-        memset(r->result,0,sizeof(r->result));
+        /* Direct slab routing initializes the permanent accumulator at save. */
+        if (!active_residuals(g)) memset(r->result,0,sizeof(r->result));
     }
 }
 #ifdef __hexagon__
@@ -1796,7 +1809,7 @@ static int command_impl(qx_dsp_context *ctx,void **state,uint32_t op,const void 
     case QG_HC_NORM: case QG_HC_DOWN: case QG_HC_MIX: case QG_INJECT: {
         if (no || bytes!=(op==QG_HC_NORM ? QG_X*4 : 0)) return -1;
         QX_PROFILE_START(ctx,start);
-        hyper_job job={g->rows,g->count,op,w};
+        hyper_job job={g->rows,g->count,op,w,active_residuals(g)};
         graph_rows_run(ctx,g->count,hyper_rows,&job);
         QX_PROFILE_END(ctx,start,QX_DSP_HYPER);
         if (op==QG_HC_MIX && p.flag) return df_capture(g,p.layer,p.flag-1);
