@@ -568,6 +568,7 @@ static int refill_layer(qx_model *m,const qg_reply *reply,int run_ready,qg_reque
    the requested experts, and publish finished reads. A requested prefetched record counts as used.
    Unused prefetched records of the layer become the first victims, so a wrong guess costs one slot. */
 static void settle_ahead(qx_model *m,const qg_reply *reply) {
+    if (!reply->count || reply->count>QG_TOP) return;
     if (reply->kind!=QG_NEED_EXPERTS || reply->pc>=m->plan_count || m->plan[reply->pc].op!=QG_COMPACT_EXPERT) return;
     unsigned layer=m->plan[reply->pc].p.layer,base=qg_expert_key(layer,0);
     if (layer>=40) return;

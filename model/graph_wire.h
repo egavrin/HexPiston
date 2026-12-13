@@ -114,8 +114,9 @@ enum { QG_PUBLISH_INLINE=0, QG_PUBLISH_SHARED=2 };
 /* An expert wait carries optional read-ahead IDs, one byte each after
    value[QG_REPLY_PREDICT]. An ordinary decode predicts the next layer.
    Verify and replay use all nine words between the count and the final
-   tag for up to 36 missing IDs in execution order. The verify result
-   counters in the last words are only present on QG_DONE. */
+   tag for up to 36 missing IDs in execution order. Slabs use just four
+   words for two future groups and keep QG_SLAB_CAN_REF independent.
+   Verify result counters in the last words are only present on QG_DONE. */
 enum { QG_REPLY_WORDS=20, QG_REPLY_PREDICT=QG_REPLY_READY+1, QG_REPLY_SAME_LAYER=QG_REPLY_WORDS-1,
        QG_PREDICT_MAX=4*(QG_REPLY_SAME_LAYER-QG_REPLY_PREDICT-1), QG_PREDICT_TOP=12 };
 /* A decode, verify, replay or negotiated slab resume of an expert wait

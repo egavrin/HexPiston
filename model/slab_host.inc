@@ -40,6 +40,16 @@ static ahead_stats slab_activity(routed_pool *pool) {
     return x;
 }
 
+/* The last RPC can return before unused next-layer guesses finish. */
+static void drain_slab_reads(qx_model *m) {
+    routed_pool *pool=m->readers;
+    if (!pool) return;
+    pthread_mutex_lock(&pool->lock);
+    while (pool->active || next_ahead(pool)) pthread_cond_wait(&pool->changed,&pool->lock);
+    for (unsigned i=0;i<AHEAD_LIMIT;++i) publish_ahead(m,pool->ahead+i);
+    pthread_mutex_unlock(&pool->lock);
+}
+
 /* Long prompts visit most experts in ascending order. During the next
    layer's dense work the readers can already fetch its first records. */
 static void queue_slab_head(qx_model *m,unsigned count) {
@@ -196,6 +206,7 @@ static int slab_run(qx_model *m,const uint32_t *ids,unsigned count,unsigned pane
         generation=reply.generation;
         m->route_stage_pending=generation!=0;
         if (step->kind==QG_DONE) {
+            drain_slab_reads(m);
             ahead_stats final=slab_activity(m->readers);
             double elapsed=final.seconds-initial.seconds;
             m->stats.compact_read_seconds+=elapsed;
@@ -293,7 +304,8 @@ static int slab_run(qx_model *m,const uint32_t *ids,unsigned count,unsigned pane
                 qg_request publish={.layer=m->epoch,.start=m->position,.id=ticket,.dst=layer,.cols=cursor};
                 unsigned ref_bytes=0;
                 unsigned *refs=step->value[QG_SLAB_CAN_REF]==1 ? &ref_bytes : NULL;
-                if (step->value[QG_REPLY_PREDICT]>QG_SLAB_AHEAD) return -1;
+                unsigned hints=step->value[QG_REPLY_PREDICT];
+                if (hints>QG_SLAB_AHEAD || step->value[QG_REPLY_SAME_LAYER]!=!!hints) return -1;
                 /* Reference resumes use the same pool as verification.
                    Leave replay and mapped-stage publication synchronous. */
                 if (!refs || replay) reply.step.value[QG_REPLY_SAME_LAYER]=0;
