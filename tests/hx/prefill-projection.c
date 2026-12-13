@@ -151,7 +151,7 @@ static void projection(qx_dsp_context *ctx,unsigned base,unsigned m,unsigned n,u
     uint64_t elapsed=hexagon_sim_read_pcycles()-started;
     callbacks=worker_cycles-callbacks;
     assert(elapsed>=callbacks);
-    printf("scatter type=%u m=%u n=%u k=%u serial=%llu callbacks=%llu queue=%llu\\n",
+    printf("scatter type=%u m=%u n=%u k=%u serial=%llu callbacks=%llu queue=%llu\n",
            base,m,n,k,(unsigned long long)elapsed,(unsigned long long)callbacks,
            (unsigned long long)(elapsed-callbacks));
     assert(ctx->tiles-before==((m+31)/32)*((n+31)/32)*(k/32));

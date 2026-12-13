@@ -119,6 +119,42 @@ static void scatter_prefill_rows(qx_dsp_context *ctx,unsigned m,unsigned n,float
     QX_PROFILE_END(ctx,output_start,QX_DSP_PROJECTION_IO);
 }
 
+/* Each output bank is indexed by 32-column tile, then by row pair.
+   A worker owns contiguous row pairs and advances linearly through the
+   destination, including when the graph supplies separate FP32 rows. */
+typedef struct {
+    const HVX_Vector *tiles;
+    float *out;
+    float *const *rows;
+    unsigned m,n,col,columns,pitch;
+} prefill_output;
+typedef struct {
+    prefill_job *expand;
+    prefill_output previous;
+} prefill_work;
+
+static void finish_prefill_rows(void *arg,unsigned index,unsigned workers) {
+    const prefill_output *o=arg;
+    unsigned pairs=(o->m+1)/2;
+    unsigned first=pairs*index/workers,end=pairs*(index+1)/workers;
+    for (unsigned i=first;i<end;++i) {
+        unsigned r=2*i;
+        float *even=(o->rows?o->rows[r]:o->out+r*o->n)+o->col;
+        float *odd=r+1<o->m?(o->rows?o->rows[r+1]+o->col:even+o->n):NULL;
+        for (unsigned j=0;j<o->columns;++j) {
+            HVX_VectorPair y=Q6_Wsf_vcvt_Vhf(o->tiles[j*o->pitch+i]);
+            qx_hvx_store(even+j*WIDTH,Q6_V_lo_W(y));
+            if (odd) qx_hvx_store(odd+j*WIDTH,Q6_V_hi_W(y));
+        }
+    }
+}
+
+static void prefill_worker(void *arg,unsigned index,unsigned workers) {
+    prefill_work *job=arg;
+    if (job->expand) expand_prefill_bank(job->expand,index,workers);
+    if (job->previous.columns) finish_prefill_rows(&job->previous,index,workers);
+}
+
 static int project_tiled(qx_dsp_context *ctx,unsigned type,unsigned m,unsigned n,unsigned k,
                          const uint16_t *input,const uint8_t *weights,float *out,enum prefill_stage stage,const prefill_rows *rows) {
     unsigned base=type==30?30:qx_k_tile_base(type);
@@ -159,19 +195,36 @@ static int project_tiled(qx_dsp_context *ctx,unsigned type,unsigned m,unsigned n
 
     size_t panel_bytes=(size_t)WIDTH*qx_dsp_row_bytes(type,k);
     qx_compact_workers *workers=qx_workers_for_dense(ctx);
+    /* Use spare VTCM only. Keep the original weight-bank size and
+       direct stores on short grants, tiny shapes or a workerless DSP.
+       HMX writes bank B while the workers drain A and expand weights A. */
+    unsigned output_words=batch*panels*(TILE/2);
+    uint16_t *outputs=banks+2*batch*stripe_words;
+    if (!workers || stage==PREFILL_GATE_UP || m<WIDTH || columns<8 ||
+        (size_t)((uint8_t *)outputs-ctx->vtcm)+4*output_words>ctx->vtcm_bytes) outputs=NULL;
+    prefill_output previous={0};
     prefill_job jobs[2];
     for (unsigned first=0,bank=0;;first+=batch,bank^=1) {
+        prefill_work work={.previous=previous};
         if (first<columns) {
             unsigned count=columns-first;
             if (count>batch) count=batch;
             unsigned lanes=span(n-(first+count-1)*WIDTH);
             jobs[bank]=(prefill_job){weights+first*panel_bytes,banks+bank*batch*stripe_words,
                                      base,k,count,lanes,panel_bytes};
-            if (workers) qx_workers_start_job(workers,expand_prefill_bank,jobs+bank);
-            else expand_prefill_bank(jobs+bank,0,1);
+            work.expand=jobs+bank;
         }
+        int submit=workers && (work.expand || work.previous.columns);
+        if (submit) qx_workers_start_job(workers,prefill_worker,&work);
+        else if (work.expand) expand_prefill_bank(work.expand,0,1);
         if (first) {
             const prefill_job *ready=jobs+(bank^1);
+            uint16_t *dst=outputs?outputs+(bank^1)*output_words:NULL;
+            if (dst) {
+                unsigned full=ready->panels-(ready->last_lanes<WIDTH);
+                previous=(prefill_output){(const HVX_Vector *)dst,out,rows?rows->output:NULL,
+                                          m,n,(first-batch)*WIDTH,full,panels*(WIDTH/2)};
+            }
             for (unsigned j=0;j<ready->panels;++j) {
                 const uint16_t *weight=ready->dst+j*stripe_words;
                 for (unsigned p=0;p<panels;++p) {
@@ -184,18 +237,27 @@ static int project_tiled(qx_dsp_context *ctx,unsigned type,unsigned m,unsigned n
                         Q6_bias_mxmem2_A(ctx->vtcm+2*TILE);
                         Q6_mxmem_AR_after_hf(pairs+(p*n+col)*WIDTH,0);
                         __asm__ volatile("" ::: "memory");
+                    } else if (dst && n-col>=WIDTH) {
+                        Q6_bias_mxmem2_A(ctx->vtcm+2*TILE);
+                        Q6_mxmem_AR_after_hf(dst+(j*panels+p)*(TILE/2),0);
+                        __asm__ volatile("" ::: "memory");
                     } else if (rows) {
                         scatter_prefill_rows(ctx,span(m-p*WIDTH),span(n-col),rows->output+p*WIDTH,col);
                     } else direct_store(ctx,span(m-p*WIDTH),span(n-col),out+p*WIDTH*n+col,n);
                 }
             }
         }
-        if (first>=columns) break;
-        if (workers) {
+        if (submit) {
             QX_PROFILE_START(ctx,wait);
             qx_workers_join_job(workers);
             QX_PROFILE_END(ctx,wait,QX_DSP_WORKER_WAIT);
         }
+        if (first>=columns) break;
+    }
+    if (previous.columns) {
+        QX_PROFILE_START(ctx,drain);
+        qx_workers_run(ctx,finish_prefill_rows,&previous);
+        QX_PROFILE_END(ctx,drain,QX_DSP_PROJECTION_IO);
     }
     return 1;
 }
