@@ -75,9 +75,9 @@ int qx_df_select(const qx_df_pack *pack,uint32_t anchor,const qx_df_candidates *
     if (!pack || !rows || !path || !count || count>=QX_DF_BLOCK || anchor>=QX_DF_VOCAB) return -1;
     const uint8_t *before=pack->base+pack->bytes-2*QX_DF_VOCAB*QX_DF_CODE_BYTES;
     const uint8_t *after=before+QX_DF_VOCAB*QX_DF_CODE_BYTES;
-    constexpr float keep=0.40f;
+    constexpr float keep=0.50f;
     float survival=1;
-    unsigned width=2;
+    unsigned width=1;
     for (unsigned j=0;j<count;++j) {
         const auto &r=rows[j];
         float context[QX_DF_RANK],candidate[QX_DF_RANK];
@@ -98,9 +98,8 @@ int qx_df_select(const qx_df_pack *pack,uint32_t anchor,const qx_df_candidates *
         }
         path[j]=anchor;
         // Approximate survival from the conditional top-16 distribution.
-        // Keep the anchor and at least one proposal. Stop extending the
-        // verification prefix when the cumulative confidence falls below
-        // the cutoff. Still validate every candidate and return its ID.
+        // If the first proposal already falls below the cutoff, execute
+        // just the anchor. Still validate the entire predicted path.
         if (verify_rows && survival>=keep) {
             float mass=0;
             for (float score:scores) mass+=std::exp(score-best);

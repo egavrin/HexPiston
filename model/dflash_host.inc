@@ -87,7 +87,18 @@ static int df_round(qx_model *m,uint32_t anchor,unsigned n,int stop,uint32_t *ou
     uint32_t inputs[QX_DF_VERIFY]={anchor},picks[QX_DF_VERIFY];
     unsigned width=n;
     TRY(qx_df_select(m->df,anchor,draft.row,n-1,inputs+1,m->df_fixed?NULL:&width));
-    if (width<2 || width>n) return -1;
+    if (!width || width>n) return -1;
+    if (width==1) {
+        /* DRAFT committed no KV or target state. A normal decode captures
+           the anchor's features and leaves them ready for the next PROJECT. */
+        double single=now();
+        TRY(df_one(m,anchor,out,emitted));
+        fprintf(stderr,"dflash_round base=%u proposed=0 verified=1 accepted_draft=0 emitted=1"
+                " prefix_commit=0 replay_rows=0 draft_us=%.0f verify_us=%.0f commit_us=0"
+                " draft_rows=%u draft_vocab=%u target_logits=%u anchor_only=1\n",
+                base,1e6*(single-start),1e6*(now()-single),draft.count+1,qg_df_head_rows(mask),QG_VOCAB);
+        return 0;
+    }
     n=width;
     double verify=now();
     TRY(rpc(m,QG_VERIFY_MARK,(qg_request){.rows=n},0,NULL,0));

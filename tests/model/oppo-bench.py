@@ -69,7 +69,7 @@ def draft_stats(log, result, fixed, full_head):
     total = result["decode_tokens"]
     if "dflash_unavailable" in log:
         raise ValueError("draft was requested but unavailable")
-    rows = verified = accepted = emitted = vocabulary = rounds = target_logits = 0
+    rows = verified = accepted = emitted = vocabulary = rounds = target_logits = anchors = 0
     for line in log.splitlines():
         if not line.startswith("dflash_round "):
             continue
@@ -81,7 +81,8 @@ def draft_stats(log, result, fixed, full_head):
         except KeyError as e:
             raise ValueError(f"incomplete verification record: {line}") from e
         if (base != result["prompt_tokens"] + emitted or size != min(6, total - emitted)
-                or not 2 <= n <= size or proposed != n - 1 or not 1 <= used <= n
+                or size < 2 or not 1 <= n <= size or proposed != n - 1 or not 1 <= used <= n
+                or fields.get("anchor_only", 0) != int(n == 1)
                 or chosen != used - 1 or (fixed and n != size)
                 or not 68096 <= vocab <= 248320 or (vocab - 2560) % 8192
                 or (full_head and vocab != 248320)):
@@ -92,6 +93,7 @@ def draft_stats(log, result, fixed, full_head):
         work = fields.get("target_logits", n * 248320)
         if not used * 248320 <= work <= n * 248320:
             raise ValueError(f"invalid target vocabulary work: {line}")
+        anchors += int(n == 1)
         target_logits += work
         rows += size
         verified += n
@@ -103,7 +105,7 @@ def draft_stats(log, result, fixed, full_head):
         raise ValueError(f"draft rounds accounted for {emitted} of {total} decode steps")
     return dict(draft_rounds=rounds, draft_rows=rows, draft_proposals=verified-rounds,
                 verified_rows=verified, draft_accepted=accepted, draft_vocab_rows=vocabulary,
-                target_logits=target_logits, single_tail=total-emitted)
+                target_logits=target_logits, anchor_only=anchors, single_tail=total-emitted)
 
 
 def main():
