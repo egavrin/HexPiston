@@ -17,6 +17,8 @@ import numpy as np
 import torch
 import torch.nn.functional as F
 
+from q4 import decode_q4_k
+
 ROOT = Path(__file__).resolve().parents[2]
 PTR = C.c_void_p
 U = C.c_uint
@@ -28,6 +30,7 @@ def read_pack(file):
     data = np.memmap(file, dtype="u1", mode="c")
     weights = {}
     cursor = 128
+    q4 = False
 
     def take(n, k=None):
         nonlocal cursor
@@ -35,18 +38,26 @@ def read_pack(file):
             x = torch.from_numpy(data[cursor:cursor + n*4].view("<f4"))
             cursor += n*4
             return x
+        if q4:
+            nbytes = n*k//256*144
+            w = torch.from_numpy(decode_q4_k(data[cursor:cursor+nbytes], n, k))
+            weights[data.ctypes.data+cursor] = (w, nbytes)
+            cursor += nbytes
+            return w
         nbytes = n*k//32*34
         tiles = torch.from_numpy(data[cursor:cursor + nbytes]).view(n//32, k//32, 34, 32)
         planes = tiles.permute(0, 3, 1, 2).contiguous().view(n, k//32, 34)
         scales = planes[:, :, :2].contiguous().view(torch.float16).float()
         w = (planes[:, :, 2:].view(torch.int8).float() * scales).reshape(n, k)
-        weights[data.ctypes.data+cursor] = w
+        weights[data.ctypes.data+cursor] = (w, nbytes)
         cursor += nbytes
         return w
 
     norm, final = take(H), take(H)
     fc = [take(H, H) for _ in range(5)]
     selector = take(256, H)
+    assert data[8] in (1, 2)
+    q4 = data[8] == 2
     layers = []
     for _ in range(5):
         layer = [take(n) for n in (H, H, D, D, 4*H, 4*H)]
@@ -149,16 +160,16 @@ def main():
 
             @GEMM
             def project(m, out, k, a, w, y):
-                # Follow complete Q8 matrices in the actual pack. Evaluate
+                # Follow complete matrices in the actual pack. Evaluate
                 # the components separately to catch any wrong join or split.
                 parts = []
                 left = out
                 while left:
-                    if w not in weights or weights[w].shape[1] != k or weights[w].shape[0] > left:
+                    if w not in weights or weights[w][0].shape[1] != k or weights[w][0].shape[0] > left:
                         return -87
-                    t = weights[w]
+                    t, nbytes = weights[w]
                     parts.append(t)
-                    w += t.numel() // 32 * 34
+                    w += nbytes
                     left -= t.shape[0]
                 calls.append(tuple(t.shape[0] for t in parts))
                 x = np.ctypeslib.as_array((C.c_uint16 * (m*k)).from_address(a)).view(np.float16)

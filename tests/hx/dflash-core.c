@@ -8,7 +8,7 @@ static uint8_t weight_blob[QX_DF_BOOKS+128] __attribute__((aligned(128)));
 
 static void *load(const char *name,unsigned bytes) {
     FILE *file=fopen(name,"rb");
-    uint8_t *out=bytes==QX_DF_BOOKS ? weight_blob : memalign(128,bytes+128);
+    uint8_t *out=(bytes==QX_DF_BOOKS || bytes==QX_DF_Q4_BOOKS) ? weight_blob : memalign(128,bytes+128);
     if (!file || !out) { printf("cannot read %s (%u bytes, file=%p, allocation=%p)\n",name,bytes,(void *)file,out); fflush(stdout); abort(); }
     for (unsigned i=0;i<bytes;) {
         unsigned n=bytes-i>(1u<<20)?1u<<20:bytes-i;
@@ -40,12 +40,19 @@ int main(void) {
     s.work=memalign(128,sizeof(*s.work)); assert(s.work);
     const uint16_t *taps[DF_L],*x=load("taps",DF_L*CTX*DF_H*2);
     const float *embed=load("embeddings",2*DF_H*4);
-    const uint8_t *pack=load("weights",QX_DF_BOOKS);
+    FILE *file=fopen("weights","rb");
+    assert(file && fseek(file,0,SEEK_END)==0);
+    long size=ftell(file);
+    assert(size==QX_DF_BOOKS || size==QX_DF_Q4_BOOKS);
+    assert(!fclose(file));
+    const uint8_t *pack=load("weights",size);
+    s.q4=size==QX_DF_Q4_BOOKS;
+    assert(pack[8]==1+s.q4);
     s.section[0]=pack+QX_DF_HEADER;
     for (unsigned l=0;l<DF_L;++l) {
         taps[l]=x+l*CTX*DF_H;
         s.kv[l]=memalign(128,s.limit*2*DF_K*2); assert(s.kv[l]);
-        s.section[l+1]=s.section[0]+QX_DF_GLOBAL_BYTES+l*QX_DF_LAYER_BYTES;
+        s.section[l+1]=s.section[0]+QX_DF_GLOBAL_BYTES+l*(s.q4?QX_DF_Q4_LAYER_BYTES:QX_DF_LAYER_BYTES);
     }
     puts("loaded five layers"); fflush(stdout);
     uint64_t t0=hexagon_sim_read_pcycles();
@@ -64,6 +71,6 @@ int main(void) {
     assert(fwrite(hidden,4,(M-1)*DF_H,capture)==(M-1)*DF_H);
     assert(fwrite(features,4,(M-1)*256,capture)==(M-1)*256);
     assert(!fclose(capture));
-    puts("PASS five layers and selector projection with production Q8 kernels");
+    printf("PASS five layers and selector projection with production %s kernels\n",s.q4?"Q4_K":"Q8");
     return 0;
 }

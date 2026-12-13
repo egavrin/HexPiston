@@ -152,6 +152,10 @@ int qx_model_predict(qx_model *,const uint32_t *ids,unsigned count,float *,uint3
 int qx_df_open(const char *path,qx_df_pack **out,char *,size_t) {
     assert(!std::strcmp(path,"draft.qxdf")); *out=&draft_pack;return 0;
 }
+unsigned qx_df_layer_bytes(const qx_df_pack *pack) {
+    assert(pack==&draft_pack);
+    return prompt_tokens==77?QX_DF_LAYER_BYTES:QX_DF_Q4_LAYER_BYTES;
+}
 void qx_df_close(qx_df_pack *pack) { if (pack) { assert(pack==&draft_pack);++draft_closed; } }
 int qx_model_dflash_enable(qx_model *m,const qx_df_pack *pack) {
     assert(m==&graph && pack==&draft_pack && !slabs);++draft_enabled;return 0;

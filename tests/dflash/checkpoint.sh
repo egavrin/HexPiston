@@ -11,10 +11,15 @@ src=$(realpath "$1")
 cd "$(dirname "$0")/../.."
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
-pack="$work/draft.qxdf"
 python=${PYTHON:-python3}
-"$python" tests/dflash/pack.py "$src" "$pack"
-echo "e3a669c7bf594dc125c5971a3258260c3e34ff47af6fabde25be0b00c06a1406  $pack" | sha256sum -c -
-"$python" tests/dflash/selector.py "$pack"
-"$python" tests/dflash/core.py "$pack" --sim-inputs "$work/inputs"
-bash tests/hx/dflash-core.sh "$pack" "$work/inputs"
+for kind in q8 q4-k; do
+    pack="$work/$kind.qxdf"
+    args=()
+    if [[ "$kind" == q4-k ]]; then args+=(--q4-k); fi
+    "$python" tests/dflash/pack.py "$src" "$pack" "${args[@]}"
+    sha256sum "$pack"
+    # The native reader rejects any bytes outside the pinned set.
+    "$python" tests/dflash/selector.py "$pack"
+    "$python" tests/dflash/core.py "$pack" --sim-inputs "$work/inputs"
+    bash tests/hx/dflash-core.sh "$pack" "$work/inputs"
+done

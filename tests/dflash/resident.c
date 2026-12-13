@@ -25,7 +25,8 @@ static void check_top(void) {
     logits[17]=-INFINITY;
     assert(df_top(&top,2048,logits,1024));
 }
-int main(void) {
+static void exercise(unsigned q4) {
+    releases=0;
     check_top();
     // Counts must include the 512-row tail and preserve absolute token IDs
     // even when an entire 8K region is skipped.
@@ -48,15 +49,25 @@ int main(void) {
     assert(buf);
     acquire_data=buf;
     assert(request(&state,QG_DF_WINDOW,(qg_request){.id=1},&span,sizeof(span)));
+    unsigned layer=q4?QX_DF_Q4_LAYER_BYTES:QX_DF_LAYER_BYTES;
+    unsigned other=q4?QX_DF_LAYER_BYTES:QX_DF_Q4_LAYER_BYTES;
     for (unsigned i=0;i<QX_DF_SECTIONS;++i) {
         qg_request p={.id=i};
-        span.length=(i?QX_DF_LAYER_BYTES:QX_DF_GLOBAL_BYTES)-1;
+        if (i) {
+            span.length=other;
+            // Failed acquisition must not lock in the wrong format. Once
+            // a layer is installed the remaining four must agree with it.
+            if (i==1) acquire_data=NULL;
+            assert(request(&state,QG_DF_WINDOW,p,&span,sizeof(span))==(i==1?-7:-1));
+            acquire_data=buf;
+        }
+        span.length=(i?layer:QX_DF_GLOBAL_BYTES)-1;
         assert(request(&state,QG_DF_WINDOW,p,&span,sizeof(span)));
         ++span.length;
         assert(!request(&state,QG_DF_WINDOW,p,&span,sizeof(span)));
         assert(request(&state,QG_DF_WINDOW,p,&span,sizeof(span)));
     }
-    assert(g->df && g->mtp && !g->attn[40].kv && !g->mtp->anchor_pages);
+    assert(g->df && g->df->state.q4==q4 && g->mtp && !g->attn[40].kv && !g->mtp->anchor_pages);
     g->epoch=37; g->pos=30;g->active=1;g->count=QG_CHUNK;
     g->slab=calloc(1,sizeof(*g->slab));assert(g->slab);
     g->slab->pair_rows=calloc(QG_CHUNK,sizeof(token_row));assert(g->slab->pair_rows);
@@ -89,5 +100,9 @@ int main(void) {
     assert(request(&state,QG_DF_PROJECT,p,NULL,0));
     assert(!qx_dsp_graph_close(state) && releases==QX_DF_SECTIONS);
     free(buf);
-    puts("PASS DFlash window leases, head ties, captured panel offsets, missing tap and failed projection");
+}
+int main(void) {
+    exercise(0);
+    exercise(1);
+    puts("PASS Q8 and Q4_K windows, mixed-format rejection, failed leases, head ties, captured panel offsets, missing tap and failed projection");
 }

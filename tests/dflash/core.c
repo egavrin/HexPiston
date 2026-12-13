@@ -14,6 +14,11 @@ int qx_dsp_dense_matmul(qx_dsp_context *ctx,unsigned version,unsigned type,unsig
     assert(bytes==(size_t)n*(k/32)*34);
     return gemm(m,n,k,input,encoded,out);
 }
+int qx_dsp_compact_matmul(qx_dsp_context *ctx,unsigned type,unsigned m,unsigned n,unsigned k,
+                          const uint16_t *input,const void *encoded,float *out) {
+    assert(ctx && type==112 && m && m<=32 && k<=6144 && n<=12288);
+    return gemm(m,n,k,input,encoded,out);
+}
 void qx_workers_run(qx_dsp_context *ctx,qx_worker_job job,void *arg) {
     assert(ctx);
     for (unsigned i=8;i;--i) job(arg,i-1,8);
@@ -23,14 +28,14 @@ void qx_workers_run(qx_dsp_context *ctx,qx_worker_job job,void *arg) {
 
 int exercise(gemm_fn fn,const uint8_t *pack,unsigned start,unsigned count,unsigned rows,
              const uint16_t *taps,const float *embeddings,uint16_t *kv,float *hidden,float *feature) {
-    qx_df_state state={.limit=4096,.projected=start};
+    qx_df_state state={.limit=4096,.projected=start,.q4=pack[8]==2};
     gemm=fn;
     state.work=malloc(sizeof(*state.work));
     assert(state.work);
     memset(state.work,0x7f,sizeof(*state.work));
     state.section[0]=pack+QX_DF_HEADER;
     for (unsigned l=0;l<5;++l) {
-        state.section[l+1]=state.section[0]+QX_DF_GLOBAL_BYTES+l*QX_DF_LAYER_BYTES;
+        state.section[l+1]=state.section[0]+QX_DF_GLOBAL_BYTES+l*(state.q4?QX_DF_Q4_LAYER_BYTES:QX_DF_LAYER_BYTES);
         state.kv[l]=kv+l*4096*512;
     }
     qx_dsp_context *ctx=(void *)&state;

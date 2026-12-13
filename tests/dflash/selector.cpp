@@ -14,8 +14,11 @@ int main(int argc,char **argv) {
     if (qx_df_open(argv[1],&file,error,sizeof(error))) { std::fprintf(stderr,"%s\n",error); return 1; }
     const uint8_t *base=qx_df_section(file,0);
     assert(base && !qx_df_section(file,QX_DF_SECTIONS));
+    unsigned bytes=qx_df_layer_bytes(file);
+    assert(bytes==(base[8-QX_DF_HEADER]==2?27804672u:52446208u));
+    assert(!qx_df_layer_bytes(nullptr));
     for (unsigned i=1;i<QX_DF_SECTIONS;++i)
-        assert(qx_df_section(file,i)==base+QX_DF_GLOBAL_BYTES+(i-1)*QX_DF_LAYER_BYTES);
+        assert(qx_df_section(file,i)==base+QX_DF_GLOBAL_BYTES+(i-1)*bytes);
     assert(QX_DF_LAYER_BYTES==52446208 && QX_DF_GLOBAL_BYTES==22855680);
     FILE *f=std::fopen(argv[3],"rb"); assert(f);
     uint32_t token=0,n=0,expect[7],path[7];
