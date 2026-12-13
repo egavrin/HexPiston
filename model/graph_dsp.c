@@ -1450,7 +1450,7 @@ typedef struct {
     unsigned count,pos,stride;
     const float *index,*w;
     const qsa_rotation *rotation;
-    ranked_group *groups;
+    float *groups;
     uint8_t *masks;
 } qsa_prepare_job;
 static void qsa_prepare_queries(void *arg,unsigned worker,unsigned workers) {
@@ -1472,7 +1472,7 @@ static void qsa_prepare_queries(void *arg,unsigned worker,unsigned workers) {
 /* Write each cache entry exactly once, in order. A later matrix fallback
    must only re-reduce the prepared queries, even after partial output. */
 static void qsa_prepare_panel(qx_dsp_context *ctx,graph *g,unsigned layer,const float *w,float *scores,
-                              ranked_group *groups,uint8_t *keep,unsigned stride,
+                              float *groups,uint8_t *keep,unsigned stride,
                               token_row *panel,unsigned base,qx_qsa_row *rows) {
     attention_cache *c=g->attn+layer;
     /* Before a possible reduction fallback, its score allocation is free.
@@ -1495,7 +1495,7 @@ static void qsa_prepare_panel(qx_dsp_context *ctx,graph *g,unsigned layer,const 
     if (rotations) {
         /* A query only visits groups complete at its own position. Later KV
            writes cannot alter any earlier complete group. */
-        ranked_group *scratch=(void *)(rotations+g->count);
+        float *scratch=(void *)(rotations+g->count);
         qsa_prepare_job job={panel,g->count,base,stride,c->index,w,rotations,scratch,keep};
         qx_workers_run(ctx,qsa_prepare_queries,&job);
     }
@@ -1505,7 +1505,7 @@ static void qsa_prepare_panel(qx_dsp_context *ctx,graph *g,unsigned layer,const 
    and the attention output projection. Save one mask per query there.
    A declined wide reduction retries each panel without appending again. */
 static int qsa_panels(qx_dsp_context *ctx,graph *g,unsigned layer,const float *w,float *scores,
-                      ranked_group *groups,unsigned stride,qx_qsa_row *rows,uint8_t *masks,unsigned panels) {
+                      float *groups,unsigned stride,qx_qsa_row *rows,uint8_t *masks,unsigned panels) {
     attention_cache *c=g->attn+layer;
     for (unsigned i=0;i<panels;++i) {
         unsigned first=i*g->count;
@@ -1538,7 +1538,7 @@ static int qsa(qx_dsp_context *ctx,graph *g,unsigned layer,const float *w) {
     size_t score_bytes=16*(size_t)g->limit*sizeof(float);
     unsigned group_count=(g->limit+3)/4;
     float *scores=graph_malloc(g,score_bytes);
-    ranked_group *groups=graph_malloc(g,group_count*sizeof(*groups));
+    float *groups=graph_malloc(g,group_count*sizeof(*groups));
     uint8_t *keep=graph_malloc(g,group_count);
     if (!c->kv || !c->index || !scores || !groups || !keep) { free(scores); free(groups); free(keep); return -2; }
 #ifdef QG_QSA_BATCH

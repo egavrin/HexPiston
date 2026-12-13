@@ -11,7 +11,9 @@
 #include "qsa_index.h"
 enum { MAX=1024, D=128 };
 static float keys[MAX][D], tiled[MAX*D+2], q[4*D+1];
-static ranked_group reference[MAX], actual[MAX+1];
+typedef struct { float score; unsigned group; } ranked_group;
+static ranked_group reference[MAX];
+static float storage[MAX+2],*const actual=storage+1;
 static uint32_t seed=81;
 static float sample(void) {
     seed=seed*1664525u+1013904223u;
@@ -53,7 +55,7 @@ static int order(const void *a,const void *b) {
     return (int)x->group-(int)y->group;
 }
 static int check(unsigned full) {
-    actual[full]=(ranked_group){-4711,~0u};
+    storage[0]=-4710; actual[full]=-4711;
     uint64_t t0=hexagon_sim_read_pcycles();
     baseline(q+1,full);
     uint64_t t1=hexagon_sim_read_pcycles();
@@ -67,14 +69,14 @@ static int check(unsigned full) {
        scalar refinement on every lane to check its bits, even off the cutoff. */
     float err=qx_qsa_index_scores(q+1,tiled+1,actual,full);
     for (unsigned b=0;b<full;++b) {
-        if (!(fabsf(reference[b].score-actual[b].score)<=err)) return 1;
+        if (!(fabsf(reference[b].score-actual[b])<=err)) return 1;
     }
     qx_qsa_index_refine(q+1,tiled+1,actual,full,0,INFINITY);
     if (tiled[0]!=-911 || tiled[MAX*D+1]!=-912 ||
-        actual[full].score!=-4711 || actual[full].group!=~0u) return 1;
-    for (unsigned b=0;b<full;++b) if (memcmp(actual+b,reference+b,sizeof(*actual))) {
-        printf("mismatch at %u/%u expected=%.9g got=%.9g id=%u\n",b,full,
-               reference[b].score,actual[b].score,actual[b].group);
+        storage[0]!=-4710 || actual[full]!=-4711) return 1;
+    for (unsigned b=0;b<full;++b) if (memcmp(actual+b,&reference[b].score,sizeof(*actual))) {
+        printf("mismatch at %u/%u expected=%.9g got=%.9g\n",b,full,
+               reference[b].score,actual[b]);
         return 1;
     }
     qsort(reference,full,sizeof(*reference),order);

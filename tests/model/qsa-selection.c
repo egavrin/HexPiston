@@ -5,7 +5,7 @@
 static int selection(unsigned full) {
     float query[512]={0};
     float index[514*128]={0};
-    ranked_group groups[514];
+    float groups[514];
     uint8_t keep[514];
     for (unsigned h=0;h<4;++h) query[h*128+100]=1;
     for (unsigned b=0;b<full;++b) index[b*128+100]=(float)(b+1)/1024;

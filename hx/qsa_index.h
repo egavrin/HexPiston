@@ -2,8 +2,6 @@
 #define QX_QSA_INDEX_H
 #include "activation.h"
 
-typedef struct { float score; unsigned group; } ranked_group;
-
 #if defined(__HEXAGON_ARCH__) && __HEXAGON_ARCH__ >= 81 && defined(__HVX__)
 /* Score 32 complete four-token groups together. The last vector can contain
    padding or old speculative keys. Only the committed prefix is emitted.
@@ -16,7 +14,7 @@ static inline void qx_qsa_index_store(float *keys,unsigned group,const float *ke
     for (unsigned d=0;d<128;++d) column[d*32]=key[d];
 }
 static inline float qx_qsa_index_scores(const float *query,const float *keys,
-                                       ranked_group *groups,unsigned full) {
+                                       float *groups,unsigned full) {
     HVX_Vector largest=Q6_V_vzero();
     for (unsigned b=0;b<full;b+=32) {
         HVX_Vector zero=Q6_V_vzero(),a=zero,c=zero,e=zero,f=zero,norm=zero;
@@ -34,10 +32,8 @@ static inline float qx_qsa_index_scores(const float *query,const float *keys,
         sum=Q6_Vsf_vadd_VsfVsf(sum,Q6_Vsf_vmax_VsfVsf(zero,c));
         sum=Q6_Vsf_vadd_VsfVsf(sum,Q6_Vsf_vmax_VsfVsf(zero,e));
         sum=Q6_Vsf_vadd_VsfVsf(sum,Q6_Vsf_vmax_VsfVsf(zero,f));
-        float scores[32] __attribute__((aligned(128)));
-        qx_hvx_store(scores,sum);
-        for (unsigned i=0;i<32 && b+i<full;++i)
-            groups[b+i]=(ranked_group){scores[i],b+i};
+        unsigned n=full-b<32?full-b:32;
+        memcpy(groups+b,&sum,n*sizeof(float));
     }
     /* Bound the search band by Cauchy-Schwarz. Allow 1e-4 of the
        absolute-product sum for 128 separately rounded vector products
@@ -52,17 +48,17 @@ static inline float qx_qsa_index_scores(const float *query,const float *keys,
     return isfinite(error)?error:INFINITY;
 }
 static inline unsigned qx_qsa_index_refine(const float *query,const float *keys,
-                                           ranked_group *groups,unsigned full,
+                                           float *groups,unsigned full,
                                            float cutoff,float band) {
     unsigned changed=0;
     for (unsigned b=0;b<full;++b) {
-        if (fabsf(groups[b].score-cutoff)>band) continue;
+        if (fabsf(groups[b]-cutoff)>band) continue;
         const float *column=keys+(b/32)*128*32+b%32;
         float dots[4]={0},sum=0;
         for (unsigned d=0;d<128;++d)
             for (unsigned h=0;h<4;++h) dots[h]+=query[h*128+d]*column[d*32];
         for (unsigned h=0;h<4;++h) sum+=fmaxf(0,dots[h]);
-        if (groups[b].score!=sum) { groups[b].score=sum; changed=1; }
+        if (groups[b]!=sum) { groups[b]=sum; changed=1; }
     }
     return changed;
 }
@@ -79,31 +75,48 @@ static uint32_t group_score_key(float score) {
     /* QSA sums nonnegative scores. Both signed zeros have the same rank. */
     return bits & UINT32_C(0x7fffffff);
 }
-static float select_groups(const ranked_group *groups,unsigned full,uint8_t *keep) {
+static float select_groups(const float *groups,unsigned full,uint8_t *keep) {
     unsigned ordered=1;
-    while (ordered<full && groups[ordered-1].score>=groups[ordered].score) ++ordered;
+    while (ordered<full && groups[ordered-1]>=groups[ordered]) ++ordered;
     if (ordered==full) {
         memset(keep,1,512);
         memset(keep+512,0,full-512);
-        return groups[511].score;
+        return groups[511];
     }
     uint32_t cutoff=0;
     unsigned rank=512;
-    /* Find the cutoff score one byte at a time, from the highest byte. */
-    for (unsigned shift=32;shift;) {
-        shift-=8;
-        unsigned counts[256]={0};
-        for (unsigned b=0;b<full;++b) {
-            uint32_t byte=(group_score_key(groups[b].score)^cutoff)>>shift;
-            if (byte<256) ++counts[byte];
+#if defined(__HEXAGON_ARCH__) && __HEXAGON_ARCH__ >= 81 && defined(__HVX__)
+    const HVX_Vector one=Q6_V_vsplat_R(1),positive=Q6_V_vsplat_R(0x7fffffff);
+    unsigned tiles=full/32;
+    HVX_Vector tail=Q6_V_vzero();
+    memcpy(&tail,groups+tiles*32,(full%32)*sizeof(*groups));
+    tail=Q6_V_vand_VV(tail,positive);
+#endif
+    /* Find the largest nonnegative FP32 key with at least 512 scores at or
+       above it. The last rejected key is cutoff+1, so its count tells
+       us how many of the 512 places are already taken before ties. */
+    for (unsigned bit=1u<<30;bit;bit>>=1) {
+        uint32_t trial=cutoff|bit;
+#if defined(__HEXAGON_ARCH__) && __HEXAGON_ARCH__ >= 81 && defined(__HVX__)
+        HVX_Vector limit=Q6_V_vsplat_R(trial-1);
+        HVX_Vector count=Q6_V_vand_QR(Q6_Q_vcmp_gt_VuwVuw(tail,limit),1);
+        for (unsigned i=0;i<tiles;++i) {
+            HVX_Vector v=Q6_V_vand_VV(qx_hvx_load(groups+i*32),positive);
+            count=Q6_Vw_condacc_QVwVw(Q6_Q_vcmp_gt_VuwVuw(v,limit),count,one);
         }
-        unsigned byte=255;
-        while (rank>counts[byte]) rank-=counts[byte--];
-        cutoff|=(uint32_t)byte<<shift;
+        for (unsigned step=64;step>=4;step>>=1)
+            count=Q6_Vw_vadd_VwVw(count,Q6_V_vror_VR(count,step));
+        unsigned n=Q6_R_vextract_VR(count,0);
+#else
+        unsigned n=0;
+        for (unsigned i=0;i<full;++i) n+=group_score_key(groups[i])>=trial;
+#endif
+        if (n>=512) cutoff=trial;
+        else rank=512-n;
     }
     /* The original group order gives priority to lower IDs at the cutoff. */
     for (unsigned b=0;b<full;++b) {
-        uint32_t score=group_score_key(groups[b].score);
+        uint32_t score=group_score_key(groups[b]);
         if (score==cutoff && rank) { keep[b]=1; --rank; }
         else keep[b]=score>cutoff;
     }
@@ -113,7 +126,7 @@ static float select_groups(const ranked_group *groups,unsigned full,uint8_t *kee
 }
 
 static void qsa_keep_groups(const float *query,const float *index,unsigned full,
-                            ranked_group *groups,uint8_t *keep) {
+                            float *groups,uint8_t *keep) {
     if (full<=512) { memset(keep,1,full); return; }
 #if defined(__HEXAGON_ARCH__) && __HEXAGON_ARCH__ >= 81 && defined(__HVX__)
     float error=qx_qsa_index_scores(query,index,groups,full);
@@ -130,7 +143,7 @@ static void qsa_keep_groups(const float *query,const float *index,unsigned full,
             for (unsigned d=0;d<128;++d) dot+=query[h*128+d]*index[b*128+d];
             sum+=fmaxf(0,dot);
         }
-        groups[b]=(ranked_group){sum,b};
+        groups[b]=sum;
     }
     select_groups(groups,full,keep);
 #endif
