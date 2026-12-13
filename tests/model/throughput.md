@@ -8,15 +8,15 @@ Each [run](results/oppo-prefill.csv) used the same CPH2765, v5 Q3_K pack, tokeni
 
 ### Current prefill
 
-The runs below use `862da19` with 33 predictions and no draft. Prefill processes all 40 layers. On the long prompt, the patch uses the same eight routed experts per token and layer (1,068,800 assignments). The version with the previous recurrence, `ca389dc`, ran at 257.57 tokens/s between the two long runs.
+All 40 layers run with the target alone and 33 predictions. At `456ec6e` the DSP keeps short expert groups on HMX, including partial tiles. The 3,340-token case still makes 1,068,800 routed assignments (eight per token per layer).
 
-| Prompt tokens | Prefill, s | Prompt tokens/s |
-|---:|---:|---:|
-| 77 | 2.085 | 36.93 |
-| 1,224 | 5.926 | 206.56 |
-| 3,340 | 12.038 / 11.788 | 277.46 / 283.34 |
+| Prompt tokens | `862da19`, tokens/s | Grouped router `426265b`, tokens/s | Short experts `456ec6e`, tokens/s | `456ec6e`, seconds |
+|---:|---:|---:|---:|---:|
+| 77 | 36.93 | 23.62 | 37.29 | 2.065 |
+| 1,224 | 206.56 | 182.12 | 208.96 | 5.857 |
+| 3,340 | 277.46 / 283.34 | 286.35 / 253.53 / 292.10 / 278.85 | 294.78 / 272.00 | 11.331 / 12.279 |
 
-The target is 6.680 s for 3,340 tokens. A separate instrumented run took 12.344 s, with 3.93 s in the experts and router, 2.59 s in dense projections, 1.38 s in Gated DeltaNet and 1.27 s in sparse attention. These phases are timed within the DSP. Host reads run concurrently.
+The 3,340-token target is 6.680 s. In a separate profiled run the DSP took 10.549 s of 11.717 s. Experts and routing consumed 2.986 s, dense projections 2.583 s, Gated DeltaNet 1.410 s and sparse attention 1.248 s. File I/O and temperature varied. The two short-expert runs started at different battery temperatures. These timings do not isolate small effects.
 
 ### Earlier prefill results on 3,340 tokens
 
@@ -42,9 +42,9 @@ At `ca389dc` the 77 and 1,224-token prompts took 2.477 and 6.381 s (31.09 and 19
 
 The DSP knows which experts the current layer needs. It returns up to 16 future IDs in the existing reply. On prompts of at least 1,024 tokens the host also reads up to 36 low-numbered experts of the next layer before it knows the routing. These guesses cost an extra 107 MB on 3,340 tokens and 219 MB on 1,224 in the trace. The latter prompt also passed with just 720 MiB of cache (171.68 tokens/s).
 
-### Decode on 1,224 input tokens
+### Decode
 
-The same 129 predictions included 128 timed decode steps. All runs reproduced the target IDs and output bytes. We reversed the order of the two draft builds after the target-only run.
+For the 1,224-token prompt, 129 predictions included 128 timed decode steps. The drafts reproduced the corresponding target IDs and output bytes. We reversed the order of the two draft builds after the target-only run.
 
 | Build | Draft | Decode, s | Committed tokens/s |
 |---|---|---:|---:|
@@ -56,11 +56,15 @@ DFlash2 delivered 1.80–1.83× on this input. With the calibration switches rem
 
 At `862da19`, the same input generated a different continuation. The target alone took 15.386 s for 128 timed steps (8.32 tokens/s). The draft took 9.716 s (13.17 tokens/s), accepted 88 of 91 proposals in 40 rounds and reproduced all 129 IDs and output bytes. It also reproduced all 33 predictions at each of the three input lengths.
 
+At `456ec6e` the target ran at 7.90 and 8.02 tokens/s. The Q4_K draft accepted 76 of 97 proposals in 52 rounds, reaching 9.45 and 11.08 tokens/s. Both pairs produced identical 129 IDs and bytes. For comparison with short-context results, the 77-token prompt produced 9.00 and 9.88 tokens/s with the same output length. The draft accepted 60 of 112 proposals in 68 rounds. It matched all target IDs and bytes.
+
 ### Output quality
 
 The 8 MiB GDN path computes 32 rows at a time. It splits each matrix operand into two FP16 terms, corrects HMX rounding using the retained accumulator and solves the causal recurrence in FP32. The smaller 4 MiB path still runs the original FP32 recurrence. Changing the reduction order changes model outputs. Against `5594f3a` the first different predictions on 77, 1,224 and 3,340 tokens occur at positions 5, 9 and 3. With the longest input `862da19` continues the README with a tokenizer heading instead of following the summary instruction.
 
 On 32 fixed 128-token prompts, both `ca389dc` and `862da19` matched the CPU's first choice in 30 cases and ranked it in the top five in all 32. Across the complete vocabulary mean KL divergence from the CPU changed from 0.0366 to 0.0399 nats and mean total variation from 0.0706 to 0.0683. Mean negative log likelihood for the 16 natural next tokens went from 2.268 to 2.284 nats. The cohort uses 16 survey-prefixed tasks and 16 windows from the original README and DSP source. This small diagnostic cannot establish equal model quality.
+
+The grouped router reproduced all 33 predictions on each input. Keeping short experts on HMX first changed predictions 5 and 1 on the 77- and 1,224-token prompts, respectively. The 3,340-token output stayed identical. On the same 32-prompt test `456ec6e` agreed with the CPU's top choice 29 times and kept it in the top five 32 times. Mean KL was 0.0249 nats, total variation 0.0592 and negative log likelihood on 16 natural continuations 2.272 nats.
 
 The two `master` rows in the CSV use `8738cd4`, the same phone, weights, cache, tokenizer and input IDs. That build took 129.728 s on 77 tokens and 1,761.111 s on 1,224. Its predictions first differ from `5594f3a` at positions 9 and 1 respectively. On 3,340 tokens the branch reference differs from `cfa49da` and starts with a benchmark heading despite a request for a summary. Agreement within the branch does not establish original-model quality. The [earlier 51 device records](https://github.com/egavrin/HexPiston/blob/81d6a78d051af994efb41e15c6cba9ada7f40e16/tests/model/results/oppo-v81.json) include Q8 and Q4_K draft comparisons.
 
