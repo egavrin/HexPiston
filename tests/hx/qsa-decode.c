@@ -84,15 +84,28 @@ static void check(qx_dsp_context *ctx,unsigned pos,unsigned count) {
         assert(!memcmp(c->kv+g.pos*1024,verified_kv[i],2048));
         assert(!memcmp(c->tail,i+1<count?prefix.qsa_tail[0][i]:tail,sizeof(tail)));
     }
+    /* A repeated position may carry different data after rejecting a draft.
+       Query angles depend only on position. K/V and tails must be rewritten. */
+    restore(pos,count,QG_REPLAY_START);
+    rows[0].value[0]=input[0].value[0]+4.0f;
+    assert(!qsa(ctx,&g,LAYER,gain));
+    assert(memcmp(c->kv+pos*1024,verified_kv[0],2048));
+    restore(pos,count,QG_REPLAY_START);
+    start=hexagon_sim_read_pcycles();
+    assert(!qsa(ctx,&g,LAYER,gain));
+    uint64_t repeat=hexagon_sim_read_pcycles()-start;
+    for (unsigned i=0;i<count;++i) assert(!memcmp(rows[i].core,expected[i],sizeof(expected[i])));
+    assert(!memcmp(c->kv+pos*1024,verified_kv,count*2048));
+    assert(!memcmp(c->tail,tail,sizeof(tail)));
     unsigned accepted=count-1;
     restore(pos,accepted,QG_REPLAY_START);
     tiles=ctx->tiles;
     assert(!qsa(ctx,&g,LAYER,gain) && ctx->tiles>tiles);
     for (unsigned i=0;i<accepted;++i) assert(!memcmp(rows[i].core,expected[i],sizeof(expected[i])));
     assert(!memcmp(c->tail,prefix.qsa_tail[0][accepted-1],sizeof(tail)));
-    printf("qsa_decode pos=%u rows=%u rel_l2=%.7g hvx=%llu verify=%llu singles=%llu\n",
+    printf("qsa_decode pos=%u rows=%u rel_l2=%.7g hvx=%llu verify=%llu singles=%llu repeat=%llu\n",
            pos,count,sqrt(error/norm),(unsigned long long)prior,
-           (unsigned long long)batch,(unsigned long long)single);
+           (unsigned long long)batch,(unsigned long long)single,(unsigned long long)repeat);
     fflush(stdout);
 }
 int main(void) {
@@ -109,6 +122,7 @@ int main(void) {
     check(&ctx,254,4);
     check(&ctx,2046,6);
     check(&ctx,4093,3);
+    check(&ctx,3,6);
     puts("PASS single, verified and replay QSA produce identical outputs, K/V and saved tails");
     return 0;
 }
