@@ -105,6 +105,9 @@ static inline __attribute__((always_inline)) void dense_int_matmul_rows(unsigned
         if (type == 8) {
             for (unsigned b = 0; b < (k+255)/256; ++b) {
                 for (unsigned j = 0; j < m; ++j) acc[j] = Q6_V_vzero();
+                /* Expose independent plane shuffles and dot products for a
+                   full activation block. Compact Q8 may end partway through. */
+#pragma clang loop unroll_count(8)
                 for (unsigned group = 8*b; group < k/32 && group < 8*b+8; ++group, block += 32*34) {
                     /* Plane order: codes 2t and 2t+1 hold the even and odd depths of values 8t to 8t+7. */
 #pragma clang loop unroll(full)
