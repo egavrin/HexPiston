@@ -57,17 +57,24 @@ The most predictable control accepted all draft proposals. At the same 14,299,08
 
 The [host reader](../../model/routed_host.inc) and [DSP interpreter](../../model/routed_dsp.inc) use the same 96-byte reply. For verification and replay, the first wait can require just two records and list up to 36 exact later IDs. A full primary group can carry eight required keys and 36 optional IDs. The host pins a contiguous ready prefix, reads later misses in parallel, and stops at the first gap. While a cold read runs, the DSP may compute the independent shared contribution. It is added only after the last routed expert. Rebuild and deploy the host and DSP together because the suffix length and flag location are private to this revision.
 
-### Decision criteria
+### What has to improve together
 
-1. Reduce both phases of expert execution first. Even removing all non-expert work at the measured cost would miss the long prefill goal. Measure real reads, stalled time and ordered FP32 output together.
-2. Reduce dense projection and recurrent passes. Recheck all grant sizes, mixed short tails, live residual consumers, convolution history and partial commits. Compare 77, 1,224 and 3,340 tokens separately.
-3. Change the draft or target quantization only with forward-pass and quality evidence. The counting control bounds the benefit of higher acceptance for this workload. Preserve a full target vocabulary decision and include rejected rows, replay and commit in elapsed time.
+Use the [phone records](results/oppo-v81.json) from `aa197c7` at 2,040 MiB for the following calculation. The last two columns assume that all time outside the named region stays fixed. They are budgets for a new measurement. They do not predict a speedup.
 
-### How to interpret the next phone profile
+| Workload and timed region | End to end | In region | Outside | Region budget at goal | Required reduction factor |
+|---|---:|---:|---:|---:|---:|
+| Profiled prefill, 3,340 tokens, DSP service | 24.411 s | 22.316 s | 2.095 s | 4.585 s | 4.87× |
+| Q4_K decode after 77 tokens, verification | 128.82 ms/t | 115.55 ms/t | 13.27 ms/t | 20.06 ms/t | 5.76× |
+| Q4_K decode after 1,224 tokens, verification | 104.39 ms/t | 94.90 ms/t | 9.49 ms/t | 23.84 ms/t | 3.98× |
+| Q4_K decode after 3,340 tokens, verification | 126.94 ms/t | 113.98 ms/t | 12.97 ms/t | 20.37 ms/t | 5.60× |
 
-* For 3,340 tokens, 17.37 s must come out of the 24.05 s wall time. Even eliminating the full measured 8.66 s of expert work alone would leave over 15 s. First compare routed time, bytes, worker waits and the number of HMX batches. Then compare dense, recurrent and attention time on the same inputs. Check the 77-token case separately because cold reads dominate this small input.
-* For 1,224 tokens, 32 additional predictions must complete in about 1.067 s. The last Q4_K run took 3.34 s. It accepted 19 of 20 proposed tokens across 12 rounds, including three anchor-only rounds. Even perfect acceptance of those same proposals could add only one token. The useful comparisons are milliseconds per committed token, records per token and how much time the verifier spends waiting. Count the last single-token step.
-* Check target differences before attributing gains to scheduling. Compare the same pack, cache budget, prompt bytes, output count and temperature. Report each repeat, failed runs, cache settings and the first divergent token. A different target quantization needs a new reference and a separate quality evaluation.
+Subtract the timed region from elapsed time, then subtract that difference from the end-to-end budget. Use `3,340 / 500` seconds for prefill and `1,000 / 30` milliseconds per additional prediction for decode. Divide `decode_counters.verify_us` by 32,000 to obtain ms/t. It includes anchor-only rounds. The time outside it includes the draft, commit, final single-token step and other overhead. On 1,224 tokens the target accepted 19 of 20 proposals across 12 rounds, including three anchor-only rounds. Perfect acceptance of the same proposals could add only one token.
+
+Review the next paired phone profile in this order.
+
+1. **Expert execution and verification.** On the long prompt the ordinary target must save 17.37 s. Even eliminating 8.66 s of expert work would leave over 15 s. Compare the number of records per committed token, time spent on the slowest worker and time blocked on cold records. Separate the cost of verification from its acceptance rate. Check the 77-token cold read separately.
+2. **Projection and recurrent pipelines.** The profiled prefill waited 4.556 s for workers and 0.061 s for DMA. A worker wait can contain useful computation. Compare both the number of dispatches and wall time as HMX consumes prepared tiles and HVX works on the next ones. Retest small grants, integer tails, live residual consumers, convolution history and partial commits.
+3. **Weights and draft policy.** Use the same prompt bytes, cache budget, prediction count and temperature controls. Report repeats and the first divergent ID. A different target quantization needs a new target-only reference and a quality evaluation. Verify every committed prediction against the full target vocabulary and include rejected work, replay and commit in elapsed time.
 
 ### What the other implementations measure
 
@@ -259,3 +266,5 @@ Run `bash tests/hx/expert-stream.sh` on `27d56a2`. The DMA stub copies a record 
 The attention test checks a shorter committed prefix after overwriting a rejected suffix. The chunk test compares outputs and recurrent state. The expert test checks the fused result byte for byte against separately materialized projections and reports temporary heap use.
 
 For an independent check of the draft parameters, selector, causal attention and real five-layer projections, run `CC=clang CXX=clang++ PYTHON=python3 bash tests/dflash/checkpoint.sh /path/to/model.safetensors` with NumPy, PyTorch and the original RadixArk source. Run `bash tests/dflash/verify.sh` for prefix, rollback, EOS, clipping and CLI coverage.
+
+At `5594f3a` this check reproduced both [published draft hashes](../../README.md#optional-dflash2-decoding) from the BF16 checkpoint. It checked 81 tensors per pack and 41 projections at context lengths 3, 32, 2,051 and 4,094. With three context tokens and six draft rows the v81 simulator measured 48,767,796 pcycles for Q4_K and 62,111,178 for Q8_0. The Q4_K hidden and feature cosine similarities to the reference were 0.999233 and 0.999032. These checks cover the draft subgraph. End-to-end acceptance depends on the target and the input.
