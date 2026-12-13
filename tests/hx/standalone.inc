@@ -120,6 +120,11 @@ qx_compact_workers *qx_workers_for_matrix(qx_dsp_context *ctx,unsigned type,unsi
 #ifdef QX_SIM_TIME_WORKERS
 #include <hexagon_sim_timer.h>
 static uint64_t worker_cycles,async_longest,async_total;
+/* The callback runs at join in this fixture. Tile progress during the
+   interval measures whether the owner had independent HMX work. */
+static const qx_dsp_context *watch_tiles;
+static uint64_t submitted_tiles,uncovered_cycles;
+static unsigned idle_dispatches;
 #endif
 static unsigned worker_count;
 static qx_worker_job pending;
@@ -149,6 +154,9 @@ void qx_workers_start_job(qx_compact_workers *p,qx_worker_job j,void *arg) {
     ++sim_worker_runs;
     if (sim_pending) ++sim_overlap;
 #endif
+#ifdef QX_SIM_TIME_WORKERS
+    if (watch_tiles) submitted_tiles=watch_tiles->tiles;
+#endif
     pending=j; pending_arg=arg;
 }
 void qx_workers_join_job(qx_compact_workers *p) {
@@ -168,6 +176,10 @@ void qx_workers_join_job(qx_compact_workers *p) {
 #endif
     }
 #ifdef QX_SIM_TIME_WORKERS
+    if (watch_tiles && submitted_tiles==watch_tiles->tiles) {
+        ++idle_dispatches;
+        uncovered_cycles+=longest;
+    }
     async_longest+=longest;
     worker_cycles+=hexagon_sim_read_pcycles()-start;
 #endif

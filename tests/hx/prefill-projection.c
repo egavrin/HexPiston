@@ -235,12 +235,29 @@ static void check_accumulation(qx_dsp_context *ctx,unsigned m,const uint32_t typ
         unsigned j=m-1-i;
         hyper_inject(want+j*STRIDE+1,rows[i].scale,expected+j*H,H);
     }
-    uint64_t callbacks=worker_cycles,start=hexagon_sim_read_pcycles();
-    assert(qx_dsp_accumulate_expert(ctx,m,rows,weights,types)==1 && !pending);
-    uint64_t elapsed=hexagon_sim_read_pcycles()-start;
-    assert(!memcmp(want,actual,m*STRIDE*sizeof(float)) && !ctx->expert_heap_peak);
-    printf("PASS direct expert type=%u m=%u workers=%u serial=%llu callbacks=%llu\n",(unsigned)types[0],m,worker_count,
-           (unsigned long long)elapsed,(unsigned long long)(worker_cycles-callbacks));
+    const unsigned grants[]={grant,4u<<20,2u<<20};
+    for (unsigned t=0;t<(worker_count==8?3u:1u);++t) {
+        ctx->vtcm_bytes=grants[t];
+        assert(grants[t]<=grant);
+        if (grants[t]<grant) memset(ctx->vtcm+grants[t],0xa5,grant-grants[t]);
+        for (unsigned i=0;i<m*STRIDE;++i) actual[i]=((int)(i%211)-97)*0x1.0p-8f;
+        watch_tiles=ctx;
+        idle_dispatches=0;uncovered_cycles=0;
+        unsigned jobs=sim_worker_runs;
+        uint64_t callbacks=worker_cycles,start=hexagon_sim_read_pcycles();
+        assert(qx_dsp_accumulate_expert(ctx,m,rows,weights,types)==1 && !pending);
+        uint64_t elapsed=hexagon_sim_read_pcycles()-start;
+        watch_tiles=NULL;
+        assert(!memcmp(want,actual,m*STRIDE*sizeof(float)) && !ctx->expert_heap_peak);
+        for (unsigned i=grants[t];i<grant;++i) assert(ctx->vtcm[i]==0xa5);
+        printf("PASS direct expert type=%u m=%u workers=%u serial=%llu callbacks=%llu "
+               "grant=%u launches=%u idle=%u uncovered=%llu\n",(unsigned)types[0],m,worker_count,
+               (unsigned long long)elapsed,(unsigned long long)(worker_cycles-callbacks),
+               grants[t],sim_worker_runs-jobs,idle_dispatches,(unsigned long long)uncovered_cycles);
+        fflush(stdout);
+        if (worker_count && grants[t]==VTCM_BYTES) assert(idle_dispatches==1);
+    }
+    ctx->vtcm_bytes=grant;
     free(want);free(actual);
 }
 
