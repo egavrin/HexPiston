@@ -27,6 +27,19 @@ static void check_top(void) {
 }
 int main(void) {
     check_top();
+    // Counts must include the 512-row tail and preserve absolute token IDs
+    // even when an entire 8K region is skipped.
+    uint32_t mask=0x400000ffu|(1u<<20);
+    unsigned kept=0;
+    for (unsigned i=0;i<QG_VOCAB;i+=QG_HEAD_ROWS) {
+        assert(qg_df_head_selected(0,i));
+        int want=(i<65536 || (i>=20*8192 && i<21*8192) || i>=30*8192);
+        assert(!!qg_df_head_selected(mask,i)==want);
+        if (want) kept+=QG_VOCAB-i<QG_HEAD_ROWS?QG_VOCAB-i:QG_HEAD_ROWS;
+    }
+    assert(kept==9*8192+2560 && qg_df_head_rows(mask)==kept);
+    assert(qg_df_head_rows(0)==QG_VOCAB && !qg_df_head_selected(mask,QG_VOCAB));
+    assert(!qg_df_head_selected(mask,UINT32_MAX));
     void *state=NULL;
     assert(!request(&state,QG_INIT,(qg_request){.rows=4096,.id=39,.flag=1},NULL,0));
     graph *g=state;

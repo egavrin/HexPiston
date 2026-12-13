@@ -7,7 +7,8 @@
 #undef qx_weights_raw
 
 static unsigned requested,trim,width,expected_used,commit_count,rewind_count,replay_count,primed,rounds;
-static int prefix,eos,inject_error,decline;
+static int prefix,eos,inject_error,decline,full_head;
+static uint32_t expected_mask;
 static uint32_t input[8],answer[8];
 static const qx_tensor embedding={.type=8,.dims={QG_H,QG_VOCAB},.rank=2,.row_bytes=2176};
 int target_embedding_read(const qx_weights *file,const qx_tensor *tensor,uint64_t off,void *out,size_t size) {
@@ -32,6 +33,7 @@ static int step(uint32_t op,const void *in,size_t ni,void *out,size_t no) {
     }
     if (op==QG_DF_DRAFT) {
         assert(p->start==current->position && primed==p->start && p->rows==requested);
+        assert(p->flag==expected_mask);
         assert(no==sizeof(qg_df_reply) && bytes==2*QG_EMBED_BYTES);
         qg_df_reply *reply=out;memset(reply,0,sizeof(*reply));
         if (!decline) {
@@ -62,6 +64,7 @@ static int step(uint32_t op,const void *in,size_t ni,void *out,size_t no) {
     if (op==QG_VERIFY_COMMIT) { assert(expected_used==width); ++commit_count; }
     else if (op==QG_VERIFY_PREFIX_COMMIT) {
         assert(prefix && expected_used<width && p->rows==expected_used && p->start==current->position);
+        assert(!p->flag);
         ++commit_count;
     } else { assert(op==QG_VERIFY_REWIND && !prefix);++rewind_count; }
     return 0;
@@ -72,6 +75,18 @@ static void check(unsigned n,unsigned accepted,unsigned remaining,unsigned posit
     qx_model *m=open_model();
     m->context=QG_CONTEXT;m->position=position;m->df=(void *)m;m->embedding=&embedding;
     for (unsigned i=0;i<8;++i) { input[i]=100+i;answer[i]=101+i; }
+    // Include the anchor and last 95 inputs. Do not feed rejected suffix IDs
+    // to the next draft. Always retain low token IDs and the short final band.
+    input[0]=27*8192+3;
+    m->df_full_head=full_head;
+    expected_mask=0x400000ffu|(1u<<27)|(1u<<13);
+    m->draft_ids[position-1]=13*8192;
+    if (position>=96) {
+        m->draft_ids[position-95]=18*8192+8191;
+        m->draft_ids[position-96]=11*8192;
+        expected_mask|=1u<<18;
+    }
+    if (full_head) expected_mask=0;
     answer[accepted-1]=eos?QG_EOS:701;
     if (eos) input[accepted]=QG_EOS;
     unsigned got=0;uint32_t result[QX_DF_VERIFY]={0};
@@ -80,6 +95,8 @@ static void check(unsigned n,unsigned accepted,unsigned remaining,unsigned posit
     else {
         assert(!rc && got==accepted && !memcmp(answer,result,4*got));
         assert(m->position==position+accepted);
+        assert(!memcmp(m->draft_ids+position,input,accepted*sizeof(*input)));
+        if (position+accepted<QG_CONTEXT) assert(!m->draft_ids[position+accepted]);
         assert(rounds==(n>1));
         assert(commit_count==(n>1 && !decline && (accepted==width || prefix)));
         assert(rewind_count==(n>1 && !decline && accepted<width && !prefix));
@@ -100,6 +117,7 @@ int main(void) {
     trim=0;
     prefix=1;eos=1;check(6,2,9,10);eos=0;
     check(1,1,1,500); check(2,1,20,4094); check(1,1,20,4095);
+    full_head=1;check(6,2,10,2048);full_head=0;
     decline=1;check(6,1,22,15);decline=0;
     inject_error=1;check(6,3,6,57);
     puts("PASS strict target verification: all prefixes, replay, EOS, budgets, missing head, failed target");
