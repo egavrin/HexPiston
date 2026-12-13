@@ -17,20 +17,22 @@ The phone ran each text with 3,340 input tokens and 129 predictions. Decode coun
 | README | `fa9c1af` Q4_K with lookup | 300.21 / 295.39 | 21.72 / 20.38 |
 | README | `9409a17` Q4_K | 300.43 | 22.65 |
 | README | `0efc936` Q4_K | 297.44 / 281.87 / 296.15 | 23.05 / 23.60 / 22.73 |
-| README | `bd78c2c` Q4_K | 306.88 | 24.49 |
+| README | `bd78c2c` target alone | 299.44 | 9.37 |
+| README | `bd78c2c` Q4_K | 306.88 / 296.70 | 24.49 / 23.69 |
 | Library log in Russian | `6b0dfd4` target alone | 292.32 | 9.31 |
 | Library log in Russian | `6b0dfd4` Q4_K | 298.38 / 300.04 | 11.19 / 11.45 |
 | Library log in Russian | `fa9c1af` Q4_K with lookup | 296.84 / 296.67 | 11.90 / 12.63 |
 | Library log in Russian | `9409a17` Q4_K | 296.45 | 12.21 |
 | Library log in Russian | `0efc936` Q4_K | 300.20 / 302.50 | 12.46 / 13.05 |
-| Library log in Russian | `bd78c2c` Q4_K | 311.65 | 13.32 |
+| Library log in Russian | `bd78c2c` target alone | 301.84 | 9.82 |
+| Library log in Russian | `bd78c2c` Q4_K | 311.65 / 302.95 | 13.32 / 13.29 |
 
-**The two tasks exercise different behavior.** The model continues the README instead of summarizing it. The last 122 predictions repeat a passage from the prompt. On the library log the model writes a report. Multiple runs appear in chronological order. Variation in prefill also reflects file cache and temperature. The lookup policy and Q8 scale change affect decode only.
+On `bd78c2c` the draft and lookup together sped up generation by **2.53–2.61× on the README** and **1.35–1.36× on the library log** relative to the target alone on that revision. The model continues the README instead of summarizing it. The last 122 predictions repeat a passage from the prompt. The library task produces an original report. Repeats are listed in chronological order. Prefill varies with file cache and temperature. The lookup policy and Q8 scale change affect decode only.
 
 - `6b0dfd4` copies each 2,048-value expert sum with HVX. At 4,480 MiB the mean six-position verification time on the README fell from 259.3 to 241.4 ms. The Russian task averaged 139.3 then 132.8 ms over all widths.
 - `fa9c1af` proposes from committed tokens when the last 12 tokens match. With a six-token match it requires agreement with the draft before extending it. The target still verifies every proposal. The README went from 97 accepted out of 104 proposals in 30 rounds to 101 of 102 in 26, with one final unassisted step in both cases. It used lookup 19 times and skipped the draft network 18 times. The library log went from 58 of 78 in 70 rounds to 65 of 89 in 63. Four rounds used lookup and one skipped the network. On the 1,224-token case lookup never fired, with 216.35 / 15.35 tokens/s and the same 76 accepted out of 97 in 52 rounds.
 - `9409a17` uses the same bounded HVX copy for the activation cache, the convolution ring and the PLE snapshots. `0efc936` broadcasts each FP16 scale of the four Q8 injection channels in HVX. On the README the 20 full-width rounds averaged 74.9 then 68.9 ms in dense projections and 234.0 then 229.3 ms in the complete target check. On the library log the 23 anchor-only rounds still pay for a draft and a regular decode.
-- `bd78c2c` schedules four independent residual channels per position on the existing workers. Six-position target verification on the README averaged 214.6 ms, down from 225.2–232.8 ms across three runs on `0efc936`. All 129 predictions, output bytes, draft decisions and prefix lengths matched on both long prompts. The v81 simulator also checked exact residuals after a yield and resume.
+- `bd78c2c` schedules four independent residual channels per position on the existing workers. Six-position target verification on the README averaged 214.6 and 222.6 ms, down from 225.2–232.8 ms across three runs on `0efc936`. All 129 predictions, output bytes, draft decisions and prefix lengths matched on both long prompts. The v81 simulator also checked exact residuals after a yield and resume.
 
 The 1,224-token case measured 205.06 / 14.30 tokens/s at `0efc936` and 207.76 / 15.27 at `bd78c2c`. The same 52 rounds spent 32.4 and 27.7 ms per round outside DSP calls, compared with 23.2 ms at `fa9c1af`, with about 130 MB read per round in all three. Comparisons between individual runs include storage variability.
 
@@ -172,7 +174,7 @@ python3 tests/model/loopback/run.py "${common[@]}" --count 33 --out /tmp/qx-long
 python3 tests/model/loopback/check-v5.py /tmp/qx-short /tmp/qx-long
 ```
 
-The CPU target and Q4_K draft at `48b41da`, `2bd3c48` and `5792ae3` matched all 1,139 predictions and output bytes on the 19 prompts. The checker compares each mode independently with the frozen master. The [earlier report](https://github.com/egavrin/HexPiston/blob/81d6a78d051af994efb41e15c6cba9ada7f40e16/tests/model/throughput.md) includes draft calibration, expert cache experiments, embedding reads and individual simulator cycle counts.
+The CPU target and Q4_K draft at `48b41da`, `2bd3c48`, `5792ae3` and `bd78c2c` matched all 1,139 predictions and output bytes on the 19 prompts. The checker compares each mode independently with the frozen master. The [earlier report](https://github.com/egavrin/HexPiston/blob/81d6a78d051af994efb41e15c6cba9ada7f40e16/tests/model/throughput.md) includes draft calibration, expert cache experiments, embedding reads and individual simulator cycle counts.
 
 ### Expert cache calibration
 
