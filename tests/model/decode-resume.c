@@ -191,14 +191,18 @@ static void replay_groups(unsigned rows,unsigned extra,float expected[5][QG_H]) 
     while (next.kind==QG_NEED_EXPERTS) {
         wait=next;
         unsigned n=wait.count,hints=wait.value[QG_REPLY_PREDICT];
-        assert(wait.value[QG_REPLY_READY]==!calls);
-        if (!calls && extra && extra!=QG_PREDICT_MAX) {
+        /* All 32 advertised IDs can be hot while seven unadvertised
+           IDs still need a read. In this case overlap the second wait. */
+        int full_window=calls==1 && rows==5 && extra==QG_PREDICT_MAX;
+        assert(wait.value[QG_REPLY_READY]==(!calls || full_window));
+        if (full_window) assert(!shared_calls);
+        if (full_window || (!calls && extra && extra!=QG_PREDICT_MAX)) {
             uint32_t done=0;
             qg_request req={.layer=EPOCH,.id=wait.ticket};
             assert(!command(g,QG_ROUTED_READY,req,NULL,0,&done,sizeof(done)) && done==1);
             assert(command(g,QG_ROUTED_READY,req,NULL,0,&done,sizeof(done))==-1);
             assert(!g->poisoned && shared_calls==1);
-            for (unsigned r=0;r<rows;++r)
+            if (!calls) for (unsigned r=0;r<rows;++r)
                 for (unsigned d=0;d<QG_H;++d) assert(g->rows[r].result[d]==0);
         } else if (calls) {
             /* Warm prefix with a cold gap must run shared work in its

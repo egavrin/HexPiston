@@ -109,10 +109,9 @@ static int suspend_expert_group(graph *g,unsigned layer,qg_reply *reply) {
         g->batch->group_end=keys[n-1]-base;
         reply->count=n;
     }
-    /* The shared bank is immutable throughout this expert instruction.
-       Offer it on the first wait only, even when the batch spans several
-       host reads and partial resumes. */
-    if (!g->batch->checked && resident_slot(g,qg_expert_key(layer,QG_EXPERTS),QG_BANKS)!=QG_BANKS)
+    /* A full hot window can be followed by more cold records. Offer
+       the shared bank until the first actual gap, once per layer. */
+    if (!g->batch->shared_ready && resident_slot(g,qg_expert_key(layer,QG_EXPERTS),QG_BANKS)!=QG_BANKS)
         reply->value[QG_REPLY_READY]=1;
     g->batch->checked=1;
     if (next) {
