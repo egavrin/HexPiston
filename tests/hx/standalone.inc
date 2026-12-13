@@ -62,7 +62,7 @@ int qx_dma_publish(const void *data,size_t bytes) { (void)data; (void)bytes; ret
 static const uint8_t *sim_expert;
 static size_t sim_bytes,sim_read;
 static unsigned sim_transfers,sim_start_fail,sim_wait_fail;
-static unsigned sim_fail_after,sim_overlap;
+static unsigned sim_fail_after,sim_overlap,sim_worker_runs;
 static qx_dma *sim_pending;
 static uint8_t *sim_dst;
 static size_t sim_from,sim_length;
@@ -107,6 +107,7 @@ static void *pending_arg;
 void qx_workers_run(qx_dsp_context *ctx,qx_worker_job job,void *arg) {
     assert(!pending && job);
 #ifdef QX_SIM_EXTENDED
+    ++sim_worker_runs;
     if (sim_pending) ++sim_overlap;
 #endif
     unsigned count=worker_count ? worker_count : 1;

@@ -56,7 +56,7 @@ static void setup(unsigned m,unsigned gap) {
         r->length=BYTES;
     }
     batch.stage_remaining=N;
-    sim_transfers=sim_read=sim_overlap=0;
+    sim_transfers=sim_read=sim_overlap=sim_worker_runs=0;
     memset(counts,0,sizeof(counts));
 }
 static void check(unsigned m,unsigned grant,unsigned gap) {
@@ -95,8 +95,59 @@ static void check(unsigned m,unsigned grant,unsigned gap) {
     assert(ctx.vtcm_bytes==grant && ctx.expert_dma==&bulk && ctx.stream_dma==stream);
     printf("expert_stream m=%u grant=%u records=%u transfers=%u overlap=%u cycles=%llu\n",
            m,grant,n,sim_transfers,sim_overlap,elapsed);
+    printf("expert union launches=%u records=%u rows=%u\n",sim_worker_runs,n,m);
+    if (grant==VTCM_BYTES && n==4) assert(sim_worker_runs<=6+(m>1));
     if (grant>=4u<<20) assert(sim_transfers==n && sim_overlap>=n-1);
     else assert(sim_transfers>n && !sim_overlap);
+    assert(!qx_dsp_release(&ctx));
+}
+/* A union larger than either VTCM bank. Three experts share some
+   rows, while others are selected by just one of the six tokens. */
+static void check_union(unsigned fail_after) {
+    enum { M=6, RECORDS=13 };
+    available=VTCM_BYTES;
+    qx_dsp_context ctx={0};
+    setup(M,0);
+    for (unsigned j=0;j<M;++j)
+        for (unsigned k=0;k<QG_TOP;++k)
+            rows[j].experts[k]=(3*j+5*k)%RECORDS;
+    for (unsigned e=0;e<RECORDS;++e)
+        assert(!expert(&ctx,&g,e,weights[e%N],types,0,BYTES));
+    for (unsigned j=0;j<M;++j) {
+        memcpy(expected[j],rows[j].result,sizeof(expected[j]));
+        memset(rows[j].result,0,sizeof(rows[j].result));
+    }
+    assert(!qx_dsp_release(&ctx));
+    memset(&batch,0,sizeof(batch));batch.gate_rows=gate;
+    memset(gate,0xaf,sizeof(gate));
+    batch.stage_remaining=RECORDS;
+    for (unsigned i=0;i<RECORDS;++i) {
+        routed_stage_record *r=batch.stage+RECORDS-1-i;
+        r->spec.key=qg_expert_key(LAYER,i);
+        memcpy(r->spec.type,types,sizeof(types));
+        r->source=SIM_EXPERT_VA+(uint64_t)(i%N)*BYTES;
+        r->length=BYTES;
+    }
+    ctx=(qx_dsp_context){.expert_dma=&bulk,.stream_dma=stream,.stream_rows=counts};
+    int enabled=0;
+    assert(!qx_dsp_gdn_workspace(&ctx,&enabled) && enabled && ctx.vtcm_bytes==VTCM_BYTES);
+    sim_transfers=sim_read=sim_overlap=sim_worker_runs=0;
+    sim_fail_after=fail_after;sim_start_fail=fail_after!=0;
+    int rc=consume_stage_expert(&ctx,&g,batch.stage+RECORDS-1,0);
+    if (fail_after) {
+        assert(rc && sim_transfers==fail_after && !sim_pending && !bulk.active);
+        sim_fail_after=sim_start_fail=0;
+    } else {
+        assert(!rc && !batch.stage_remaining && g.resident_experts==RECORDS);
+        assert(g.expert_cursor==RECORDS-1 && sim_transfers==RECORDS);
+        assert(sim_read==RECORDS*BYTES && counts[2]==RECORDS*3072 && !counts[3]);
+        assert(sim_worker_runs<=16 && sim_overlap>=9);
+        for (unsigned j=0;j<M;++j) assert(!memcmp(rows[j].result,expected[j],sizeof(expected[j])));
+        verify_gate(M);
+        printf("PASS ordered union rows=%u records=%u launches=%u overlap=%u\n",M,RECORDS,sim_worker_runs,sim_overlap);
+    }
+    assert(!pending && ctx.vtcm_bytes==VTCM_BYTES && !ctx.expert_gate_rows);
+    assert(ctx.expert_dma==&bulk && ctx.stream_dma==stream);
     assert(!qx_dsp_release(&ctx));
 }
 static void failures(void) {
@@ -231,6 +282,8 @@ int main(void) {
     verify_gate(3);
     route(&ctx,&g,router,0,NULL);
     assert(!batch.gate_state);
+    check_union(0);
+    check_union(5);
     failures();
     check_slab(VTCM_BYTES,1);
     check_slab(4u<<20,0);
