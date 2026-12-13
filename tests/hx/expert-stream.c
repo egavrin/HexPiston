@@ -327,6 +327,9 @@ static void check_reduction(int interrupt) {
     uint64_t bytes;
     assert(!slab_open(&g,&(qg_request){.rows=M},&bytes));
     prefill_slab *allocated=g.slab;
+    /* Exercise both real scratch areas on a short simulator case. */
+    assert(allocated->partial_rows>=M && allocated->wide_bytes>=(M-QG_CHUNK)*PARTIAL_BYTES);
+    allocated->partial_rows=QG_CHUNK;
     memset(&control,0,sizeof(control));
     memcpy(control.pages,allocated->pages,sizeof(control.pages));
     for (unsigned run=0;run<2;++run) {

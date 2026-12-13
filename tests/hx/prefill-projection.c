@@ -241,6 +241,13 @@ static void check_accumulation(qx_dsp_context *ctx,unsigned m,const uint32_t typ
     float *last=rows[m-1].result;rows[m-1].result=NULL;
     assert(qx_dsp_accumulate_expert(ctx,m,rows,weights,types)==0 && !pending);
     rows[m-1].result=last;
+    /* A deferred batch needs an aligned destination for every row. */
+    rows[0].partial=(uint16_t *)actual;
+    assert(!qx_dsp_accumulate_expert(ctx,m,rows,weights,types) && !pending);
+    for (unsigned i=0;i<m;++i) rows[i].partial=(uint16_t *)actual+i*H;
+    ++rows[m-1].partial;
+    assert(!qx_dsp_accumulate_expert(ctx,m,rows,weights,types) && !pending);
+    for (unsigned i=0;i<m;++i) rows[i].partial=NULL;
     assert(!memcmp(want,actual,m*STRIDE*sizeof(float)));
     for (unsigned i=0;i<m;++i) {
         unsigned j=m-1-i;
