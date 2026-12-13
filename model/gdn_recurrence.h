@@ -40,7 +40,7 @@ static inline __attribute__((always_inline)) void gdn_write_state(float state[12
 /* A speculative first row reads the committed state into a different
    destination. Later rows read and write the same buffer. Carry stores
    k.S before decay and is local to this head and batch. */
-static inline __attribute__((always_inline)) void gdn_recurrence_from_hvx(
+static inline void gdn_recurrence_from_hvx(
         float state[128][128],const float initial[128][128],const float *q,const float *k,
         const float *v,float beta,float decay,float *out,float *correction,
         const float *next_k,HVX_Vector *carry,int ready,int aligned) {
