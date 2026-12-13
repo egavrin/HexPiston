@@ -14,3 +14,5 @@ for check in decode-calls expert-prefetch decode-resume routed-cache; do
     "$work/check"
     echo "PASS $check"
 done
+clang -std=gnu11 "$@" "${flags[@]}" tests/model/cache-budget.c -Wl,--gc-sections -lm -pthread -o "$work/budget"
+"$work/budget"
