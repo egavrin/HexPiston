@@ -79,6 +79,14 @@ static void check_ple(void) {
     uint8_t raw[136]={0};
     enum { N=QG_PLE_CACHE };
     uint32_t keys[N];
+    /* The optimized PIC module must never address beyond ple_bucket.
+       Exercise actual prompt IDs as well as the upper embedding limit. */
+    const uint32_t prompt[]={9857,220,16,11,7803,220,16,13,7261};
+    for (unsigned j=2;j<sizeof(prompt)/sizeof(*prompt);++j) {
+        uint32_t ids[16];
+        qg_ple_keys(prompt[j],prompt[j-1],prompt[j-2],ids);
+        for (unsigned k=0;k<16;++k) assert(ple_hash(ids[k])<2*N);
+    }
     uint64_t lookup=0,insert=0,hits=0;
     for (unsigned panel=0;panel<4;++panel) {
         for (unsigned i=0;i<N;++i)
