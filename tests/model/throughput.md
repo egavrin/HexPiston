@@ -4,11 +4,11 @@ The goals are 30 committed decode tokens/s and 500 prompt tokens/s. **Both remai
 
 ## OPPO Find N6 measurements
 
-The [phone records](results/oppo-v81.json) contain all 49 measured cases listed here. In the latest session `case` identifies the run, `matches_case` names its reference and `emitted_per_round` counts committed tokens per speculative round. A final single-token tail is recorded separately.
+The [phone records](results/oppo-v81.json) contain all 51 measured cases listed here. In the latest session `case` identifies the run, `matches_case` names its reference and `emitted_per_round` counts committed tokens per speculative round. A final single-token tail is recorded separately.
 
 ### Final device build `5594f3a`
 
-The third OPPO session ran the matched Android client and v81 library at `5594f3a`. The table shows prompt and committed decode tokens/s. Time to the last prediction starts on entry to `generate`, including model and tokenizer setup. The 33-prediction pairs ran in both orders. Other rows ran once. Cache size was 2,040 MiB except for the counting control at 2,880 MiB. The battery varied from 32.9 to 44.1 °C. Android reported thermal status 0 at every snapshot. File cache and temperature varied across runs.
+The third OPPO session ran the matched Android client and v81 library at `5594f3a`. The table shows prompt and committed decode tokens/s. Time to the last prediction starts on entry to `generate`, including model and tokenizer setup. The 33-prediction pairs ran in both orders. Other rows ran once. Cache size was 2,040 MiB except for the counting control at 2,880 MiB. The battery varied from 32.9 to 44.2 °C. Android reported thermal status 0 at every snapshot. File cache and temperature varied across runs.
 
 | Input | Predictions | Order | Target prefill | Q4_K prefill | Target decode | Q4_K decode | Decode ratio | Time to last, target / Q4_K |
 |---:|---:|---|---:|---:|---:|---:|---:|---:|
@@ -23,9 +23,11 @@ The third OPPO session ran the matched Android client and v81 library at `5594f3
 | 3,340 | 129 | target first | 142.78 | 145.01 | 6.63 | 8.51 | 1.28× | 43.63 / 39.53 s |
 | 30 counting | 65 | target first | 11.02 | 14.04 | 9.23 | 16.72 | 1.81× | 10.33 / 7.07 s |
 
-All 13 new draft runs matched the same-build target on all 749 predictions and exact output bytes. The 33-prediction targets also matched `aa197c7` for all three prompts, including the 3,340-token case. The divergence from the earlier `cfa49da` build at that length persisted after the CPU fix. The 77-token target still differed from master at prediction 9. On 3,340 tokens the final output began with a benchmark heading despite the request for a summary. No master measurements exist for the two longer inputs.
+All 14 new draft runs matched the same-build target on all 814 predictions and exact output bytes. The 33-prediction targets also matched `aa197c7` for all three prompts, including the 3,340-token case. The divergence from the earlier `cfa49da` build at that length persisted after the CPU fix. The 77-token target still differed from master at prediction 9. On 3,340 tokens the final output began with a benchmark heading despite the request for a summary. No master measurements exist for the two longer inputs.
 
 With 1,224 input tokens and 33 predictions, the adaptive Q4_K runs gave 11.09 and 10.55 decode tok/s. Forcing the full Q4_K block with `--fixed-draft` gave 7.54 tok/s. Using the Q8_0 draft gave 10.10 tok/s. Target alone at 2,880 MiB gave 7.86 tok/s. Adaptive Q4_K at 2,880 MiB gave 11.11 tok/s. These one-off comparisons used the same prompt and produced the same IDs and bytes.
+
+On the separate `val-x` algebra prompt (30 input tokens, 65 predictions, 2,040 MiB), decode measured 8.08 tok/s without the draft and 10.41 with adaptive Q4_K (1.29×). The battery was at 44.1 °C before the pair. This is a single raw prompt, not a math benchmark suite.
 
 ### Why DFlash2 has not reached 2–3× here
 
