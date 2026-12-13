@@ -437,20 +437,25 @@ static void check_extended(unsigned m) {
 static void check_v5(void) {
     enum { BYTES=1138688, GATE_UP=1024*672 };
     static const uint32_t types[3]={QX_TYPE_Q2_K_TILED,QX_TYPE_Q2_K_TILED,QX_TYPE_Q3_K_TILED};
+    static uint8_t other[BYTES] __attribute__((aligned(4096)));
+    static float second[INT_INPUTS*2048];
     uint32_t state=897;
     assert(qx_dsp_row_bytes(11,512)*2048+GATE_UP==BYTES);
     fill_rows(10,2048,source,1024,&state);
     fill_rows(11,512,source+GATE_UP,2048,&state);
     qx_k_tile_rows(10,1024,2048,tiled,source,1);
     qx_k_tile_rows(11,2048,512,tiled+GATE_UP,source+GATE_UP,1);
-    extended_bytes=tiled;
-    source_begin=tiled;source_end=tiled+BYTES;
+    fill_rows(10,2048,source,1024,&state);
+    qx_k_tile_rows(10,1024,2048,other,source,1);
+    memcpy(other+GATE_UP,tiled+GATE_UP,BYTES-GATE_UP);
     ring_begin=vtcm+(2u<<20);ring_end=vtcm+VTCM_BYTES;
     unsigned defects=0;
     for (unsigned m=1;m<=QX_INT_MAX_ROWS;++m) {
         qx_dsp_context ref={.expert_pipeline_mode=QX_EXPERT_REFERENCE};
         int_inputs(&state,2048,input);
         assert(!qx_dsp_compact_expert(&ref,m,input,tiled,types,reference));
+        assert(!qx_dsp_compact_expert(&ref,m,input,other,types,second));
+        assert(memcmp(reference,second,m*2048*sizeof(float)));
         assert(!qx_dsp_release(&ref));
         qx_row_cache cache={0};
         qx_dsp_context ctx={.stream_dma=dma,.stream_rows=counters,.row_cache=&cache};
@@ -458,10 +463,11 @@ static void check_v5(void) {
         memset(counters,0,sizeof(counters));starts=waits=0;
         uint64_t cycles=0;
         for (unsigned pass=0;pass<2;++pass) {
+            extended_bytes=pass?other:tiled;
             uint64_t start=hexagon_sim_read_pcycles();
             assert(!qx_dsp_extended_expert(&ctx,m,input,EXTENDED_VA,BYTES,types,streamed));
             cycles+=hexagon_sim_read_pcycles()-start;
-            assert(!memcmp(reference,streamed,m*2048*sizeof(float)));
+            assert(!memcmp(pass?second:reference,streamed,m*2048*sizeof(float)));
             assert(!ctx.extended && !ctx.stream_expert && !ctx.expert_banks);
         }
         assert(starts==32 && waits==32 && counters[2]==6144 && !counters[3]);
