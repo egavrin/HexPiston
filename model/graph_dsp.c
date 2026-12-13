@@ -860,10 +860,9 @@ static void qsa_index_query(token_row *r,unsigned pos,const float *w,const qsa_r
     for (unsigned h=0;h<4;++h) { float *q=r->iq+h*128; rms(q,q,w+512,128); rotate(q,rotation); }
 }
 
-static void qsa_prepare_row(graph *g,attention_cache *c,token_row *r,unsigned layer,
+static void qsa_append_row(graph *g,attention_cache *c,token_row *r,unsigned layer,
                             unsigned j,unsigned pos,const float *w,const qsa_rotation *rotation) {
     qsa_write_cache(c,r,pos,w,rotation);
-    qsa_index_query(r,pos,w,rotation);
     if (g->running==QG_VERIFY_START && g->mtp->prefix && j+1<g->count) {
         mtp_prefix *prefix=g->mtp->prefix;
         memcpy(prefix->qsa_tail[layer/4][j],c->tail,sizeof(c->tail));
@@ -1011,7 +1010,7 @@ static int qsa_panel(qx_dsp_context *ctx,graph *g,unsigned layer,const float *w,
         unsigned pos=g->pos+i;
         qsa_rotation local,*rotation=rotations?rotations+i:&local;
         qsa_rotation_at(rotation,pos);
-        qsa_write_cache(c,r,pos,w,rotation);
+        qsa_append_row(g,c,r,layer,i,pos,w,rotation);
         rows[i]=(qx_qsa_row){r->qkv,r->core,keep+i*stride,pos};
         if (!rotations) {
             qsa_prepare_job job={r,1,pos,stride,c->index,w,rotation,groups,keep+i*stride};
@@ -1046,7 +1045,11 @@ static int qsa(qx_dsp_context *ctx,graph *g,unsigned layer,const float *w) {
     uint8_t *keep=graph_malloc(g,group_count);
     if (!c->kv || !c->index || !scores || !groups || !keep) { free(scores); free(groups); free(keep); return -2; }
 #ifdef QG_QSA_BATCH
-    if (ctx && g->running==QG_SLAB_START && g->count>=4 && g->count<=QG_CHUNK && layer<40) {
+    /* Ordinary, verified and replay rows must take the same numerical path.
+       Append in token order to save the compression tail for every prefix. */
+    int target=g->running==QG_DECODE_START || g->running==QG_VERIFY_START || g->running==QG_REPLAY_START;
+    if (ctx && layer<40 && g->count && g->count<=QG_CHUNK &&
+        (target || (g->running==QG_SLAB_START && g->count>=4))) {
         uint8_t *masks=malloc(group_count*g->count);
         if (masks) {
             record_peak(g,score_bytes+group_count*(sizeof(*groups)+1+g->count));
@@ -1072,7 +1075,8 @@ static int qsa(qx_dsp_context *ctx,graph *g,unsigned layer,const float *w) {
         for (unsigned i=0;i<rows;++i) {
             qsa_query *query=queries+i;
             qsa_rotation_at(&query->rotation,query->pos);
-            qsa_prepare_row(g,c,query->row,layer,j+i,query->pos,w,&query->rotation);
+            qsa_append_row(g,c,query->row,layer,j+i,query->pos,w,&query->rotation);
+            qsa_index_query(query->row,query->pos,w,&query->rotation);
             qsa_keep_groups(query->row->iq,c->index,(query->pos+1)/4,groups,query->keep);
         }
         qsa_reduce(ctx,c,queries,rows,w);
