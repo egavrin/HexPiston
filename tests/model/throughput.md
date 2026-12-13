@@ -8,15 +8,17 @@ Each [run](results/oppo-prefill.csv) used the same CPH2765, v5 Q3_K pack, tokeni
 
 ### Current prefill
 
-All 40 layers run with the target alone and 33 predictions. At `456ec6e` the DSP keeps short expert groups on HMX, including partial tiles. The 3,340-token case still makes 1,068,800 routed assignments (eight per token per layer).
+Each run uses 33 predictions without a draft. The 3,340-token input makes 1,068,800 expert assignments, eight per token in each of 40 layers. The table reports prompt tokens/s.
 
-| Prompt tokens | `862da19`, tokens/s | Grouped router `426265b`, tokens/s | Short experts `456ec6e`, tokens/s | `456ec6e`, seconds |
+| Prompt tokens | GDN `862da19` | Grouped router `426265b` | Short experts `456ec6e` | Fused normalization `da7ab67` |
 |---:|---:|---:|---:|---:|
-| 77 | 36.93 | 23.62 | 37.29 | 2.065 |
-| 1,224 | 206.56 | 182.12 | 208.96 | 5.857 |
-| 3,340 | 277.46 / 283.34 | 286.35 / 253.53 / 292.10 / 278.85 | 294.78 / 272.00 | 11.331 / 12.279 |
+| 77 | 36.93 | 23.62 | 37.29 | 36.17 |
+| 1,224 | 206.56 | 182.12 | 208.96 | 211.54 |
+| 3,340 | 277.46 / 283.34 | 286.35 / 253.53 / 292.10 / 278.85 | 294.78 / 272.00 | 310.88 / 300.08 |
 
-The 3,340-token target is 6.680 s. In a separate profiled run the DSP took 10.549 s of 11.717 s. Experts and routing consumed 2.986 s, dense projections 2.583 s, Gated DeltaNet 1.410 s and sparse attention 1.248 s. File I/O and temperature varied. The two short-expert runs started at different battery temperatures. These timings do not isolate small effects.
+The 3,340-token target is 6.680 s. The latest runs took 10.744 and 11.130 s, with `456ec6e` at 11.554 s between them. A separate profile measured 9.843 s on the DSP out of 10.934 s total. Experts and routing took 2.930 s, dense projections including fused normalization 2.609 s, Gated DeltaNet 1.390 s and sparse attention 1.249 s. I/O stalls and temperature varied.
+
+For an 8 MiB grant with large pages, the 8,192-to-260 projections keep all nine weight strips in VTCM. Workers normalize three 32-row panels at a time and write both FP32 values for mixing and FP16 pairs for HMX. The previous panels run concurrently. The 33 predictions and output bytes matched `456ec6e` at each length.
 
 ### Earlier prefill results on 3,340 tokens
 
@@ -57,6 +59,8 @@ DFlash2 delivered 1.80–1.83× on this input. With the calibration switches rem
 At `862da19`, the same input generated a different continuation. The target alone took 15.386 s for 128 timed steps (8.32 tokens/s). The draft took 9.716 s (13.17 tokens/s), accepted 88 of 91 proposals in 40 rounds and reproduced all 129 IDs and output bytes. It also reproduced all 33 predictions at each of the three input lengths.
 
 At `456ec6e` the target ran at 7.90 and 8.02 tokens/s. The Q4_K draft accepted 76 of 97 proposals in 52 rounds, reaching 9.45 and 11.08 tokens/s. Both pairs produced identical 129 IDs and bytes. For comparison with short-context results, the 77-token prompt produced 9.00 and 9.88 tokens/s with the same output length. The draft accepted 60 of 112 proposals in 68 rounds. It matched all target IDs and bytes.
+
+At `da7ab67`, the 1,224-token prompt reached 8.02 tokens/s without a draft and 10.94 with Q4_K. All 129 predictions and output bytes matched `456ec6e` in both runs.
 
 ### Output quality
 
