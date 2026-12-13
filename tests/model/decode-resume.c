@@ -1,8 +1,24 @@
 /* Exercise the expert references of a decode resume and the workspace keep decision with the real DSP dispatcher.
    One layer selects eight routed experts. Expert 7 is a miss, the others and the shared expert are resident.
    Run: clang -std=gnu11 -O2 -Iinclude -Ihx tests/model/decode-resume.c -lm -o decode-resume && ./decode-resume */
+#include <stdlib.h>
+#include "activation.h"
+
+static unsigned count_expert_work,converted,allocations;
+static void count_half_rows(const float *x,unsigned n,uint16_t *out) {
+    if (count_expert_work) converted+=n;
+    qx_half_rows(x,n,out);
+}
+static void *count_malloc(size_t n) {
+    if (count_expert_work) ++allocations;
+    return malloc(n);
+}
+#define malloc count_malloc
+#define qx_half_rows count_half_rows
 #define QG_CLOCK_US() UINT64_C(0)
 #include "../../model/graph_dsp.c"
+#undef malloc
+#undef qx_half_rows
 #include <assert.h>
 #include <stdio.h>
 
@@ -32,6 +48,10 @@ int qx_dsp_compact_expert(qx_dsp_context *ctx,unsigned rows,const uint16_t *inpu
                           const uint32_t types[3],float *out) {
     (void)ctx; (void)input; (void)types;
     if (fail_expert) return -7;
+    if (count_expert_work) {
+        for (unsigned i=0;i<rows*QG_H;++i) out[i]=input[i]*(1+weights[0]%13)*0x1p-10f;
+        return 0;
+    }
     for (unsigned i=0;i<rows*QG_H;++i) out[i]=ldexpf(1.0f+weights[0],weights[0]%7)+i*0x1p-20f;
     return 0;
 }
@@ -203,6 +223,56 @@ static void replay_groups(unsigned extra,float expected[5][QG_H]) {
     close_graph(g);
 }
 
+/* Route a changing, non-contiguous subset of six rows through two
+   successive layers. The reference selects and converts each row directly.
+   An input may be reused in this layer only, including the shared expert.
+   Never alias READY outputs or force prefix eviction for per-expert scratch. */
+static void check_expert_work(void) {
+    static float router[QG_ROUTER_VALUES],expected[QG_MTP_RESIDENT_ROWS][QG_H];
+    uint32_t types[3]={0};
+    graph *g=open_graph();
+    assert(!prepare_rows(g,QG_MTP_RESIDENT_ROWS));
+    for (unsigned which=0;which<3;++which) {
+        g->running=which==0?QG_DECODE_START:which==1?QG_VERIFY_START:QG_REPLAY_START;
+        g->count=which?QG_MTP_RESIDENT_ROWS:1;
+        for (unsigned pass=0;pass<2;++pass) {
+            for (unsigned j=0;j<g->count;++j) for (unsigned d=0;d<QG_H;++d)
+                g->rows[j].mixed[d]=((int)(d%7)-3)*0.25f+j+pass+0.125f;
+            route(NULL,g,router,0,NULL);
+            memset(expected,0,sizeof(expected));
+            for (unsigned j=0;j<g->count;++j) {
+                token_row *r=g->rows+j;
+                for (unsigned k=0;k<QG_TOP;++k) {
+                    r->experts[k]=2*k+((j+pass+k)%2);
+                    r->route[k]=(k+1)*0.03125f;
+                }
+            }
+            allocations=converted=0;
+            for (unsigned i=0;i<=2*QG_TOP;++i) {
+                unsigned e=i==2*QG_TOP?QG_EXPERTS:i,n=0;
+                for (unsigned j=0;j<g->count;++j) {
+                    token_row *r=g->rows+j;
+                    if (e!=QG_EXPERTS && r->experts[e/2]!=e) continue;
+                    float y[QG_H];
+                    for (unsigned d=0;d<QG_H;++d)
+                        y[d]=qx_half_bits(r->mixed[d])*(1+weights[e]%13)*0x1p-10f;
+                    hyper_inject(expected[j],e==QG_EXPERTS?r->shared:r->route[e/2],y,QG_H);
+                    ++n;
+                }
+                if (!n) continue;
+                count_expert_work=1;
+                assert(!expert(NULL,g,e,weights+e,types,0,0));
+                count_expert_work=0;
+            }
+            for (unsigned j=0;j<g->count;++j)
+                assert(!memcmp(expected[j],g->rows[j].result,sizeof(expected[j])));
+            printf("resident rows=%u conversions=%u allocations=%u\n",g->count,converted/QG_H,allocations);
+            assert(!allocations && converted==g->count*QG_H);
+        }
+    }
+    close_graph(g);
+}
+
 int main(void) {
     for (unsigned i=0;i<sizeof(weights);++i) weights[i]=(uint8_t)(i*37+5);
     qg_bank_spec s=miss_spec();
@@ -331,6 +401,7 @@ int main(void) {
     assert(!memcmp(before,replay,sizeof(before)));
     close_graph(g);
 
+    check_expert_work();
     static float expected[5][QG_H];
     replay_groups(0,expected);
     replay_groups(3,expected);
