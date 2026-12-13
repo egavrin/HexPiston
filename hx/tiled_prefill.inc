@@ -71,12 +71,64 @@ static void pack_expert_middle(void *arg,unsigned index,unsigned workers) {
     }
 }
 
+typedef struct {
+    const float *const *input;
+    float *const *output;
+} prefill_rows;
+
+typedef struct {
+    const float *const *input;
+    HVX_Vector *tiles;
+    unsigned m,k;
+} prefill_gather;
+
+/* FP16 conversion interleaves the two rows in exactly the order HMX
+   consumes. Give a worker consecutive pairs so both DDR streams advance
+   linearly, even for a projection split across graph panels. */
+static void gather_prefill_rows(void *arg,unsigned index,unsigned workers) {
+    const prefill_gather *job=arg;
+    unsigned pairs=((job->m+WIDTH-1)/WIDTH)*(WIDTH/2);
+    unsigned first=pairs*index/workers,end=pairs*(index+1)/workers;
+    for (unsigned i=first;i<end;++i) {
+        unsigned r=2*i,offset=(r/WIDTH)*(job->k/2)+i%(WIDTH/2);
+        HVX_Vector *dst=job->tiles+offset;
+        const float *even=r<job->m?job->input[r]:NULL;
+        const float *odd=r+1<job->m?job->input[r+1]:NULL;
+        for (unsigned d=0;d<job->k;d+=WIDTH) {
+            HVX_Vector a=even?qx_hvx_load(even+d):Q6_V_vzero();
+            HVX_Vector b=odd?qx_hvx_load(odd+d):Q6_V_vzero();
+            dst[d/2]=Q6_Vhf_vcvt_VsfVsf(a,b);
+        }
+    }
+}
+
+static void scatter_prefill_rows(qx_dsp_context *ctx,unsigned m,unsigned n,float *const *output,unsigned col) {
+    const __fp16 *tile=store_hmx_result(ctx);
+    QX_PROFILE_START(ctx,output_start);
+    if (n==WIDTH) {
+        const HVX_Vector *v=(const HVX_Vector *)tile;
+        for (unsigned i=0;i<m;i+=2) {
+            HVX_VectorPair pair=Q6_Wsf_vcvt_Vhf(v[i/2]);
+            qx_hvx_store(output[i]+col,Q6_V_lo_W(pair));
+            if (i+1<m) qx_hvx_store(output[i+1]+col,Q6_V_hi_W(pair));
+        }
+    } else {
+        for (unsigned i=0;i<m;++i)
+            for (unsigned j=0;j<n;++j) output[i][col+j]=(float)tile[packed(i,j)];
+    }
+    QX_PROFILE_END(ctx,output_start,QX_DSP_PROJECTION_IO);
+}
+
 static int project_tiled(qx_dsp_context *ctx,unsigned type,unsigned m,unsigned n,unsigned k,
-                         const uint16_t *input,const uint8_t *weights,float *out,enum prefill_stage stage) {
+                         const uint16_t *input,const uint8_t *weights,float *out,enum prefill_stage stage,const prefill_rows *rows) {
     unsigned base=type==30?30:qx_k_tile_base(type);
     if (!base || m<=QX_INT_MAX_ROWS || m>QX_PREFILL_MAX_ROWS || n<WIDTH || n>248320 ||
         (base!=8 && base!=30 && n%WIDTH) || !k || k%256 || k>8192 ||
-        !ctx || (!input && stage!=PREFILL_DOWN) || !weights || !out) return 0;
+        !ctx || !weights || (!rows && ((!input && stage!=PREFILL_DOWN) || !out))) return 0;
+    if (rows) {
+        if (!rows->input || !rows->output || stage!=PREFILL_LINEAR) return 0;
+        for (unsigned i=0;i<m;++i) if (!rows->input[i] || !rows->output[i]) return 0;
+    }
     unsigned panels=(m+WIDTH-1)/WIDTH,columns=(n+WIDTH-1)/WIDTH,depth=k/WIDTH;
     unsigned stripe_words=WIDTH*k,stripe_bytes=stripe_words*2;
     /* The original non-streaming path still works with a smaller grant. */
@@ -95,7 +147,10 @@ static int project_tiled(qx_dsp_context *ctx,unsigned type,unsigned m,unsigned n
     uint16_t *banks=a+panels*stripe_words+reserve/sizeof(uint16_t);
     uint16_t *pairs=stage==PREFILL_LINEAR?NULL:a+panels*WIDTH*EXPERT_H;
     QX_PROFILE_START(ctx,pack);
-    if (stage==PREFILL_DOWN) {
+    if (rows) {
+        prefill_gather job={rows->input,(HVX_Vector *)a,m,k};
+        qx_workers_run(ctx,gather_prefill_rows,&job);
+    } else if (stage==PREFILL_DOWN) {
         swiglu_tiles job={(const HVX_Vector *)pairs,(HVX_Vector *)a,m};
         qx_workers_run(ctx,pack_expert_middle,&job);
     } else for (unsigned p=0;p<panels;++p)
@@ -129,6 +184,8 @@ static int project_tiled(qx_dsp_context *ctx,unsigned type,unsigned m,unsigned n
                         Q6_bias_mxmem2_A(ctx->vtcm+2*TILE);
                         Q6_mxmem_AR_after_hf(pairs+(p*n+col)*WIDTH,0);
                         __asm__ volatile("" ::: "memory");
+                    } else if (rows) {
+                        scatter_prefill_rows(ctx,span(m-p*WIDTH),span(n-col),rows->output+p*WIDTH,col);
                     } else direct_store(ctx,span(m-p*WIDTH),span(n-col),out+p*WIDTH*n+col,n);
                 }
             }
@@ -145,7 +202,13 @@ static int project_tiled(qx_dsp_context *ctx,unsigned type,unsigned m,unsigned n
 
 int qx_dsp_tiled_prefill(qx_dsp_context *ctx,unsigned type,unsigned m,unsigned n,unsigned k,
                          const uint16_t *input,const uint8_t *weights,float *out) {
-    return project_tiled(ctx,type,m,n,k,input,weights,out,PREFILL_LINEAR);
+    return project_tiled(ctx,type,m,n,k,input,weights,out,PREFILL_LINEAR,NULL);
+}
+
+int qx_dsp_tiled_rows(qx_dsp_context *ctx,unsigned type,unsigned m,unsigned n,unsigned k,
+                      const float *const *input,const uint8_t *weights,float *const *output) {
+    const prefill_rows rows={input,output};
+    return project_tiled(ctx,type,m,n,k,NULL,weights,NULL,PREFILL_LINEAR,&rows);
 }
 
 /* Gate and up occupy adjacent panels of the same format in a v5 record. */
@@ -154,10 +217,10 @@ static int tiled_prefill_expert(qx_dsp_context *ctx,unsigned m,const uint16_t *x
     enum { H=EXPERT_H,F=EXPERT_F };
     if (m<=QX_INT_MAX_ROWS || m>QX_PREFILL_MAX_ROWS || types[0]!=types[1] ||
         !qx_k_tile_base(types[0]) || !qx_k_tile_base(types[2])) return 0;
-    int handled=project_tiled(ctx,types[0],m,2*F,H,x,weights,y,PREFILL_GATE_UP);
+    int handled=project_tiled(ctx,types[0],m,2*F,H,x,weights,y,PREFILL_GATE_UP,NULL);
     if (handled<0) return handled;
     if (handled) return project_tiled(ctx,types[2],m,H,F,NULL,
-                                     weights+2*F*qx_dsp_row_bytes(types[0],H),y,PREFILL_DOWN);
+                                     weights+2*F*qx_dsp_row_bytes(types[0],H),y,PREFILL_DOWN,NULL);
     /* A small grant can still fit the original two separate projections. */
     handled=qx_dsp_tiled_prefill(ctx,types[0],m,2*F,H,x,weights,y);
     if (handled<=0) return handled;

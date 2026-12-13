@@ -660,6 +660,31 @@ static int matrix_dense_group(qx_dsp_context *ctx,graph *g,const qg_request *p,c
     unsigned k=p->cols,n=p->rows,m=s->group_panels*QG_CHUNK;
     int enabled=0,rc=qx_dsp_dense64_workspace(ctx,k,&enabled);
     if (rc || !enabled) return rc;
+#if defined(__HVX__)
+    /* The graph panels need not be adjacent. Only a complete projection
+       may publish directly. A short grant leaves all rows untouched. */
+    if (m<=QX_PREFILL_MAX_ROWS && (!dense_version || (dense_version==QX_DENSE_V1 && type==8))) {
+        const float *input[QX_PREFILL_MAX_ROWS];
+        float *output[QX_PREFILL_MAX_ROWS];
+        for (unsigned i=0;i<s->group_panels;++i) {
+            token_row *rows=slab_group_rows(g,i);
+            for (unsigned j=0;j<QG_CHUNK;++j) {
+                input[i*QG_CHUNK+j]=reg(rows+j,p->src);
+                output[i*QG_CHUNK+j]=reg(rows+j,p->dst)+p->start;
+            }
+        }
+        unsigned layout=dense_version?QX_TYPE_Q8_0_TILED:type;
+        int handled=qx_dsp_tiled_rows(ctx,layout,m,n,k,input,weights,output);
+        if (handled<0) return handled;
+        if (handled) {
+#ifdef QX_PREFILL_PROFILE
+            ++s->dense_staged;
+#endif
+            s->group_done=1;
+            return 0;
+        }
+    }
+#endif
     size_t size=m*(k*sizeof(uint16_t)+n*sizeof(float));
     uint16_t *a=size<=s->wide_bytes?s->wide:malloc(size);
     if (!a) return 0; /* The ordinary 32-row path uses smaller buffers. */

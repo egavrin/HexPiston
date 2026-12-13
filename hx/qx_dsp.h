@@ -71,6 +71,10 @@ enum { QX_PREFILL_MAX_ROWS=256 };
    Accepts 7..QX_PREFILL_MAX_ROWS rows. */
 int qx_dsp_tiled_prefill(qx_dsp_context *ctx,unsigned type,unsigned m,unsigned n,unsigned k,
                          const uint16_t *input,const uint8_t *weights,float *out);
+/* Same contract, with disjoint FP32 result rows and FP32 source rows.
+   All inputs are packed before the first result, so in-place use is safe. */
+int qx_dsp_tiled_rows(qx_dsp_context *ctx,unsigned type,unsigned m,unsigned n,unsigned k,
+                      const float *const *input,const uint8_t *weights,float *const *output);
 /* Native compact rows use GGUF type IDs. Matmul expands at most 32 rows at a time. */
 int qx_dsp_compact_matmul(qx_dsp_context *ctx, unsigned type, unsigned m, unsigned n, unsigned k,
                           const uint16_t *a, const void *weights, float *y);
