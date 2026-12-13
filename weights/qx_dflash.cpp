@@ -63,15 +63,17 @@ static void codebook(const uint8_t *table,unsigned token,float *values) {
     }
 }
 int qx_df_select(const qx_df_pack *pack,uint32_t anchor,const qx_df_candidates *rows,
-                 unsigned count,uint32_t *path) {
+                 unsigned count,uint32_t *path,unsigned *verify_rows) {
     if (!pack || !rows || !path || !count || count>=QX_DF_BLOCK || anchor>=QX_DF_VOCAB) return -1;
     const uint8_t *before=pack->base+QX_DF_BOOKS,*after=before+QX_DF_VOCAB*QX_DF_CODE_BYTES;
+    float survival=1;
+    unsigned width=2;
     for (unsigned j=0;j<count;++j) {
         const auto &r=rows[j];
         float context[QX_DF_RANK],candidate[QX_DF_RANK];
         codebook(before,anchor,context);
         for (unsigned d=0;d<QX_DF_RANK;++d) context[d]*=r.feature[d];
-        float best=-std::numeric_limits<float>::infinity();
+        float scores[QX_DF_TOP],best=-std::numeric_limits<float>::infinity();
         for (unsigned i=0;i<QX_DF_TOP;++i) {
             if (r.ids[i]>=QX_DF_VOCAB) return -1;
             codebook(after,r.ids[i],candidate);
@@ -79,9 +81,20 @@ int qx_df_select(const qx_df_pack *pack,uint32_t anchor,const qx_df_candidates *
             for (unsigned d=0;d<QX_DF_RANK;++d) sum+=candidate[d]*context[d];
             float score=r.logits[i]+sum;
             if (!std::isfinite(score)) return -1;
+            scores[i]=score;
             if (score>best) { best=score; anchor=r.ids[i]; }
         }
         path[j]=anchor;
+        // Approximate survival from the conditional top-16 distribution.
+        // Keep the anchor and at least one proposal. Below one in four,
+        // the extra expert reads rarely contribute a committed token.
+        if (verify_rows && survival>=0.25f) {
+            float mass=0;
+            for (float score:scores) mass+=std::exp(score-best);
+            survival/=mass;
+            if (survival>=0.25f) width=j+2;
+        }
     }
+    if (verify_rows) *verify_rows=width;
     return 0;
 }

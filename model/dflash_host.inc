@@ -24,6 +24,12 @@ static int df_map(qx_model *m,const qx_df_pack *pack) {
 }
 int qx_model_dflash_enable(qx_model *m,const qx_df_pack *pack) {
     if (!m || !pack || m->failed || m->mtp || m->df || m->fixed_prepared || m->position || m->epoch) return -1;
+    const char *fixed=getenv("QX_DFLASH_FIXED");
+    if (fixed && *fixed && strcmp(fixed,"0") && strcmp(fixed,"1")) {
+        fprintf(stderr,"QX_DFLASH_FIXED must be 0 or 1\n");
+        return -1;
+    }
+    m->df_fixed=fixed && *fixed=='1';
     int rc=df_map(m,pack);
     if (rc) m->failed=1;
     else m->df=pack;
@@ -61,7 +67,10 @@ static int df_round(qx_model *m,uint32_t anchor,unsigned n,int stop,uint32_t *ou
     }
     if (draft.count!=n-1) return -1;
     uint32_t inputs[QX_DF_VERIFY]={anchor},picks[QX_DF_VERIFY];
-    TRY(qx_df_select(m->df,anchor,draft.row,n-1,inputs+1));
+    unsigned width=n;
+    TRY(qx_df_select(m->df,anchor,draft.row,n-1,inputs+1,m->df_fixed?NULL:&width));
+    if (width<2 || width>n) return -1;
+    n=width;
     double verify=now();
     TRY(rpc(m,QG_VERIFY_MARK,(qg_request){.rows=n},0,NULL,0));
     int prefix=0;
@@ -80,9 +89,9 @@ static int df_round(qx_model *m,uint32_t anchor,unsigned n,int stop,uint32_t *ou
     memcpy(out,picks,used*sizeof(*out));
     *emitted=used;
     fprintf(stderr,"dflash_round base=%u proposed=%u verified=%u accepted_draft=%u emitted=%u"
-            " prefix_commit=%u replay_rows=%u draft_us=%.0f verify_us=%.0f commit_us=%.0f\n",
+            " prefix_commit=%u replay_rows=%u draft_us=%.0f verify_us=%.0f commit_us=%.0f draft_rows=%u\n",
             base,n-1,n,used-1,used,(unsigned)(used<n && prefix),used<n && !prefix?used:0,
-            1e6*(verify-start),1e6*(commit-verify),1e6*(now()-commit));
+            1e6*(verify-start),1e6*(commit-verify),1e6*(now()-commit),draft.count+1);
     return 0;
 }
 int qx_model_dflash_step(qx_model *m,uint32_t anchor,unsigned remaining,int stop_at_eos,

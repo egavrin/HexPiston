@@ -32,8 +32,10 @@ typedef struct qx_df_pack qx_df_pack;
 int qx_df_open(const char *path,qx_df_pack **out,char *error,size_t capacity);
 void qx_df_close(qx_df_pack *pack);
 const uint8_t *qx_df_section(const qx_df_pack *pack,unsigned section);
+/* Always fill count predicted IDs. If requested, also choose a prefix
+   length in [2,count+1] for the verifier, including its known anchor. */
 int qx_df_select(const qx_df_pack *pack,uint32_t anchor,const qx_df_candidates *rows,
-                 unsigned count,uint32_t *path);
+                 unsigned count,uint32_t *path,unsigned *verify_rows);
 
 #ifdef __cplusplus
 }

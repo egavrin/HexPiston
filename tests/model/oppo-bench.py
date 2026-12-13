@@ -57,12 +57,15 @@ def main():
     ap.add_argument("--pack", required=True)
     ap.add_argument("--cache-mib", type=int, help="routed expert budget in MiB, from 720 to 5760 in steps of 40")
     ap.add_argument("--draft", help="optional remote QXDFL2 v1 pack")
+    ap.add_argument("--fixed-draft", action="store_true", help="verify the entire draft for comparison")
     ap.add_argument("--prompt", required=True, type=Path, help="raw UTF-8 file, including any trailing newline")
     ap.add_argument("--count", type=int, default=33, help="total predictions, including the one from prefill")
     ap.add_argument("--out", required=True, type=Path)
     ap.add_argument("--revision", help="git revision of the deployed pair, defaults to HEAD")
     ap.add_argument("--golden", type=Path, help="compare all prompt and generated IDs to an earlier result.json")
     args = ap.parse_args()
+    if args.fixed_draft and not args.draft:
+        ap.error("--fixed-draft needs --draft")
     if args.cache_mib is not None and (not 720 <= args.cache_mib <= 5760 or args.cache_mib % 40):
         ap.error("--cache-mib must be a multiple of 40 from 720 to 5760")
     adb = [args.adb, "-t", str(args.transport)]
@@ -72,6 +75,8 @@ def main():
     prompt = args.prompt.read_bytes()
     cwd = shlex.quote(args.remote)
     draft = f"export QX_DFLASH_PACK={shlex.quote(args.draft)} && " if args.draft else ""
+    if args.draft:
+        draft += f"export QX_DFLASH_FIXED={int(args.fixed_draft)} && "
     cache = f"export QX_EXPERT_CACHE_MIB={args.cache_mib} && " if args.cache_mib else ""
     command = (f"cd {cwd} && export ADSP_LIBRARY_PATH=$PWD && {draft}{cache}exec " +
                shlex.join(["./qx-run", "benchmark", args.pack, "tiktoken.model",
@@ -108,6 +113,8 @@ def main():
             rounds = re.findall(r"^dflash_round .*?proposed=(\d+) verified=(\d+) accepted_draft=(\d+) emitted=(\d+)", log, re.M)
             result["draft_rounds"] = len(rounds)
             result["draft_proposals"] = sum(int(a) for a, _, _, _ in rounds)
+            result["verified_rows"] = sum(int(b) for _, b, _, _ in rounds)
+            result["draft_rows"] = sum(map(int, re.findall(r"^dflash_round .*? draft_rows=(\d+)", log, re.M)))
             result["draft_accepted"] = sum(int(c) for _, _, c, _ in rounds)
             result["draft_declined"] = "dflash_unavailable" in log
             if args.count > 2 and (not rounds or result["draft_declined"]):
