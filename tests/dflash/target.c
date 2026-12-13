@@ -6,7 +6,7 @@
 #undef main
 #undef qx_weights_raw
 
-static unsigned width,expected_used,commit_count,rewind_count,replay_count,primed,rounds;
+static unsigned requested,trim,width,expected_used,commit_count,rewind_count,replay_count,primed,rounds;
 static int prefix,eos,inject_error,decline;
 static uint32_t input[8],answer[8];
 static const qx_tensor embedding={.type=8,.dims={QG_H,QG_VOCAB},.rank=2,.row_bytes=2176};
@@ -14,8 +14,9 @@ int target_embedding_read(const qx_weights *file,const qx_tensor *tensor,uint64_
     assert(!file && tensor==&embedding && size==2176 && !(off%2176));
     memset(out,0,size);return 0;
 }
-int qx_df_select(const qx_df_pack *pack,uint32_t anchor,const qx_df_candidates *rows,unsigned n,uint32_t *path) {
-    assert(pack && anchor==input[0] && n+1==width);
+int qx_df_select(const qx_df_pack *pack,uint32_t anchor,const qx_df_candidates *rows,unsigned n,uint32_t *path,unsigned *verify) {
+    assert(pack && anchor==input[0] && n+1==requested);
+    assert(verify); *verify=width;
     for (unsigned j=0;j<n;++j) { assert(rows[j].ids[0]==input[j+1]);path[j]=rows[j].ids[0]; }
     return 0;
 }
@@ -30,12 +31,12 @@ static int step(uint32_t op,const void *in,size_t ni,void *out,size_t no) {
         return 0;
     }
     if (op==QG_DF_DRAFT) {
-        assert(p->start==current->position && primed==p->start && p->rows==width);
+        assert(p->start==current->position && primed==p->start && p->rows==requested);
         assert(no==sizeof(qg_df_reply) && bytes==2*QG_EMBED_BYTES);
         qg_df_reply *reply=out;memset(reply,0,sizeof(*reply));
         if (!decline) {
-            reply->count=width-1;
-            for (unsigned i=0;i<width-1;++i) reply->row[i].ids[0]=input[i+1];
+            reply->count=requested-1;
+            for (unsigned i=0;i<requested-1;++i) reply->row[i].ids[0]=input[i+1];
         }
         ++rounds;return 0;
     }
@@ -66,7 +67,7 @@ static int step(uint32_t op,const void *in,size_t ni,void *out,size_t no) {
     return 0;
 }
 static void check(unsigned n,unsigned accepted,unsigned remaining,unsigned position) {
-    width=n; expected_used=accepted;
+    requested=n; width=trim?trim:n; expected_used=accepted;
     commit_count=rewind_count=replay_count=rounds=primed=0;
     qx_model *m=open_model();
     m->context=QG_CONTEXT;m->position=position;m->df=(void *)m;m->embedding=&embedding;
@@ -80,8 +81,8 @@ static void check(unsigned n,unsigned accepted,unsigned remaining,unsigned posit
         assert(!rc && got==accepted && !memcmp(answer,result,4*got));
         assert(m->position==position+accepted);
         assert(rounds==(n>1));
-        assert(commit_count==(n>1 && !decline && (accepted==n || prefix)));
-        assert(rewind_count==(n>1 && !decline && accepted<n && !prefix));
+        assert(commit_count==(n>1 && !decline && (accepted==width || prefix)));
+        assert(rewind_count==(n>1 && !decline && accepted<width && !prefix));
         assert(replay_count==rewind_count);
     }
     close_model(m);
@@ -91,6 +92,12 @@ int main(void) {
     for (prefix=0;prefix<=1;++prefix)
         for (unsigned width=2;width<=QX_DF_VERIFY;++width)
             for (unsigned used=1;used<=width;++used) check(width,used,width,617);
+    // Shortening a six-row draft must shrink MARK, VERIFY, and the full
+    // commit threshold. Cover a mismatch at every retained position.
+    for (prefix=0;prefix<=1;++prefix)
+        for (trim=2;trim<6;++trim)
+            for (unsigned used=1;used<=trim;++used) check(6,used,6,617);
+    trim=0;
     prefix=1;eos=1;check(6,2,9,10);eos=0;
     check(1,1,1,500); check(2,1,20,4094); check(1,1,20,4095);
     decline=1;check(6,1,22,15);decline=0;

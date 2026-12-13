@@ -20,24 +20,44 @@ int main(int argc,char **argv) {
     FILE *f=std::fopen(argv[3],"rb"); assert(f);
     uint32_t token=0,n=0,expect[7],path[7];
     qx_df_candidates rows[7]={};
-    unsigned cases=0;
+    unsigned cases=0,width=0,reference=0;
     while (std::fread(&token,4,1,f)==1) {
         assert(std::fread(&n,4,1,f)==1 && n>0 && n<=7);
         assert(std::fread(rows,sizeof(*rows),n,f)==n && std::fread(expect,4,n,f)==n);
-        assert(!qx_df_select(file,token,rows,n,path) && !std::memcmp(expect,path,n*4));
+        assert(std::fread(&reference,4,1,f)==1);
+        assert(!qx_df_select(file,token,rows,n,path,&width));
+        assert(!std::memcmp(expect,path,n*4) && width==reference);
+        assert(!qx_df_select(file,token,rows,n,path,nullptr) && !std::memcmp(expect,path,n*4));
         ++cases;
     }
     assert(std::feof(f) && !std::ferror(f) && cases==21);
     std::fclose(f);
-    assert(qx_df_select(file,0,rows,0,path));
-    assert(qx_df_select(file,0,rows,8,path));
-    assert(qx_df_select(file,QX_DF_VOCAB,rows,1,path));
+    // Extremes must stay finite. A flat suffix only shortens the verified
+    // prefix, never the predicted path. A bad score in that suffix still fails.
+    for (unsigned cut=0;cut<=7;++cut) {
+        for (unsigned j=0;j<7;++j) {
+            rows[j]={};
+            for (unsigned i=0;i<QX_DF_TOP;++i) {
+                rows[j].ids[i]=i;
+                rows[j].logits[i]=(j<cut && i!=1)?-1e30f:1e30f;
+            }
+        }
+        assert(!qx_df_select(file,0,rows,7,path,&width));
+        assert(width==(cut?cut+1:2));
+        for (unsigned j=0;j<7;++j) assert(path[j]==(j<cut));
+    }
+    rows[0].logits[0]=1e30f;
+    rows[6].logits[14]=NAN;
+    assert(qx_df_select(file,0,rows,7,path,&width));
+    assert(qx_df_select(file,0,rows,0,path,&width));
+    assert(qx_df_select(file,0,rows,8,path,&width));
+    assert(qx_df_select(file,QX_DF_VOCAB,rows,1,path,&width));
     rows[0].ids[3]=QX_DF_VOCAB;
-    assert(qx_df_select(file,0,rows,1,path));
+    assert(qx_df_select(file,0,rows,1,path,&width));
     rows[0].ids[3]=1; rows[0].logits[1]=NAN;
-    assert(qx_df_select(file,0,rows,1,path));
+    assert(qx_df_select(file,0,rows,1,path,&width));
     rows[0].logits[1]=0; rows[0].feature[4]=INFINITY;
-    assert(qx_df_select(file,0,rows,1,path));
+    assert(qx_df_select(file,0,rows,1,path,&width));
     qx_df_close(file);
-    std::puts("PASS selector 21 complete autoregressive paths, digest and invalid inputs");
+    std::puts("PASS selector 21 paths and widths, 8 flat suffixes, digest and invalid inputs");
 }

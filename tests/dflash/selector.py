@@ -34,6 +34,8 @@ with tempfile.TemporaryDirectory() as work:
         for n in range(1, 8):
             for trial, token in enumerate((0, 248319, 8343)):
                 path = []
+                survival = 1.0
+                width = 2
                 f.write(np.array([token, n], "<u4").tobytes())
                 for i in range(n):
                     ids = rng.choice(vocab, 16, replace=False).astype("<u4")
@@ -46,9 +48,13 @@ with tempfile.TemporaryDirectory() as work:
                         scores.fill(1)
                     f.write(feature.tobytes() + ids.tobytes() + scores.tobytes())
                     transition = lookup(1, ids) @ (lookup(0, token) * feature)
-                    token = int(ids[np.argmax(scores + transition)])
+                    logits = scores + transition
+                    token = int(ids[np.argmax(logits)])
+                    survival /= float(np.exp(logits - logits.max()).sum())
+                    if survival >= 0.25:
+                        width = i + 2
                     path.append(token)
-                f.write(np.array(path, "<u4").tobytes())
+                f.write(np.array(path + [width], "<u4").tobytes())
     binary = work / "selector"
     subprocess.run([os.getenv("CXX", "c++"), "-O2", "-std=c++17", "-Iinclude",
                     "tests/dflash/selector.cpp", "weights/qx_dflash.cpp", "-o", binary],
