@@ -1611,8 +1611,52 @@ static void route_scores(qx_dsp_context *ctx,float *scores,const float *x,const 
 }
 #endif
 
-/* Keep the aligned activation tile on the 256 KiB queue stack. A worker
-   owns only its partition of the output and reads the same six rows. */
+static void select_experts(token_row *r,const float *scores,uint32_t *ids) {
+    for (unsigned k=0;k<QG_TOP;++k) r->route[k]=-INFINITY;
+    for (unsigned e=0;e<QG_EXPERTS;++e) {
+        float score=scores[e];
+        if (score<=r->route[QG_TOP-1]) continue;
+        for (unsigned k=0;k<QG_TOP;++k) if (score>r->route[k]) {
+            for (unsigned t=QG_TOP-1;t>k;--t) { r->route[t]=r->route[t-1]; r->experts[t]=r->experts[t-1]; }
+            r->route[k]=score; r->experts[k]=e; break;
+        }
+    }
+    float max=r->route[0],sum=0;
+    for (unsigned k=0;k<QG_TOP;++k) {
+        sum+=(r->route[k]=expf(r->route[k]-max));
+        if (ids) ids[k]=r->experts[k];
+    }
+    for (unsigned k=0;k<QG_TOP;++k) r->route[k]/=sum;
+    r->shared=qx_sigmoid(scores[QG_EXPERTS]);
+}
+
+#if defined(__HEXAGON_ARCH__) && __HEXAGON_ARCH__ >= 81
+typedef struct {
+    token_row *rows;
+    const uint8_t *weights;
+    float *input;
+    int clear;
+} router_job;
+
+/* Four rows per HVX context. Reuse each activation from VTCM for all
+   257 dots and keep the scores on the worker stack for scalar top-k. */
+static void route_panel(void *arg,unsigned index,unsigned count) {
+    const router_job *job=arg;
+    enum { M=4,N=QG_EXPERTS+1 };
+    float scores[M][N];
+    for (unsigned first=index*M;first<QG_CHUNK;first+=count*M) {
+        float *input=job->input+first*QG_H;
+        for (unsigned i=0;i<M;++i) graph_copy(input+i*QG_H,job->rows[first+i].mixed,QG_H*sizeof(float));
+        float_dot_matmul_rows(30,N,QG_H,job->weights,input,M,scores[0],N);
+        for (unsigned i=0;i<M;++i) {
+            token_row *r=job->rows+first+i;
+            select_experts(r,scores[i],NULL);
+            if (job->clear) memset(r->result,0,sizeof(r->result));
+        }
+    }
+}
+#endif
+
 static __attribute__((noinline)) void route(qx_dsp_context *ctx,graph *g,const void *w,int bf16,uint32_t *ids) {
     if (g->batch) {
         g->batch->indexed=g->batch->prepared=g->batch->shared_ready=0;
@@ -1621,6 +1665,13 @@ static __attribute__((noinline)) void route(qx_dsp_context *ctx,graph *g,const v
 #endif
     }
 #if defined(__HEXAGON_ARCH__) && __HEXAGON_ARCH__ >= 81
+    /* The preceding projections are complete. Leave HMX's reserved tiles intact. */
+    if (bf16 && g->slab && g->count==QG_CHUNK && !ids && ctx && ctx->locked && ctx->vtcm &&
+        ctx->vtcm_bytes>=QX_GDN_HMX_WORKSPACE+QG_CHUNK*QG_H*sizeof(float)) {
+        router_job job={g->rows,w,(float *)(ctx->vtcm+QX_GDN_HMX_WORKSPACE),!active_residuals(g)};
+        qx_workers_run(ctx,route_panel,&job);
+        return;
+    }
     float input[QX_INT_MAX_ROWS][QG_H] __attribute__((aligned(128)));
     float tile[QX_INT_MAX_ROWS][QG_EXPERTS+1];
 #else
@@ -1628,7 +1679,6 @@ static __attribute__((noinline)) void route(qx_dsp_context *ctx,graph *g,const v
 #endif
     for (unsigned j=0; j<g->count; ++j) {
         token_row *r=g->rows+j;
-        for (unsigned k=0; k<QG_TOP; ++k) r->route[k]=-INFINITY;
 #if defined(__HEXAGON_ARCH__) && __HEXAGON_ARCH__ >= 81
         unsigned at=j%QX_INT_MAX_ROWS;
         if (!at) {
@@ -1639,27 +1689,11 @@ static __attribute__((noinline)) void route(qx_dsp_context *ctx,graph *g,const v
             else qx_float_batch_run(&job,0,1);
         }
         const float *scores=tile[at];
-#endif
-        for (unsigned e=0; e<QG_EXPERTS; ++e) {
-#if defined(__HEXAGON_ARCH__) && __HEXAGON_ARCH__ >= 81
-            float score=scores[e];
 #else
-            float score=route_dot(r->mixed,w,e,bf16);
+        float scores[QG_EXPERTS+1];
+        for (unsigned e=0;e<=QG_EXPERTS;++e) scores[e]=route_dot(r->mixed,w,e,bf16);
 #endif
-            if (score<=r->route[QG_TOP-1]) continue;
-            for (unsigned k=0; k<QG_TOP; ++k) if (score>r->route[k]) {
-                for (unsigned t=QG_TOP-1; t>k; --t) { r->route[t]=r->route[t-1]; r->experts[t]=r->experts[t-1]; }
-                r->route[k]=score; r->experts[k]=e; break;
-            }
-        }
-        float max=r->route[0],sum=0;
-        for (unsigned k=0; k<QG_TOP; ++k) { sum+=(r->route[k]=expf(r->route[k]-max)); if (ids) ids[j*QG_TOP+k]=r->experts[k]; }
-        for (unsigned k=0; k<QG_TOP; ++k) r->route[k]/=sum;
-#if defined(__HEXAGON_ARCH__) && __HEXAGON_ARCH__ >= 81
-        r->shared=qx_sigmoid(scores[QG_EXPERTS]);
-#else
-        r->shared=qx_sigmoid(route_dot(r->mixed,w,QG_EXPERTS,bf16));
-#endif
+        select_experts(r,scores,ids?ids+j*QG_TOP:NULL);
         /* Direct slab routing initializes the permanent accumulator at save. */
         if (!active_residuals(g)) memset(r->result,0,sizeof(r->result));
     }
