@@ -254,9 +254,24 @@ int compute_resource_hmx_lock2(unsigned id,compute_res_hmx_type_t type) { (void)
 int compute_resource_hmx_unlock2(unsigned id,compute_res_hmx_type_t type) { (void)type; assert(held==id); return 0; }
 int HAP_power_set(void *context,HAP_power_request_t *request) { (void)context; (void)request; return 0; }
 
+static unsigned test_workers,dispatches;
+static unsigned long long job_cycles,longest;
 void qx_workers_run(qx_dsp_context *ctx,qx_worker_job job,void *arg) {
     (void)ctx;
-    for (unsigned i=0;i<WORKERS;++i) job(arg,i,WORKERS);
+    if (!test_workers) {
+        for (unsigned i=0;i<WORKERS;++i) job(arg,i,WORKERS);
+        return;
+    }
+    for (unsigned i=test_workers;i;--i) {
+        uint64_t start=hexagon_sim_read_pcycles();
+        job(arg,i-1,test_workers);
+        uint64_t used=hexagon_sim_read_pcycles()-start;
+        if (!dispatches) {
+            job_cycles+=used;
+            if (used>longest) longest=used;
+        }
+    }
+    ++dispatches;
 }
 qx_compact_workers *qx_workers_for_matrix(qx_dsp_context *ctx,unsigned type,unsigned m,unsigned n,unsigned k) {
     (void)ctx; (void)type; (void)m; (void)n; (void)k; return NULL;
@@ -580,7 +595,69 @@ static void check_six_rows(void) {
     }
 }
 
+/* Through the real cache and tiled kernel. An uncached call converts
+   many independent 1024-value blocks. A cache hit runs only the dots. */
+static void check_activation(unsigned m,unsigned k,unsigned workers) {
+    enum { N=32 };
+    static uint16_t raw[INT_INPUTS*QX_INT_ROW_K+1];
+    static qx_int_row temp[INT_INPUTS] __attribute__((aligned(128)));
+    uint16_t *a=raw+1;
+    uint32_t state=m*k;
+    unsigned base=k==6144?12:11,type=qx_k_tile_type(base),stride=qx_dsp_row_bytes(type,k);
+    int_inputs(&state,k,a);
+    fill_rows(base,k,source,N,&state);
+    qx_k_tile_rows(base,N,k,tiled,source,1);
+    for (unsigned i=0;i<m;++i) assert(!qx_int_quantize_scalar(a+i*k,k,rows+i));
+    int_panels_matmul(type,N,k,tiled,rows,m,expected,N);
+    qx_row_cache cache={0};
+    qx_dsp_context ctx={.row_cache=&cache};
+    int rc=-1;
+    test_workers=workers;
+    for (unsigned pass=0;pass<3;++pass) {
+        dispatches=0;job_cycles=longest=0;
+        void *scratch=pass==2?temp:NULL;
+        assert(qx_dsp_int_matmul(&ctx,type,m,N,k,a,tiled,stride,actual,&rc,scratch) && !rc);
+        assert(!memcmp(actual,expected,4*m*N));
+        if (!pass) {
+            printf("input m=%u k=%u workers=%u jobs=%u first=%llu longest=%llu\n",
+                   m,k,workers,dispatches,job_cycles,longest);
+            fflush(stdout);
+        }
+        assert(dispatches==1+(pass!=1 && m*k>=4096));
+        if (pass==2) for (unsigned i=0;i<m;++i) {
+            assert(!memcmp(rows[i].q,temp[i].q,k) && !memcmp(rows[i].qp,temp[i].qp,k));
+            assert(!memcmp(rows[i].scale,temp[i].scale,(k/256)*sizeof(float)));
+            assert(!memcmp(rows[i].usum,temp[i].usum,(k/32)*8));
+            assert(!memcmp(rows[i].uhalf,temp[i].uhalf,(k/32)*8));
+            assert(!memcmp(rows[i].bias,temp[i].bias,(k/32)*8));
+        }
+    }
+    assert(cache.misses==1 && cache.hits==1);
+    for (unsigned i=0;i<3;++i) {
+        unsigned offset=i==0?0:i==1?m*k/2:m*k-1;
+        uint16_t saved=a[offset];
+        a[offset]=i==1?0x7e00:0xfc00;
+        memset(actual,0x5a,sizeof(actual));
+        assert(!qx_dsp_int_matmul(&ctx,type,m,N,k,a,tiled,stride,actual,&rc,NULL));
+        for (unsigned j=0;j<sizeof(actual);++j) assert(((unsigned char *)actual)[j]==0x5a);
+        a[offset]=saved;
+    }
+    assert(qx_dsp_int_matmul(&ctx,type,m,N,k,a,tiled,stride,actual,&rc,NULL) && !rc);
+    assert(!memcmp(actual,expected,4*m*N));
+    test_workers=0;
+    qx_row_cache_free(&cache);
+    assert(!qx_dsp_release(&ctx));
+}
+
 int main(void) {
+    check_activation(1,2048,8);
+    check_activation(1,8192,8);
+    check_activation(2,2304,3);
+    check_activation(3,4096,2);
+    check_activation(4,2048,1);
+    check_activation(5,512,8);
+    check_activation(6,6144,8);
+    puts("PASS parallel quantization, cache hits, refit and nonfinite rejection");
     check_v5();
     check_pick();
     check_head_run();
