@@ -44,7 +44,7 @@ static int slab_ple(graph *g,qg_slab_reply *reply) {
     return 0;
 }
 
-#ifdef QG_SLAB_GROUPS
+#ifdef QG_WIDE_PREFILL
 /* Before attention, run row-local instructions and advance PLE in token order. */
 static int slab_group_prefix(const graph *g) {
     unsigned attention=g->slab->layer%4==3?QG_QSA:QG_GDN;
@@ -121,7 +121,7 @@ static int slab_step(qx_dsp_context *ctx,graph *g,qg_slab_reply *reply) {
                 p.rows=s->count-s->cursor;
                 if (p.rows>QG_CHUNK) p.rows=QG_CHUNK;
                 rc=slab_panel(ctx,g,&p);
-#ifdef QG_SLAB_GROUPS
+#ifdef QG_WIDE_PREFILL
                 unsigned panels=(s->count-s->cursor)/(2*QG_CHUNK)*2;
                 if (panels>s->group_capacity) panels=s->group_capacity;
                 if (!rc && s->extra_rows && panels && slab_group_prefix(g)) {

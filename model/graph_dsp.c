@@ -43,7 +43,7 @@ static uint64_t graph_time_us(void) {
 /* The loopback can exercise the identical scheduler with reference dots
    and sequential GDN updates when the target HMX intrinsics are absent. */
 #if defined(QG_GDN_CHUNK) || (__HVX_LENGTH__ == 128 && __HEXAGON_ARCH__ >= 81)
-#define QG_SLAB_GROUPS 1
+#define QG_WIDE_PREFILL 1
 #endif
 
 /* These dimensions use stored GGUF order. GDN value head h shares Q/K head h % 16. */
@@ -592,7 +592,7 @@ static void matrix_output(qx_dsp_context *ctx,token_row *rows,const qg_request *
     QX_PROFILE_END(ctx,output_start,QX_DSP_PROJECTION_IO);
 }
 
-#ifdef QG_SLAB_GROUPS
+#ifdef QG_WIDE_PREFILL
 static int matrix_dense_group(qx_dsp_context *ctx,graph *g,const qg_request *p,const void *weights,
                               size_t bytes,unsigned type,unsigned dense_version) {
     prefill_slab *s=g->slab;
@@ -670,7 +670,7 @@ static int matrix(qx_dsp_context *ctx,graph *g,const qg_request *p,const void *w
             end+=m*(g->slab->group_panels-1);
         if (end/4<=512) return 0;
     }
-#ifdef QG_SLAB_GROUPS
+#ifdef QG_WIDE_PREFILL
     if ((dense_version || type==30 || qx_k_tile_base(type)) && !p->flag && m==QG_CHUNK && g->running==QG_SLAB_START &&
         (g->slab->phase==SLAB_PREFIX || g->slab->phase==SLAB_SUFFIX) && !g->slab->panel) {
         int rc=matrix_dense_group(ctx,g,p,weights,bytes,type,dense_version);
@@ -921,7 +921,7 @@ static void gdn_update(qx_dsp_context *ctx,delta_cache *cache,const float *w,uns
 
 #endif
 
-#ifdef QG_SLAB_GROUPS
+#ifdef QG_WIDE_PREFILL
 static int gdn_group(qx_dsp_context *ctx,graph *g,unsigned layer,const float *w) {
     if (prepare_cache(g,layer)) return -2;
     prefill_slab *s=g->slab;
@@ -1609,7 +1609,7 @@ static int command_impl(qx_dsp_context *ctx,void **state,uint32_t op,const void 
         if (op==QG_QSA && p.layer==40) return mtp_draft_attention(ctx,g,&p,w,bytes,no);
         if (no || p.layer<g->first || p.layer>g->last || g->indexed[p.layer]!=g->pos ||
             (op==QG_QSA && p.flag) || (op==QG_QSA)!=(p.layer%4==3) || bytes!=(op==QG_QSA ? 768u : (8192*4+32+32+128))*4u) return -1;
-#ifdef QG_SLAB_GROUPS
+#ifdef QG_WIDE_PREFILL
         if (op==QG_GDN && g->running==QG_SLAB_START && g->slab->phase==SLAB_PREFIX) {
             int rc=gdn_group(ctx,g,p.layer,w);
             if (!rc) g->indexed[p.layer]+=g->slab->group_panels*QG_CHUNK;

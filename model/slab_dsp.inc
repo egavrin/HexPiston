@@ -15,7 +15,7 @@ static int slab_open(graph *g,const qg_request *p,uint64_t *allocated) {
         s->bytes+=(uint64_t)n*sizeof(slab_row);
     }
     unsigned rows=s->count<QX_PREFILL_MAX_ROWS?s->count:QX_PREFILL_MAX_ROWS;
-#ifdef QG_SLAB_GROUPS
+#ifdef QG_WIDE_PREFILL
     /* Try the largest even number of complete panels first. A failed
        optional allocation preserves the smaller schedule. */
     for (unsigned n=rows/(2*QG_CHUNK)*2;n>=2;n-=2) {
