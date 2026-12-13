@@ -1677,7 +1677,7 @@ static void route_scores(qx_dsp_context *ctx,float *scores,const float *x,const 
 }
 #endif
 
-static void select_experts(token_row *r,const float *scores,uint32_t *ids) {
+static void rank_routes(token_row *r,const float *scores) {
     for (unsigned k=0;k<QG_TOP;++k) r->route[k]=-INFINITY;
     for (unsigned e=0;e<QG_EXPERTS;++e) {
         float score=scores[e];
@@ -1687,6 +1687,10 @@ static void select_experts(token_row *r,const float *scores,uint32_t *ids) {
             r->route[k]=score; r->experts[k]=e; break;
         }
     }
+}
+
+static void select_experts(token_row *r,const float *scores,uint32_t *ids) {
+    rank_routes(r,scores);
     float max=r->route[0],sum=0;
     for (unsigned k=0;k<QG_TOP;++k) {
         sum+=(r->route[k]=expf(r->route[k]-max));
@@ -1698,28 +1702,89 @@ static void select_experts(token_row *r,const float *scores,uint32_t *ids) {
 
 #if defined(__HEXAGON_ARCH__) && __HEXAGON_ARCH__ >= 81
 typedef struct {
-    token_row *rows;
-    const uint8_t *weights;
-    float *input;
-    int clear;
-} router_job;
+    graph *g;
+    const uint8_t *raw;
+    uint8_t *weight;
+    unsigned rows;
+    float max_norm2[QX_WORKER_MAX],bound;
+} router_block;
 
-/* Four rows per HVX context. Reuse each activation from VTCM for all
-   257 dots and keep the scores on the worker stack for scalar top-k. */
-static void route_panel(void *arg,unsigned index,unsigned count) {
-    const router_job *job=arg;
-    enum { M=4,N=QG_EXPERTS+1 };
-    float scores[M][N];
-    for (unsigned first=index*M;first<QG_CHUNK;first+=count*M) {
-        float *input=job->input+first*QG_H;
-        for (unsigned i=0;i<M;++i) graph_copy(input+i*QG_H,job->rows[first+i].mixed,QG_H*sizeof(float));
-        float_dot_matmul_rows(30,N,QG_H,job->weights,input,M,scores[0],N);
-        for (unsigned i=0;i<M;++i) {
-            token_row *r=job->rows+first+i;
-            select_experts(r,scores[i],NULL);
-            if (job->clear) memset(r->result,0,sizeof(r->result));
+/* Cache the BF16 rows for exact rescoring. Accumulate their squared
+   norms while loading them, so the screening bound follows the model. */
+static void copy_router(void *arg,unsigned index,unsigned workers) {
+    router_block *j=arg;
+    float peak=0;
+    for (unsigned e=index;e<=QG_EXPERTS;e+=workers) {
+        size_t off=e*(2*QG_H);
+        const HVX_UVector *src=(const void *)(j->raw+off);
+        HVX_Vector *dst=(void *)(j->weight+off);
+        HVX_Vector total=Q6_V_vzero();
+        for (unsigned i=0;i<QG_H/64;++i) {
+            HVX_Vector v=src[i];
+            dst[i]=v;
+            HVX_VectorPair p=Q6_W_vshuff_VVR(v,Q6_V_vzero(),-2);
+            total=Q6_Vsf_vadd_VsfVsf(total,Q6_Vsf_vmpy_VsfVsf(Q6_V_lo_W(p),Q6_V_lo_W(p)));
+            total=Q6_Vsf_vadd_VsfVsf(total,Q6_Vsf_vmpy_VsfVsf(Q6_V_hi_W(p),Q6_V_hi_W(p)));
+        }
+        float norm=hyper_total(total);
+        if (!(norm<=0x1p24f)) peak=INFINITY;
+        if (peak<norm) peak=norm;
+    }
+    j->max_norm2[index]=peak;
+}
+
+static void refine_router(void *arg,unsigned index,unsigned workers) {
+    router_block *j=arg;
+    float *input=(void *)(j->weight+QG_ROUTER_VALUES*2+index*QG_H*sizeof(float));
+    for (unsigned row=index;row<j->rows;row+=workers) {
+        token_row *r=slab_group_rows(j->g,row/QG_CHUNK)+row%QG_CHUNK;
+        graph_copy(input,r->mixed,QG_H*sizeof(float));
+        float norm=sqrtf(hyper_squares(input,QG_H));
+        /* Allow 1/512 of ||x||*max||w|| per score for FP16 operands,
+           FP32 accumulation and FP16 output. Double it for a pair.
+           1.5/256 covers sqrt(2048)*2^-14 twice if subnormals flush.
+           At large magnitudes bypass the screen to avoid FP16 overflow. */
+        float gap=(norm+1.5f)*j->bound+0x1p-13f;
+        float scores[QG_EXPERTS+1] __attribute__((aligned(128)));
+        graph_copy(scores,r->core,QG_EXPERTS*sizeof(float));
+        rank_routes(r,scores);
+        float limit=norm<4096 && gap<128?r->route[QG_TOP-1]-gap:-INFINITY;
+        for (unsigned e=0;e<QG_EXPERTS;++e) {
+            if (scores[e]<limit) { scores[e]=-INFINITY; continue; }
+            qx_float_dots(30,1,QG_H,j->weight+2*e*QG_H,input,1,scores+e,1);
+        }
+        qx_float_dots(30,1,QG_H,j->weight+2*QG_EXPERTS*QG_H,input,1,scores+QG_EXPERTS,1);
+        select_experts(r,scores,NULL);
+        if (!active_residuals(j->g)) memset(r->result,0,sizeof(r->result));
+    }
+}
+
+/* The attention cores are dead after the output projection. Use them
+   for approximate logits only. The final ranking, ties, softmax and
+   shared gate use the same FP32 dots as the single-panel path. */
+static int route_group(qx_dsp_context *ctx,graph *g,const uint8_t *w) {
+    prefill_slab *s=g->slab;
+    if (!s || s->phase!=SLAB_ROUTING || s->panel || g->pc!=s->route_pc || !ctx) return 0;
+    unsigned count=s->group_panels*QG_CHUNK;
+    const float *input[QX_GRAPH_MAX_ROWS];
+    float *output[QX_GRAPH_MAX_ROWS];
+    for (unsigned p=0;p<s->group_panels;++p) {
+        token_row *r=slab_group_rows(g,p);
+        for (unsigned i=0;i<QG_CHUNK;++i) {
+            input[p*QG_CHUNK+i]=r[i].mixed;
+            output[p*QG_CHUNK+i]=r[i].core;
         }
     }
+    if (qx_dsp_tiled_rows(ctx,30,count,QG_EXPERTS,QG_H,input,w,output,0)!=1) return 0;
+    size_t bytes=QX_GDN_HMX_WORKSPACE+2*QG_ROUTER_VALUES+QX_WORKER_MAX*QG_H*sizeof(float);
+    if (ctx->vtcm_bytes<bytes) return 0;
+    router_block j={.g=g,.raw=w,.weight=ctx->vtcm+QX_GDN_HMX_WORKSPACE,.rows=count};
+    qx_workers_run(ctx,copy_router,&j);
+    float peak=0;
+    for (unsigned h=0;h<QX_WORKER_MAX;++h) peak=fmaxf(peak,j.max_norm2[h]);
+    j.bound=(sqrtf(peak)+1.5f)*(1.0f/256);
+    qx_workers_run(ctx,refine_router,&j);
+    return 1;
 }
 #endif
 
@@ -1731,11 +1796,8 @@ static __attribute__((noinline)) void route(qx_dsp_context *ctx,graph *g,const v
 #endif
     }
 #if defined(__HEXAGON_ARCH__) && __HEXAGON_ARCH__ >= 81
-    /* The preceding projections are complete. Leave HMX's reserved tiles intact. */
-    if (bf16 && g->slab && g->count==QG_CHUNK && !ids && ctx && ctx->locked && ctx->vtcm &&
-        ctx->vtcm_bytes>=QX_GDN_HMX_WORKSPACE+QG_CHUNK*QG_H*sizeof(float)) {
-        router_job job={g->rows,w,(float *)(ctx->vtcm+QX_GDN_HMX_WORKSPACE),!active_residuals(g)};
-        qx_workers_run(ctx,route_panel,&job);
+    if (bf16 && !ids && g->count==QG_CHUNK && route_group(ctx,g,w)) {
+        g->slab->group_done=1;
         return;
     }
     float input[QX_INT_MAX_ROWS][QG_H] __attribute__((aligned(128)));

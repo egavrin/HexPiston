@@ -149,6 +149,7 @@ static void check_router(qx_dsp_context *ctx,unsigned grant) {
     static slab_row pages[M];
     static routed_batch batch;
     unsigned saved=ctx->vtcm_bytes;
+    uint32_t saved_seed=seed;
     ctx->vtcm_bytes=grant;
     worker_count=8;
     qg_instruction router={.op=QG_COMPACT_PARAM,.p={.src=QG_ROUTER,.start=77}};
@@ -185,6 +186,7 @@ static void check_router(qx_dsp_context *ctx,unsigned grant) {
     }
     assert(ctx->tiles-tiles==(grant==saved?2*(QG_EXPERTS/32)*(QG_H/32):0));
     ctx->vtcm_bytes=saved;
+    seed=saved_seed;
     printf("PASS router rows=%u grant=%u full FP32 decision and scales\n",M,grant);
     fflush(stdout);
 }

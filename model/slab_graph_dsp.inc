@@ -141,10 +141,9 @@ static int slab_step(qx_dsp_context *ctx,graph *g,qg_slab_reply *reply) {
             if (!rc) {
                 ++s->panels;
                 if (s->phase==SLAB_ROUTING && ++s->panel<s->group_panels) {
-                    /* Route one panel at a time under the original plan. */
                     slab_position(g,s->cursor);
-                    s->stage=SLAB_PANEL_ACTIVE;
-                    g->pc=s->route_pc;
+                    if (s->group_done) s->stage=SLAB_ROUTED;
+                    else { s->stage=SLAB_PANEL_ACTIVE; g->pc=s->route_pc; }
                 } else {
                     s->phase=SLAB_SINGLE; s->panel=0;
                     if (s->cursor<s->count) g->pc=s->layer_pc;
