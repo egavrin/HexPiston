@@ -75,8 +75,27 @@ static void chain(qx_dsp_context *ctx,unsigned m,unsigned workers) {
     }
 }
 
+static void check_rows(void) {
+    memset(&g,0,sizeof(g));g.limit=QG_CONTEXT;g.last=39;
+    assert(!prepare_rows(&g,2));
+    g.rows[1].down[259]=71.0f;
+    g.rows[0].core[4095]=-13.0f;
+    assert(!prepare_rows(&g,QG_CHUNK));
+    assert(g.rows[1].down[259]==71.0f && g.rows[0].core[4095]==-13.0f);
+    uint64_t bytes=0;
+    qg_request p={.rows=2*QG_CHUNK+1};
+    assert(!slab_open(&g,&p,&bytes) && g.slab->extra_rows && g.slab->group_capacity==2);
+    for (unsigned i=0;i<2*QG_CHUNK;++i) {
+        token_row *r=i<QG_CHUNK?g.rows+i:g.slab->extra_rows+(i-QG_CHUNK);
+        for (unsigned j=0;j<REGISTER_COUNT;++j) assert(!((uintptr_t)reg(r,j)&127));
+    }
+    free_slab(g.slab);free(g.rows);
+    puts("PASS vector-aligned registers across allocation growth and disjoint panels");
+}
+
 int main(void) {
     sim_enable_hmx();
+    check_rows();
     qx_dsp_context ctx={0};
     int enabled=0;
     assert(!qx_dsp_dense64_workspace(&ctx,QG_H,&enabled) && enabled);
