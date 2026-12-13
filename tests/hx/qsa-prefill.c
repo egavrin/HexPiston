@@ -15,6 +15,7 @@
 
 enum { CONTEXT=4096, ROWS=32, HEADS=16, DIM=256, Q=HEADS*2*DIM, O=HEADS*DIM };
 static const struct { unsigned count,total,workers,sparse,uniform; } cases[]={
+    {1,1,8,0,0}, {2,33,4,0,0}, {3,257,8,1,0},
     {4,4,0,0,0}, {5,7,8,0,1}, {7,32,4,0,0}, {8,33,8,1,0},
     {31,255,4,1,0}, {32,256,8,0,0}, {9,257,8,1,1},
     {4,2048,4,0,0}, {13,2051,8,1,0}, {32,4096,8,1,0}
@@ -108,7 +109,7 @@ int main(void) {
         ctx.vtcm_bytes=8192;
         assert(!qx_dsp_qsa_prefill(&ctx,kv,rows,count));
         ctx.vtcm_bytes=grant;
-        assert(!qx_dsp_qsa_prefill(&ctx,kv,rows,3));
+        assert(!qx_dsp_qsa_prefill(&ctx,kv,rows,0));
         assert(!qx_dsp_qsa_prefill(&ctx,kv,rows,33));
         uint64_t before=ctx.tiles;
         hexagon_sim_clear_timer();
