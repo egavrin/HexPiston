@@ -290,6 +290,24 @@
       "draft_routed_requests": 29957,
       "draft_decode_record_reads": 31378,
       "target_decode_record_reads": 27970
+    },
+    {
+      "revision": "9c2213c0a86811193c24a89a957e210136c9965a",
+      "draft": "Qwen4-35B-A3B-DFlash2-Q4_K-v2.qxdf",
+      "binary_sha256": {
+        "short": "0dcd649acab8122c84fa1898e5f3630dba394b4d2f4a2b72dd940ad25a941a5b",
+        "long": "0dcd649acab8122c84fa1898e5f3630dba394b4d2f4a2b72dd940ad25a941a5b"
+      },
+      "matched_cases": 19,
+      "matched_predictions": 1139,
+      "matched_output_bytes": true,
+      "draft_rounds": 495,
+      "anchor_only": 126,
+      "accepted": 619,
+      "verified_rows": 1357,
+      "draft_routed_requests": 30517,
+      "draft_decode_record_reads": 31378,
+      "target_decode_record_reads": 27970
     }
   ]
 }

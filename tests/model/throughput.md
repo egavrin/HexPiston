@@ -4,6 +4,45 @@ The goals are 30 committed decode tokens/s and 500 prompt tokens/s. **Both remai
 
 ## OPPO Find N6 measurements
 
+The [phone records](results/oppo-v81.json) contain all 49 measured cases listed here. In the latest session `case` identifies the run, `matches_case` names its reference and `emitted_per_round` counts committed tokens per speculative round. A final single-token tail is recorded separately.
+
+### Final device build `5594f3a`
+
+The third OPPO session ran the matched Android client and v81 library at `5594f3a`. The table shows prompt and committed decode tokens/s. Time to the last prediction starts on entry to `generate`, including model and tokenizer setup. The 33-prediction pairs ran in both orders. Other rows ran once. Cache size was 2,040 MiB except for the counting control at 2,880 MiB. The battery varied from 32.9 to 44.1 °C. Android reported thermal status 0 at every snapshot. File cache and temperature varied across runs.
+
+| Input | Predictions | Order | Target prefill | Q4_K prefill | Target decode | Q4_K decode | Decode ratio | Time to last, target / Q4_K |
+|---:|---:|---|---:|---:|---:|---:|---:|---:|
+| 77 | 33 | target first | 14.21 | 25.78 | 8.47 | 8.08 | 0.95× | 9.91 / 7.76 s |
+| 77 | 33 | draft first | 21.03 | 21.82 | 8.04 | 8.17 | 1.02× | 8.30 / 8.56 s |
+| 1,224 | 33 | target first | 130.50 | 127.35 | 7.99 | 11.09 | 1.39× | 13.84 / 13.33 s |
+| 1,224 | 33 | draft first | 123.42 | 119.95 | 7.63 | 10.55 | 1.38× | 14.78 / 14.38 s |
+| 3,340 | 33 | target first | 158.22 | 154.70 | 7.33 | 8.32 | 1.14× | 26.03 / 26.43 s |
+| 3,340 | 33 | draft first | 152.03 | 153.40 | 6.88 | 8.29 | 1.20× | 27.45 / 26.77 s |
+| 77 | 129 | target first | 19.46 | 17.87 | 6.17 | 7.72 | 1.25× | 25.57 / 22.38 s |
+| 1,224 | 129 | target first | 119.61 | 122.18 | 7.23 | 12.52 | 1.73× | 28.65 / 21.33 s |
+| 3,340 | 129 | target first | 142.78 | 145.01 | 6.63 | 8.51 | 1.28× | 43.63 / 39.53 s |
+| 30 counting | 65 | target first | 11.02 | 14.04 | 9.23 | 16.72 | 1.81× | 10.33 / 7.07 s |
+
+All 13 new draft runs matched the same-build target on all 749 predictions and exact output bytes. The 33-prediction targets also matched `aa197c7` for all three prompts, including the 3,340-token case. The divergence from the earlier `cfa49da` build at that length persisted after the CPU fix. The 77-token target still differed from master at prediction 9. On 3,340 tokens the final output began with a benchmark heading despite the request for a summary. No master measurements exist for the two longer inputs.
+
+With 1,224 input tokens and 33 predictions, the adaptive Q4_K runs gave 11.09 and 10.55 decode tok/s. Forcing the full Q4_K block with `--fixed-draft` gave 7.54 tok/s. Using the Q8_0 draft gave 10.10 tok/s. Target alone at 2,880 MiB gave 7.86 tok/s. Adaptive Q4_K at 2,880 MiB gave 11.11 tok/s. These one-off comparisons used the same prompt and produced the same IDs and bytes.
+
+### Why DFlash2 has not reached 2–3× here
+
+For 1,224 input tokens and 128 decode steps the target alone took 17.703 s, or 138.31 ms/token. DFlash2 took 10.224 s. It committed 128 tokens in 30 rounds, accepting 98 of 102 proposals. The average round emitted 4.27 tokens and took 340.79 ms. Verification accounted for 327.91 ms/round and the draft for 12.25 ms/round. The resulting speedup was 1.73×. Keeping the same outputs per round, 2× requires 295.06 ms/round, 3× requires 196.70 ms/round and 30 tok/s requires 142.22 ms/round. Even eliminating the draft cost alone would miss 2× on this trace.
+
+The [RadixArk model card](https://huggingface.co/RadixArk/Qwen4-35B-A3B-Dflash2/blob/162f0a55c9d0649a91eaf7d4514df15f6c5c95c8/README.md) reports 4.664 tokens per greedy step across six tasks on GB300, with eight verification positions. HexPiston uses at most six. [FastFlowLM on XDNA2](https://fastflowlm.com/docs/benchmarks/qwen4_results/) reports 2.70× on five prompts, about 1.93× across 27, and about 127 ms for its eight-position step. [TensorFold on DGX Spark](https://joshuawarren.com/blog/qwen4-35b-day0-multi-hardware-benchmarks/) reports 86.59 versus 34.03 tok/s on code. The costs of a batched target pass differ by backend and workload.
+
+### Latest profile and priorities
+
+On 3,340 tokens, uninstrumented prefill took 21.11 and 21.97 s against a 6.68 s budget. Both instrumented runs reproduced the plain outputs on their respective prompts. The 3,340-token profile recorded 21.694 s total, 19.588 s of DSP service and 2.106 s outside it. Holding the latter fixed leaves 4.574 s for DSP service. The 1,224-token profile measured 7.287 s of DSP service, down from 8.44 s on `aa197c7`.
+
+1. **Expert execution and batched verification.** The long prefill profile spent 7.873 s in expert work, exceeding the whole prompt budget. During the 128-token decode, experts accounted for 4.736 s and dense work for 1.836 s. Reducing verifier time per committed row is the first priority. Test the full vocabulary decision and exact state rollback after each change.
+2. **Dense and recurrent work.** The long profile spent 4.141 s in dense projections, 3.761 s in Gated DeltaNet and 1.575 s in sparse attention. Worker waits of 4.251 s overlap these inclusive counters. Of 3.291 s of reader time, 2.963 s overlapped graph calls. DMA wait was 0.050 s.
+3. **Quantization and draft policy.** Compare the same target and output count first. Test any new target quantization with its own reference and evaluate answer quality separately. Select a draft policy on a mix of natural and structured requests. Exact replay alone does not establish answer quality.
+
+### Earlier OPPO sessions through `aa197c7`
+
 These are individual runs on a CPH2765 (SM8850, Hexagon v81) using the existing v5 target pack and the optional Q4_K draft. The [run records](results/oppo-v81.json) include commit IDs, binary digests, prompt digests, elapsed microseconds, token IDs, output digests and thermal snapshots. For the target pack the phone check covers the size and the first 120 bytes. The [complete local rebuild](../../README.md#export-the-device-weights) has a separate full-file digest. Android reported thermal status 0 before and after these runs. No page-cache flush was performed.
 
 | Revision | Prompt tokens | Predictions | Expert cache MiB | Mode | Prefill tok/s | Decode tok/s |
@@ -34,7 +73,7 @@ These are individual runs on a CPH2765 (SM8850, Hexagon v81) using the existing 
 
 Each draft run matched the target of the same build on all predicted IDs and output bytes. DFlash2 lost time on the short prompt. The counting input is unusually predictable and used a larger cache. Reproduce its exact text with `printf '%s' '1, 2, 3, 4, 5, 6, 7, 8, 9, 10,'`. The other inputs come from `throughput-prompts.py`. Only the 77-token case has a measured on-device baseline. On this input master and `cfa49da` diverged at prediction 9 (IDs 539 and 383 respectively) and output byte 45, counting from one. Changes to the target arithmetic require separate quality evaluation. These numbers apply only to the listed revisions.
 
-The second phone session (`aa197c7`) matched the earlier target (`cfa49da`) on all 33 predictions and output bytes for 77 and 1,224 tokens. On 3,340 tokens the first prediction changed from 198 to 271. Both speculative runs matched their own target. The 2,048-row split in routed experts affects the last few activation rows and therefore can change later routing. On the CPU the intermediate build `baaf477` changed 32 of 33 predictions at this length. Preserving the integer tails at `1183fc4` restored all 33 CPU predictions. The cause of the phone difference still needs testing with this fix. The instrumented 3,340-token run reproduced all 33 plain target predictions and bytes.
+The second phone session (`aa197c7`) matched the earlier target (`cfa49da`) on all 33 predictions and output bytes for 77 and 1,224 tokens. On 3,340 tokens the first prediction changed from 198 to 271. Both speculative runs matched their own target. The 2,048-row split in routed experts affects the last few activation rows and therefore can change later routing. On the CPU the intermediate build `baaf477` changed 32 of 33 predictions at this length. Preserving the integer tails at `1183fc4` restored all 33 CPU predictions. The later phone build `5594f3a` still produced 271. The cause of the phone difference remains open. The instrumented 3,340-token run reproduced all 33 plain target predictions and bytes.
 
 ### Time to the first and last predictions
 
@@ -50,7 +89,7 @@ On 1,224 tokens the draft saved 0.864 s over the 32 decode steps but the first p
 
 The long inputs combine field notes and excerpts from a fixed README. They exercise routing and context size. They are weak tests of instruction following. For example, the 3,340-token prompt asked for a summary. The `aa197c7` output started with a benchmark heading, and `cfa49da` continued the field notes. Exact speculative replay can reproduce either behavior.
 
-## Architecture and latency budget
+## Implementation and earlier latency budget at `aa197c7`
 
 The 3,340-token budget is 6.68 s. `aa197c7` took 24.05 s for an ordinary target run. The separate instrumented run took 24.41 s, with 22.32 s of DSP service. Reader wall time was 3.24 s, of which 3.03 s overlapped graph calls. The table uses inclusive durations within the DSP. Do not add them to the worker wait time or to the I/O counters.
 
@@ -71,11 +110,11 @@ The most predictable control accepted all draft proposals. At the same 14,299,08
 
 The [host reader](../../model/routed_host.inc) and [DSP interpreter](../../model/routed_dsp.inc) use the same 96-byte reply. For verification and replay, the first wait can require just two records and list up to 36 exact later IDs. A full primary group can carry eight required keys and 36 optional IDs. The host pins a contiguous ready prefix, reads later misses in parallel, and stops at the first gap. While a cold read runs, the DSP may compute the independent shared contribution. It is added only after the last routed expert. Rebuild and deploy the host and DSP together because the suffix length and flag location are private to this revision.
 
-Across nine speculative phone runs, the traces contain 182 draft rounds. In 25 full rounds the target accepted all five proposals and emitted six tokens. These intervals took 323–446 ms (median 373 ms). Sustaining 30 tokens/s at this width requires **200 ms per six tokens** on average, even with perfect acceptance. Twenty of the 25 intervals came from the counting control.
+Across the nine earlier speculative phone runs, the traces contain 182 draft rounds. In 25 full rounds the target accepted all five proposals and emitted six tokens. These intervals took 323–446 ms (median 373 ms). Sustaining 30 tokens/s at this width requires **200 ms per six tokens** on average, even with perfect acceptance. Twenty of the 25 intervals came from the counting control.
 
 To reproduce the intervals, use `elapsed_us[i + 6] - elapsed_us[i]` from each [speculative run](results/oppo-v81.json). The index `i` points to the prediction immediately before a full round. The `dflash_round` logs with `emitted=6` give indices 18 and 26 on `cfa49da` at 1,224 tokens, 48 and 79 on `0b7e9cc` at 77 tokens, and 25 on `aa197c7` at 1,224 tokens. Both counting runs have indices 0 through 54 in steps of six.
 
-### What has to improve together
+### Earlier stage budgets at `aa197c7`
 
 Use the [phone records](results/oppo-v81.json) from `aa197c7` at 2,040 MiB for the following calculation. The last two columns assume that all time outside the named region stays fixed. They are budgets for a new measurement. They do not predict a speedup.
 
@@ -87,12 +126,6 @@ Use the [phone records](results/oppo-v81.json) from `aa197c7` at 2,040 MiB for t
 | Q4_K decode after 3,340 tokens, verification | 126.94 ms/t | 113.98 ms/t | 12.97 ms/t | 20.37 ms/t | 5.60× |
 
 Subtract the timed region from elapsed time, then subtract that difference from the end-to-end budget. Use `3,340 / 500` seconds for prefill and `1,000 / 30` milliseconds per additional prediction for decode. Divide `decode_counters.verify_us` by 32,000 to obtain ms/t. It includes anchor-only rounds. The time outside it includes the draft, commit, final single-token step and other overhead. On 1,224 tokens the target accepted 19 of 20 proposals across 12 rounds, including three anchor-only rounds. Perfect acceptance of the same proposals could add only one token.
-
-Review the next paired phone profile in this order.
-
-1. **Expert execution and verification.** On the long prompt the ordinary target must save 17.37 s. Even eliminating 8.66 s of expert work would leave over 15 s. Compare the number of records per committed token, time spent on the slowest worker and time blocked on cold records. Separate the cost of verification from its acceptance rate. Check the 77-token cold read separately.
-2. **Projection and recurrent pipelines.** The profiled prefill waited 4.556 s for workers and 0.061 s for DMA. A worker wait can contain useful computation. Compare both the number of dispatches and wall time as HMX consumes prepared tiles and HVX works on the next ones. Retest small grants, integer tails, live residual consumers, convolution history and partial commits.
-3. **Weights and draft policy.** Use the same prompt bytes, cache budget, prediction count and temperature controls. Report repeats and the first divergent ID. A different target quantization needs a new target-only reference and a quality evaluation. Verify every committed prediction against the full target vocabulary and include rejected work, replay and commit in elapsed time.
 
 ### What the other implementations measure
 
@@ -156,7 +189,7 @@ python3 tests/model/loopback/run.py "${common[@]}" --count 33 --out /tmp/qx-long
 python3 tests/model/loopback/check-v5.py /tmp/qx-short /tmp/qx-long
 ```
 
-Both draft formats on `3972dfb` and Q4_K on `fe016e9`, `4a5f0af` and `24574d5` reproduced the CPU master on all 1,139 predictions and output bytes for all 19 prompts. The checker compares both modes to the frozen baseline so the same error in both modes cannot pass. The recorded reader counts can vary with the scheduling of background reads.
+Both draft formats on `3972dfb` and Q4_K on `fe016e9`, `4a5f0af`, `24574d5` and `9c2213c` reproduced the CPU master on all 1,139 predictions and output bytes for all 19 prompts. The CPU binaries built at `9c2213c` and `5594f3a` were byte-identical. The v81-specific changes were checked on the simulator and phone. The checker compares both modes to the frozen baseline so the same error in both modes cannot pass. The recorded reader counts can vary with the scheduling of background reads.
 
 Increasing the advertised suffix from 24 to 36 IDs let the DSP name more future records at the first cold wait. On the 19 prompts at 4,480 MiB, routed requests changed from 29,937 to 29,957 and logical reads from 31,390 to 31,378 (`4a5f0af` → `24574d5`). At this budget these totals show no material reduction. Measure waiting time and overlap separately on the 2,040 MiB phone configuration.
 
@@ -257,7 +290,7 @@ The `bash tests/hx/gdn-verify.sh` case starts at position 4,090 with nonzero sta
 
 The final column uses aligned live and shadow matrices and starts the next key reduction while updating the current row. A full acceptance avoids the partial commit cost on every path. The standalone worker fixture runs worker partitions sequentially.
 
-### Changes since the last phone run
+### Simulator coverage through the final device build
 
 The callback fixture executes workers serially, postpones their writes until the join and copies each simulated DMA record only at completion. Use the same simulator, compiler options and measurement region for comparisons. These measurements exclude host scheduling and file reads.
 
