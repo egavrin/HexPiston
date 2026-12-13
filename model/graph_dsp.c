@@ -48,8 +48,15 @@ static uint64_t graph_time_us(void) {
 
 /* These dimensions use stored GGUF order. GDN value head h shares Q/K head h % 16. */
 typedef struct {
-    float hyper[QG_X], norm[QG_X], down[260], up[QG_X], mixed[QG_H];
+#ifdef __hexagon__
+    _Alignas(128)
+#endif
+    float hyper[QG_X];
+    float norm[QG_X], up[QG_X], mixed[QG_H];
     float qkv[12288], ba[64], key[512], value[2048], iq[512], ik[128], core[4096], result[QG_H];
+    /* Only this projection has a partial vector. Keep its four injection
+       channels from displacing every following activation by 16 bytes. */
+    float down[260];
     uint32_t token, experts[QG_TOP];
     float route[QG_TOP], shared;
 } token_row;
@@ -527,8 +534,17 @@ static int staged_upload(qx_dsp_context *ctx,graph *g,unsigned slot,const uint8_
 
 static int prepare_rows(graph *g,unsigned count) {
     if (count<=g->row_capacity) return 0;
+#ifdef __hexagon__
+    token_row *rows=memalign(_Alignof(token_row),count*sizeof(*rows));
+    if (!rows) return -2;
+    if (g->rows) {
+        memcpy(rows,g->rows,g->row_capacity*sizeof(*rows));
+        free(g->rows);
+    }
+#else
     token_row *rows=realloc(g->rows,count*sizeof(*rows));
     if (!rows) return -2;
+#endif
     g->rows=rows; g->row_capacity=count;
     return 0;
 }

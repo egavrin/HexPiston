@@ -145,6 +145,11 @@ static void gather_prefill_rows(void *arg,unsigned index,unsigned workers) {
         HVX_Vector *dst=job->tiles+offset;
         const float *even=r<job->m?job->input[r]:NULL;
         const float *odd=r+1<job->m?job->input[r+1]:NULL;
+        if (odd && !(((uintptr_t)even|(uintptr_t)odd)&127)) {
+            for (unsigned d=0;d<job->k;d+=WIDTH)
+                dst[d/2]=Q6_Vhf_vcvt_VsfVsf(*(const HVX_Vector *)(even+d),*(const HVX_Vector *)(odd+d));
+            continue;
+        }
         for (unsigned d=0;d<job->k;d+=WIDTH) {
             HVX_Vector a=even?qx_hvx_load(even+d):Q6_V_vzero();
             HVX_Vector b=odd?qx_hvx_load(odd+d):Q6_V_vzero();
@@ -301,6 +306,14 @@ static void finish_prefill_rows(void *arg,unsigned index,unsigned workers) {
         }
         float *even=(o->rows?o->rows[r]:o->out+r*o->n)+o->col;
         float *odd=r+1<o->m?(o->rows?o->rows[r+1]+o->col:even+o->n):NULL;
+        if (odd && !(((uintptr_t)even|(uintptr_t)odd)&127)) {
+            for (unsigned j=0;j<o->columns;++j) {
+                HVX_VectorPair y=Q6_Wsf_vcvt_Vhf(o->tiles[j*o->pitch+i]);
+                ((HVX_Vector *)even)[j]=Q6_V_lo_W(y);
+                ((HVX_Vector *)odd)[j]=Q6_V_hi_W(y);
+            }
+            continue;
+        }
         for (unsigned j=0;j<o->columns;++j) {
             HVX_VectorPair y=Q6_Wsf_vcvt_Vhf(o->tiles[j*o->pitch+i]);
             qx_hvx_store(even+j*WIDTH,Q6_V_lo_W(y));
