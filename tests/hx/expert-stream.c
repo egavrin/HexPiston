@@ -101,28 +101,31 @@ static void check(unsigned m,unsigned grant,unsigned gap) {
     else assert(sim_transfers>n && !sim_overlap);
     assert(!qx_dsp_release(&ctx));
 }
-/* A union larger than either VTCM bank. Three experts share some
+/* A union larger than the VTCM ring. Three experts share some
    rows, while others are selected by just one of the six tokens. */
-static void check_union(unsigned fail_after) {
-    enum { M=6, RECORDS=13 };
+static void check_union(unsigned records,unsigned fail_after) {
+    enum { M=6 };
+    assert(records>=QG_TOP && records<=13);
     available=VTCM_BYTES;
     qx_dsp_context ctx={0};
     setup(M,0);
     for (unsigned j=0;j<M;++j)
+        for (unsigned i=0;i<QG_H;++i) rows[j].result[i]=(float)(1+j+i%7)*-0.03125f;
+    for (unsigned j=0;j<M;++j)
         for (unsigned k=0;k<QG_TOP;++k)
-            rows[j].experts[k]=(3*j+5*k)%RECORDS;
-    for (unsigned e=0;e<RECORDS;++e)
+            rows[j].experts[k]=(3*j+5*k)%records;
+    for (unsigned e=0;e<records;++e)
         assert(!expert(&ctx,&g,e,weights[e%N],types,0,BYTES));
     for (unsigned j=0;j<M;++j) {
         memcpy(expected[j],rows[j].result,sizeof(expected[j]));
-        memset(rows[j].result,0,sizeof(rows[j].result));
+        for (unsigned i=0;i<QG_H;++i) rows[j].result[i]=(float)(1+j+i%7)*-0.03125f;
     }
     assert(!qx_dsp_release(&ctx));
     memset(&batch,0,sizeof(batch));batch.gate_rows=gate;
     memset(gate,0xaf,sizeof(gate));
-    batch.stage_remaining=RECORDS;
-    for (unsigned i=0;i<RECORDS;++i) {
-        routed_stage_record *r=batch.stage+RECORDS-1-i;
+    batch.stage_remaining=records;
+    for (unsigned i=0;i<records;++i) {
+        routed_stage_record *r=batch.stage+records-1-i;
         r->spec.key=qg_expert_key(LAYER,i);
         memcpy(r->spec.type,types,sizeof(types));
         r->source=SIM_EXPERT_VA+(uint64_t)(i%N)*BYTES;
@@ -132,19 +135,26 @@ static void check_union(unsigned fail_after) {
     int enabled=0;
     assert(!qx_dsp_gdn_workspace(&ctx,&enabled) && enabled && ctx.vtcm_bytes==VTCM_BYTES);
     sim_transfers=sim_read=sim_overlap=sim_worker_runs=0;
+    sim_async_jobs=0;
     sim_fail_after=fail_after;sim_start_fail=fail_after!=0;
-    int rc=consume_stage_expert(&ctx,&g,batch.stage+RECORDS-1,0);
+    int rc=consume_stage_expert(&ctx,&g,batch.stage+records-1,0);
     if (fail_after) {
         assert(rc && sim_transfers==fail_after && !sim_pending && !bulk.active);
+        for (unsigned j=0;j<M;++j)
+            for (unsigned i=0;i<QG_H;++i)
+                assert(rows[j].result[i]==(float)(1+j+i%7)*-0.03125f);
         sim_fail_after=sim_start_fail=0;
     } else {
-        assert(!rc && !batch.stage_remaining && g.resident_experts==RECORDS);
-        assert(g.expert_cursor==RECORDS-1 && sim_transfers==RECORDS);
-        assert(sim_read==RECORDS*BYTES && counts[2]==RECORDS*3072 && !counts[3]);
-        assert(sim_worker_runs<=16 && sim_overlap>=9);
+        assert(!rc && !batch.stage_remaining && g.resident_experts==records);
+        assert(g.expert_cursor==records-1 && sim_transfers==records);
+        assert(sim_read==records*BYTES && counts[2]==records*3072 && !counts[3]);
+        assert(sim_worker_runs<=records+3 && sim_overlap>=records-1);
+        /* A complete DMA record overlaps each of the matrix steps.
+           The short middle transformation is independent of that step. */
+        assert(!worker_count || sim_async_jobs==records+2);
         for (unsigned j=0;j<M;++j) assert(!memcmp(rows[j].result,expected[j],sizeof(expected[j])));
         verify_gate(M);
-        printf("PASS ordered union rows=%u records=%u launches=%u overlap=%u\n",M,RECORDS,sim_worker_runs,sim_overlap);
+        printf("PASS ordered union rows=%u records=%u launches=%u overlap=%u\n",M,records,sim_worker_runs,sim_overlap);
     }
     assert(!pending && ctx.vtcm_bytes==VTCM_BYTES && !ctx.expert_gate_rows);
     assert(ctx.expert_dma==&bulk && ctx.stream_dma==stream);
@@ -282,8 +292,12 @@ int main(void) {
     verify_gate(3);
     route(&ctx,&g,router,0,NULL);
     assert(!batch.gate_state);
-    check_union(0);
-    check_union(5);
+    check_union(13,0);
+    check_union(13,5);
+    worker_count=8;
+    check_union(11,0);
+    check_union(13,12);
+    worker_count=4;
     failures();
     check_slab(VTCM_BYTES,1);
     check_slab(4u<<20,0);
