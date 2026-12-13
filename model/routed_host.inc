@@ -269,10 +269,29 @@ static int finish_reads(qx_model *m,routed_pool *pool,routed_reader workers[ROUT
     *overlap_us=(uint64_t)(overlap(compute_start,compute_end,lo,hi)*1e6);
     return rc;
 }
+/* Nonzero only for exact, ordered hints. Never extend next-layer guesses. */
+static unsigned exact_suffix(const qg_reply *reply) {
+    unsigned n=reply->value[QG_REPLY_PREDICT];
+    return reply->value[QG_REPLY_SAME_LAYER]==1 && n<=QG_PREDICT_MAX ? n : 0;
+}
 /* A job without data needs a cache slot. Without one, read_layer reads nothing and returns ROUTED_NO_SLOT. */
 enum { ROUTED_NO_SLOT=-3 };
 static int read_layer(qx_model *m,const qg_reply *reply,routed_read jobs[QG_TOP],int run_ready,routed_io *usage) {
     ++m->cache.batch;
+    /* Reserve current hits before the first miss can evict one of them.
+       Include future hits only when the arena can hold the whole window. */
+    unsigned n=exact_suffix(reply);
+    if (n && !usage && m->layer<40 && m->cache.record_bytes[m->layer]) {
+        const uint8_t *ids=(const uint8_t *)(reply->value+QG_REPLY_PREDICT+1);
+        size_t stride; unsigned slots;
+        routed_cache_layer(&m->cache,m->layer,m->cache.record_bytes[m->layer],&stride,&slots);
+        if (slots<reply->count+n) n=0;
+        for (unsigned i=0;i<reply->count+n;++i) {
+            unsigned e=i<reply->count?jobs[i].expert:ids[i-reply->count];
+            routed_slot *slot=routed_cache_find(&m->cache,m->layer,e);
+            if (slot && slot->valid!=ROUTED_PREFETCHING) slot->batch=m->cache.batch;
+        }
+    }
     for (unsigned i=0;i<reply->count;++i) {
         routed_read *j=jobs+i;
         j->cache_slot=routed_cache_slot(&m->cache,m->layer,j->expert,j->record.total,&j->cache_hit);
@@ -382,23 +401,41 @@ static int release_pins(qx_model *m) {
     m->pin_count=0;
     return rc;
 }
-/* Pin each valid cache slot of the wait and put its reference in the payload, in the order of the wait. */
+static int pin_record(qx_model *m,uint8_t *out,routed_slot *slot,const expert_record *record) {
+    uint32_t generation;
+    if (m->pin_count>=QG_RESUME_REFS || routed_cache_pin(slot,&generation)) return -1;
+    m->pins[m->pin_count].slot=slot;
+    m->pins[m->pin_count++].generation=generation;
+    qg_expert_ref r={.spec=record->spec,.fd=m->cache.fd[m->layer],
+                     .extent=(uint32_t)routed_cache_share(&m->cache),
+                     .offset=(uint32_t)routed_cache_offset(&m->cache,m->layer,slot),.length=record->total};
+    memcpy(out,&r,sizeof(r));
+    return 0;
+}
+/* Keep the wait first. Additional hits may stop anywhere but cannot skip a
+   missing expert, otherwise the DSP could suspend with a live reference. */
 static int pin_references(qx_model *m,const qg_reply *reply,routed_read jobs[QG_TOP],unsigned prefix,unsigned *bytes) {
     if (m->pin_count) return -1;
     uint8_t *out=(uint8_t *)payload(m)+prefix;
-    for (unsigned i=0;i<reply->count;++i) {
-        routed_slot *slot=jobs[i].cache_slot;
-        uint32_t generation;
-        if (routed_cache_pin(slot,&generation)) { release_pins(m); return -1; }
-        m->pins[m->pin_count].slot=slot; m->pins[m->pin_count++].generation=generation;
-        qg_expert_ref r={.spec=jobs[i].record.spec,.fd=m->cache.fd[m->layer],
-                         .extent=(uint32_t)routed_cache_share(&m->cache),
-                         .offset=(uint32_t)routed_cache_offset(&m->cache,m->layer,slot),.length=jobs[i].record.total};
-        memcpy(out+i*sizeof(r),&r,sizeof(r));
+    for (unsigned i=0;i<reply->count;++i)
+        if (pin_record(m,out+i*sizeof(qg_expert_ref),jobs[i].cache_slot,&jobs[i].record)) goto fail;
+    unsigned extra=prefix?0:exact_suffix(reply);
+    const uint8_t *ids=(const uint8_t *)(reply->value+QG_REPLY_PREDICT+1);
+    for (unsigned i=0;i<extra;++i) {
+        routed_slot *slot=routed_cache_find(&m->cache,m->layer,ids[i]);
+        if (!slot || slot->valid==ROUTED_PREFETCHING) break;
+        expert_record record;
+        if (describe_expert(m,ids[i],&record) || record.total!=m->cache.record_bytes[m->layer] ||
+            pin_record(m,out+m->pin_count*sizeof(qg_expert_ref),slot,&record)) goto fail;
+        if (slot->valid==ROUTED_PREFETCHED) { slot->valid=1; ++m->stats.prefetch_used; }
+        slot->batch=m->cache.batch;
+        ++m->stats.routed_reads;
     }
-    *bytes=reply->count*sizeof(qg_expert_ref);
+    *bytes=m->pin_count*sizeof(qg_expert_ref);
     ++m->stats.routed_groups;
     return 0;
+fail:
+    release_pins(m);return -1;
 }
 /* With resume, the cache slot references go to the payload for the caller's resume, *resume holds their bytes,
    and no publish RPC or copy runs. Without a slot for each expert, or without resume, the experts are published
@@ -488,12 +525,15 @@ static void settle_ahead(qx_model *m,const qg_reply *reply) {
     unsigned layer=m->plan[reply->pc].p.layer,base=qg_expert_key(layer,0);
     if (layer>=40) return;
     routed_pool *pool=m->readers;
+    unsigned future=exact_suffix(reply);
+    const uint8_t *ids=(const uint8_t *)(reply->value+QG_REPLY_PREDICT+1);
     if (pool) {
         double start=0;
         pthread_mutex_lock(&pool->lock);
         for (unsigned i=0;i<AHEAD_LIMIT;++i) {
             routed_ahead *a=pool->ahead+i;
             if (a->state==AHEAD_QUEUED) {
+                if (a->layer==layer && memchr(ids,(int)a->expert,future)) continue;
                 *a->slot=(routed_slot){0};a->state=AHEAD_FREE;++m->stats.prefetch_dropped;
             }
         }
@@ -524,7 +564,7 @@ static void settle_ahead(qx_model *m,const qg_reply *reply) {
         routed_slot *s=routed_cache_find(&m->cache,layer,reply->value[i]-base);
         if (s && s->valid==ROUTED_PREFETCHED) { s->valid=1;++m->stats.prefetch_used; }
     }
-    m->stats.prefetch_wasted+=routed_cache_demote(&m->cache,layer);
+    if (!future) m->stats.prefetch_wasted+=routed_cache_demote(&m->cache,layer);
 }
 /* A verified batch knows the next group in this layer. A single row
    predicts the next layer instead. Protect cached IDs before reserving
@@ -533,7 +573,7 @@ static void queue_ahead(qx_model *m,const qg_reply *reply) {
     routed_pool *pool=m->readers;
     unsigned n=reply->value[QG_REPLY_PREDICT],same=reply->value[QG_REPLY_SAME_LAYER];
     unsigned layer=m->layer+!same;
-    if (!pool || !n || n>QG_PREDICT_MAX || same>1 || (same && n>QG_TOP) || layer>=40) return;
+    if (!pool || !n || n>QG_PREDICT_MAX || same>1 || layer>=40) return;
     const uint8_t *ids=(const uint8_t *)(reply->value+QG_REPLY_PREDICT+1);
     for (unsigned i=0;i<n;++i) {
         routed_slot *s=routed_cache_find(&m->cache,layer,ids[i]);

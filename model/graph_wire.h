@@ -91,14 +91,17 @@ enum { QG_REPLY_READY=QG_TOP, QG_REPLY_STAGE_REFUSED=1u<<14, QG_REPLY_STAGE_HELD
 enum { QG_PUBLISH_INLINE=0, QG_PUBLISH_SHARED=2 };
 /* An expert wait carries optional read-ahead IDs, one byte each after
    value[QG_REPLY_PREDICT]. An ordinary decode predicts the next layer.
-   Verify and replay can give the exact next group of the current layer. */
+   Verify and replay give up to 24 subsequent missing IDs of this layer in execution order. */
 enum { QG_REPLY_PREDICT=QG_REPLY_READY+1, QG_REPLY_SAME_LAYER=16,
        QG_PREDICT_MAX=4*(QG_REPLY_SAME_LAYER-QG_REPLY_PREDICT-1), QG_PREDICT_TOP=12 };
 /* A decode, verify, replay or negotiated slab resume of an expert wait
    carries one qg_expert_ref for each key of the wait, in order.
+   Verify and replay may append a contiguous prefix of the advertised same-layer
+   IDs. The mandatory wait count and ticket never change. No extra IDs are
+   permitted for slabs or ordinary (speculative next-layer) predictions.
    The host cache keeps each record at offset in an FD of extent bytes, which the DSP maps once in its extended
    address space and reads only by DMA. The host keeps each slot pinned through yields until the first successful non-yield reply. */
-enum { QG_EXTENDED_BUFFERS=64 };
+enum { QG_EXTENDED_BUFFERS=64, QG_RESUME_REFS=QG_TOP+QG_PREDICT_MAX };
 typedef struct {
     qg_bank_spec spec;
     int32_t fd;

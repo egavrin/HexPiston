@@ -140,7 +140,7 @@ static void replay_groups(unsigned extra,float expected[5][QG_H]) {
     graph *g=open_graph();
     g->running=QG_REPLAY_START;g->trunk_count=1;
     assert(!prepare_rows(g,5));
-    g->count=5;
+    g->count=5;g->indexed[0]=5;
     memset(g->rows,0,5*sizeof(*g->rows));
     for (unsigned j=0;j<5;++j) {
         g->rows[j].shared=0.75f;

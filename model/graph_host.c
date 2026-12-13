@@ -54,7 +54,7 @@ struct qx_model {
     qx_pack *pack;
     routed_cache cache;
     /* Cache slots that the DSP may read until the reply to the last resume. */
-    struct { routed_slot *slot; uint32_t generation; } pins[QG_TOP];
+    struct { routed_slot *slot; uint32_t generation; } pins[QG_RESUME_REFS];
     unsigned pin_count;
     host_bank bank[QG_BANKS];
     uint64_t bank_bytes[2], copy_bytes[QG_COPY_GROUPS];

@@ -144,7 +144,7 @@ typedef struct {
     unsigned checked,ready_called,ready_mask,filled,group_end;
     unsigned indexed;
     uint8_t selected[QG_EXPERTS];
-    routed_stage_record stage[QG_TOP];
+    routed_stage_record stage[QG_RESUME_REFS];
     unsigned stage_remaining;
 } routed_batch;
 typedef struct {

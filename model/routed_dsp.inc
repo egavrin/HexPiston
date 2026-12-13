@@ -87,14 +87,18 @@ static int suspend_expert_group(graph *g,unsigned layer,qg_reply *reply) {
     g->batch->filled=0;
     int rc=suspend_decode(g,QG_NEED_EXPERTS,keys,n,reply);
     if (rc || (g->running!=QG_VERIFY_START && g->running!=QG_REPLAY_START)) return rc;
-    /* The router has already selected all rows in this batch. Overlap the
-       next group with compute on the current references, in execution order. */
+    /* Announce the exact suffix in execution order. The host can supply
+       consecutive hits in this RESUME and read ahead over the cold gap.
+       Retain the same IDs on the DSP to validate any extra references. */
     uint8_t *ids=(uint8_t *)(reply->value+QG_REPLY_PREDICT+1);
-    unsigned next=prefetch_expert_group(g,layer,keys);
+    unsigned next=0;
+    for (unsigned e=g->batch->group_end+1;e<QG_EXPERTS && next<QG_PREDICT_MAX;++e)
+        if (resident_expert_selected(g,e) && resident_slot(g,qg_expert_key(layer,e),QG_BANKS)==QG_BANKS)
+            ids[next++]=(uint8_t)e;
     if (next) {
-        for (unsigned i=0;i<next;++i) ids[i]=(uint8_t)(keys[i]-qg_expert_key(layer,0));
         reply->value[QG_REPLY_PREDICT]=next;
         reply->value[QG_REPLY_SAME_LAYER]=1;
+        g->wait=*reply;
     }
     return 0;
 }
@@ -225,19 +229,26 @@ static int publish_stage(qx_dsp_context *ctx,graph *g,unsigned layer,const uint8
 static int resume_refs(graph *g,const uint8_t *data,size_t bytes) {
     routed_batch *b=g->batch;
     unsigned count=g->wait.count;
-    if (b->filled || b->stage_remaining || bytes!=count*sizeof(qg_expert_ref) || count>QG_TOP) return -1;
-    routed_stage_record staged[QG_TOP];
-    for (unsigned j=0;j<count;++j) {
+    if (b->filled || b->stage_remaining || !count || count>QG_TOP ||
+        bytes%sizeof(qg_expert_ref) || bytes>QG_RESUME_REFS*sizeof(qg_expert_ref)) return -1;
+    unsigned total=(unsigned)(bytes/sizeof(qg_expert_ref)),extra=0;
+    if ((g->running==QG_VERIFY_START || g->running==QG_REPLAY_START) && g->wait.value[QG_REPLY_SAME_LAYER])
+        extra=g->wait.value[QG_REPLY_PREDICT];
+    if (extra>QG_PREDICT_MAX || total<count || total-count>extra) return -1;
+    const uint8_t *ids=(const uint8_t *)(g->wait.value+QG_REPLY_PREDICT+1);
+    routed_stage_record staged[QG_RESUME_REFS];
+    for (unsigned j=0;j<total;++j) {
         qg_expert_ref r; unsigned allocation;
+        unsigned key=j<count?g->wait.value[j]:qg_expert_key(g->plan[g->pc].p.layer,ids[j-count]);
         memcpy(&r,data+j*sizeof(r),sizeof(r));
-        if (r.spec.kind!=QG_BANK_EXPERT || r.spec.key!=g->wait.value[j] ||
+        if (r.spec.kind!=QG_BANK_EXPERT || r.spec.key!=key ||
             validate_record(g,r.spec,QG_FIXED_SLOTS,r.length,&allocation) || allocation!=r.length ||
             resident_slot(g,r.spec.key,QG_BANKS)!=QG_BANKS) return -1;
         staged[j]=(routed_stage_record){.spec=r.spec,.length=r.length};
         if (extended_source(g,&r,&staged[j].source)) return -1;
     }
-    memcpy(b->stage,staged,count*sizeof(*staged));
-    b->stage_remaining=count; b->filled=count;
+    memcpy(b->stage,staged,total*sizeof(*staged));
+    b->stage_remaining=total; b->filled=count;
     return 0;
 }
 static int routed_command(qx_dsp_context *ctx,graph *g,unsigned op,qg_request p,
@@ -263,7 +274,7 @@ static int routed_command(qx_dsp_context *ctx,graph *g,unsigned op,qg_request p,
 
 static routed_stage_record *stage_expert(graph *g,unsigned key) {
     if (g->batch && g->batch->stage_remaining)
-        for (unsigned i=0;i<QG_TOP;++i) {
+        for (unsigned i=0;i<QG_RESUME_REFS;++i) {
             routed_stage_record *r=g->batch->stage+i;
             if ((r->data || r->source) && r->spec.key==key) return r;
         }
