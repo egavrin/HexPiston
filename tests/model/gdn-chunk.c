@@ -423,9 +423,12 @@ static void seed_qsa_rows(token_row *rows,unsigned count) {
 /* The batch prepared all rows, but HMX declined (possibly after writing
    its first KV head). Recompute from prepared queries, without appending KV
    twice, normalizing twice or losing the mask at the 512-group boundary. */
-static unsigned declined;
+static unsigned declined,wide_calls,accepted_panels;
+static int accept_wide,small_scratch;
 int qx_dsp_qsa_prefill(qx_dsp_context *ctx,const uint16_t *kv,const qx_qsa_row *row,unsigned count) {
-    assert(ctx && kv && count>=4 && count<=QG_CHUNK);
+    assert(ctx && kv && count>=4 && count<=256);
+    assert(count<=QG_CHUNK || !(count%64));
+    if (count>QG_CHUNK) ++wide_calls;
     for (unsigned j=0;j<count;++j) {
         assert(row[j].pos==row[0].pos+j);
         unsigned n=0,full=(row[j].pos+1)/4;
@@ -433,7 +436,20 @@ int qx_dsp_qsa_prefill(qx_dsp_context *ctx,const uint16_t *kv,const qx_qsa_row *
         assert(n==(full>512?512:full));
         memset(row[j].out,0xff,4096*sizeof(float));
     }
-    ++declined;
+    if (count>QG_CHUNK && accept_wide) {
+        float *scores=malloc(16*QG_CONTEXT*sizeof(float)); assert(scores);
+        attention_cache c={.kv=(uint16_t *)kv};
+        for (unsigned j=0;j<count;++j) {
+            token_row *r=(token_row *)((char *)row[j].q - offsetof(token_row,qkv));
+            assert(row[j].out==r->core);
+            qsa_query query={.row=r,.pos=row[j].pos,.keep=(uint8_t *)row[j].keep,.scores=scores};
+            qsa_reduce(NULL,&c,&query,1,NULL);
+        }
+        free(scores);
+        accepted_panels+=count/QG_CHUNK;
+        return 1;
+    }
+    if (count<=QG_CHUNK) ++declined;
     return 0;
 }
 
@@ -466,6 +482,7 @@ static graph *qsa_schedule(unsigned base,unsigned rows,int single,float *core) {
     uint64_t allocated;
     assert(slab_open(g,&(qg_request){.rows=rows,.start=base},&allocated)==0);
     prefill_slab *s=g->slab;
+    if (small_scratch) { free(s->wide); s->wide=NULL; s->wide_bytes=0; }
     if (single) {
         free(s->extra_rows);
         s->extra_rows=NULL;
@@ -528,10 +545,15 @@ static graph *qsa_schedule(unsigned base,unsigned rows,int single,float *core) {
 static void check_qsa_schedule(unsigned base,unsigned rows) {
     size_t bytes=(size_t)rows*4096*sizeof(float);
     float *a=malloc(bytes),*b=malloc(bytes); assert(a && b);
-    declined=0; parallel_panels=0;
+    declined=wide_calls=accepted_panels=parallel_panels=0;
+    accept_wide=rows==193 || rows==257;
+    small_scratch=rows==64;
     graph *paired=qsa_schedule(base,rows,0,a),*single=qsa_schedule(base,rows,1,b);
-    assert(declined==rows/QG_CHUNK+(rows%QG_CHUNK>=4));
-    assert(parallel_panels==declined);
+    unsigned expected=small_scratch?0:rows/256+(rows%256>=64);
+    assert(wide_calls==expected);
+    assert(accepted_panels==(accept_wide?rows/64*2:0));
+    assert(declined+accepted_panels==rows/QG_CHUNK+(rows%QG_CHUNK>=4));
+    assert(parallel_panels==declined+accepted_panels);
     const attention_cache *p=paired->attn+QSA_LAYER,*s=single->attn+QSA_LAYER;
     assert(!memcmp(a,b,bytes) && !memcmp(p->tail,s->tail,sizeof(p->tail)));
     assert(!memcmp(p->kv,s->kv,(base+rows)*1024*sizeof(*p->kv)));
@@ -639,6 +661,7 @@ int main(void) {
     check_qsa_schedule(1921,129);
     check_qsa_schedule(5,193);
     check_qsa_schedule(3,257);
+    check_qsa_schedule(3,64);
     check_qsa_schedule(3,34);
     check_qsa_schedule(3,7);
 }
