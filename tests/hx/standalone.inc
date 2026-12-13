@@ -62,12 +62,16 @@ int qx_dma_publish(const void *data,size_t bytes) { (void)data; (void)bytes; ret
 static const uint8_t *sim_expert;
 static size_t sim_bytes,sim_read;
 static unsigned sim_transfers,sim_start_fail,sim_wait_fail;
+static unsigned sim_fail_after,sim_overlap;
+static qx_dma *sim_pending;
 static uint8_t *sim_dst;
 static size_t sim_from,sim_length;
 int qx_dma_start64(qx_dma *d,uint64_t s,void *v,size_t gb,size_t vo,size_t n) {
     assert(d && !d->active && sim_expert && s>=SIM_EXPERT_VA && s+n<=SIM_EXPERT_VA+sim_bytes);
     assert(!((s|vo|n)&127) && n && vo+n<=gb && (uint8_t *)v>=vtcm && (uint8_t *)v+gb<=vtcm+VTCM_BYTES);
-    if (sim_start_fail) return AEE_EFAILED;
+    if (sim_start_fail && sim_transfers>=sim_fail_after) return AEE_EFAILED;
+    assert(!sim_pending);
+    sim_pending=d;
     ++sim_transfers;
     sim_dst=(uint8_t *)v+vo;
     sim_from=(size_t)(s-SIM_EXPERT_VA);
@@ -77,7 +81,9 @@ int qx_dma_start64(qx_dma *d,uint64_t s,void *v,size_t gb,size_t vo,size_t n) {
 }
 int qx_dma_wait(qx_dma *d,unsigned timeout_us) {
     assert(d->active && timeout_us);
-    if (sim_wait_fail) return AEE_EEXPIRED;
+    assert(sim_pending==d);
+    if (sim_wait_fail && sim_transfers>sim_fail_after) return AEE_EEXPIRED;
+    sim_pending=NULL;
     memcpy(sim_dst,sim_expert+sim_from,sim_length);
     sim_read+=sim_length;
     d->active=0;
@@ -96,6 +102,9 @@ static qx_worker_job pending;
 static void *pending_arg;
 void qx_workers_run(qx_dsp_context *ctx,qx_worker_job job,void *arg) {
     assert(!pending && job);
+#ifdef QX_SIM_EXTENDED
+    if (sim_pending) ++sim_overlap;
+#endif
     unsigned count=worker_count ? worker_count : 1;
     for (unsigned i=count;i;--i) job(arg,i-1,count);
 }
