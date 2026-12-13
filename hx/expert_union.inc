@@ -1,4 +1,4 @@
-/* Up to four records in flight. While DMA fills i+1, HVX projects gate/up for
+/* Up to four records in flight. While workers load i+1, HVX projects gate/up for
    i and down for i-2. The owner prepares the middle rows for i-1. No
    transfer has to finish in the short time it takes to apply SwiGLU. */
 enum {
@@ -21,11 +21,24 @@ typedef struct {
     float *pair;
     float (*sum)[2048];
     int_panels_kernel kernel;
-    uint64_t busy[QX_WORKER_MAX];
+    qx_dma *dma;
+    uint8_t *next;
+    uint64_t source,dma_wait,busy[QX_WORKER_MAX];
+    int status[QX_WORKER_MAX];
 } expert_union_job;
 
 static void union_matrices(void *arg,unsigned index,unsigned workers) {
     expert_union_job *j=arg;
+    /* Each worker moves one contiguous slice on its own DMA channel.
+       Partition 128-byte units so a partial worker pool covers the tail. */
+    if (j->next) {
+        qx_dma *dma=j->dma+index;
+        unsigned first=128*((UNION_BYTES/128)*index/workers);
+        unsigned end=128*((UNION_BYTES/128)*(index+1)/workers);
+        int rc=qx_dma_open(dma);
+        if (!rc) rc=qx_dma_start64(dma,j->source+first,j->next,UNION_BYTES,first,end-first);
+        if (rc) { j->status[index]=rc; return; }
+    }
     uint64_t start=qx_dsp_ticks();
     /* One call per panel keeps L2 prefetch out of VTCM. Workers own
        disjoint channels. Each down step adds exactly the next expert. */
@@ -48,6 +61,7 @@ static void union_matrices(void *arg,unsigned index,unsigned workers) {
         }
     }
     j->busy[index]=qx_dsp_ticks()-start;
+    if (j->next) j->status[index]=int_panels_wait(&j->dma_wait,j->dma+index);
 }
 
 /* Middle rows use the parity opposite to both worker projections.
@@ -100,20 +114,22 @@ int qx_dsp_expert_union(qx_dsp_context *ctx,const uint64_t *sources,unsigned n,u
         for (unsigned r=0;r<routes[e].count;++r) used|=1u<<routes[e].pick[r];
     for (unsigned r=0;r<QX_EXPERT_INPUTS;++r)
         if (used&(1u<<r)) memcpy(s->sum[r],output[r],sizeof(s->sum[r]));
+    /* The first transfer overlaps the sum copy. Later records are
+       complete when the workers join, before their gate can run. */
+    if ((rc=wait_record(ctx,dma))) return rc;
     /* Keep the four-phase clock even on a three-record grant. Skip
        the fourth DMA, then reuse slot zero only after down has read it.
        A missing phase propagates through all three compute stages. The
        sentinel n denotes an idle stage, including during the drain. */
     unsigned issued=1,gate=0,activate=n,down=n;
     for (unsigned i=0;gate<n || activate<n || down<n;++i) {
-        if (gate<n && (rc=wait_record(ctx,dma))) return rc;
+        expert_union_job j={.sum=s->sum,.kernel=int_panels_matmul,.dma=ctx->stream_dma};
         unsigned next=n,slot=(i+1)%UNION_SLOTS;
         if (slot<slots && issued<n) {
             next=issued++;
-            rc=qx_dma_start64(dma,sources[next],ctx->vtcm,grant,off+slot*bytes,bytes);
-            if (rc) return rc;
+            j.source=sources[next];
+            j.next=ring+slot*bytes;
         }
-        expert_union_job j={.sum=s->sum,.kernel=int_panels_matmul};
         if (gate<n) {
             j.gate=ring+(i%UNION_SLOTS)*bytes;
             j.input=union_input(prepared,routes+gate,rows->gather);
@@ -134,6 +150,7 @@ int qx_dsp_expert_union(qx_dsp_context *ctx,const uint64_t *sources,unsigned n,u
         unsigned bank=(i-1)&1;
         int valid=activate==n || union_activate(s->gate[bank],rows->middle[bank],routes[activate].count);
         if (project && workers) qx_workers_join_job(workers);
+        for (unsigned w=0;w<QX_WORKER_MAX;++w) if (j.status[w]) return j.status[w];
         down=activate;activate=gate;gate=next;
         if (ctx->counters) {
             qx_kernel_counters *c=&ctx->counters->kernel[QX_KERNEL_EXPERT];
@@ -141,9 +158,10 @@ int qx_dsp_expert_union(qx_dsp_context *ctx,const uint64_t *sources,unsigned n,u
             for (unsigned w=0;w<QX_WORKER_MAX;++w) if (j.busy[w]>slowest) slowest=j.busy[w];
             c->run_us+=qx_dsp_ticks()-start;
             c->kernel_us+=slowest;
+            c->dma_wait_us+=j.dma_wait;
             ++c->calls;
         }
-        if (!valid) return dma->active?wait_record(ctx,dma):0;
+        if (!valid) return 0;
     }
     for (unsigned r=0;r<QX_EXPERT_INPUTS;++r)
         if (used&(1u<<r)) memcpy(output[r],s->sum[r],sizeof(s->sum[r]));

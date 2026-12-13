@@ -87,6 +87,11 @@ static int sim_poison_dma;
 static qx_dma *sim_pending;
 static uint8_t *sim_dst;
 static size_t sim_from,sim_length;
+#ifdef QX_SIM_TIME_WORKERS
+#include <hexagon_sim_timer.h>
+static uint64_t sim_dma_begin;
+static unsigned sim_during_work,sim_largest_next;
+#endif
 int qx_dma_start64(qx_dma *d,uint64_t s,void *v,size_t gb,size_t vo,size_t n) {
     assert(d && !d->active && sim_expert && s>=SIM_EXPERT_VA && s+n<=SIM_EXPERT_VA+sim_bytes);
     assert(!((s|vo|n)&127) && n && vo+n<=gb && (uint8_t *)v>=vtcm && (uint8_t *)v+gb<=vtcm+VTCM_BYTES);
@@ -101,12 +106,21 @@ int qx_dma_start64(qx_dma *d,uint64_t s,void *v,size_t gb,size_t vo,size_t n) {
     sim_from=(size_t)(s-SIM_EXPERT_VA);
     sim_length=n;
     d->active=1;
+#ifdef QX_SIM_TIME_WORKERS
+    if (sim_transfers>1 && n>sim_largest_next) sim_largest_next=n;
+    sim_dma_begin=hexagon_sim_read_pcycles();
+#endif
     return 0;
 }
 int qx_dma_wait(qx_dma *d,unsigned timeout_us) {
     assert(d->active && timeout_us);
     assert(sim_pending==d);
     if (sim_wait_fail && sim_transfers>sim_fail_after) return AEE_EEXPIRED;
+#ifdef QX_SIM_TIME_WORKERS
+    /* A worker projection takes thousands of cycles. Reject back-to-back
+       starts and waits that leave the entire DMA on the critical path. */
+    if (sim_transfers>1 && hexagon_sim_read_pcycles()-sim_dma_begin>500) ++sim_during_work;
+#endif
     sim_pending=NULL;
     memcpy(sim_dst,sim_expert+sim_from,sim_length);
     sim_read+=sim_length;

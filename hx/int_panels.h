@@ -73,11 +73,11 @@ static inline const uint8_t *int_panels_start(const int_panels *j,qx_dma *dma,un
 }
 
 /* A second wait drains a late transfer so that the session can continue. The slot of a failed wait stays unread. */
-static inline int int_panels_wait(int_panels *j,qx_dma *dma) {
+static inline int int_panels_wait(uint64_t *elapsed,qx_dma *dma) {
     uint64_t start=HAP_perf_get_qtimer_count();
     int rc=qx_dma_wait(dma,QX_INT_DMA_TIMEOUT_US);
     if (rc && dma->active) qx_dma_wait(dma,QX_INT_DMA_TIMEOUT_US);
-    __atomic_fetch_add(&j->dma_wait,HAP_perf_get_qtimer_count()-start,__ATOMIC_RELAXED);
+    __atomic_fetch_add(elapsed,HAP_perf_get_qtimer_count()-start,__ATOMIC_RELAXED);
     return rc;
 }
 
@@ -117,7 +117,7 @@ static void int_panels_work(int_panels *j,unsigned index,unsigned count) {
         size_t half[2]={index*slot,index*slot+half_bytes};
         unsigned size=chunk<end-at?chunk:end-at,which=0;
         const uint8_t *ready=int_panels_start(j,dma,at,size,half[0]);
-        while (ready && !int_panels_wait(j,dma)) {
+        while (ready && !int_panels_wait(&j->dma_wait,dma)) {
             unsigned next=at+size,next_size=chunk<end-next?chunk:end-next;
             const uint8_t *current=ready;
             ready=next_size ? int_panels_start(j,dma,next,next_size,half[which^1]) : NULL;
