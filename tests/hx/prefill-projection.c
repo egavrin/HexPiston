@@ -228,6 +228,9 @@ static void check_accumulation(qx_dsp_context *ctx,unsigned m,const uint32_t typ
         unsigned j=m-1-i;
         rows[i]=(qx_expert_row){x+j*H,actual+j*STRIDE+1,((int)(i%7)-3)*0.17f};
     }
+    /* A previous low-grant fallback may have used heap. Include every
+       declined and successful direct call in this measurement. */
+    ctx->expert_heap_peak=0;
     unsigned grant=ctx->vtcm_bytes;
     ctx->vtcm_bytes=8192;
     assert(qx_dsp_accumulate_expert(ctx,m,rows,weights,types)==0 && !pending);
