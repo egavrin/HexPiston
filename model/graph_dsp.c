@@ -1085,12 +1085,11 @@ static void gdn_run(qx_dsp_context *ctx,gdn_job job) {
 }
 
 static void gdn_update(qx_dsp_context *ctx,delta_cache *cache,const float *w,unsigned pos,unsigned count,token_row *rows) {
-    gdn_run(ctx,(gdn_job){cache,w,pos,count,rows,NULL,NULL});
+    gdn_run(ctx,(gdn_job){.cache=cache,.w=w,.pos=pos,.count=count,.rows=rows});
 }
 
 #ifdef QG_GDN_CHUNK
 #include "gdn_chunk.inc"
-
 #endif
 
 #ifdef QG_WIDE_PREFILL
@@ -1135,7 +1134,8 @@ static int gdn(qx_dsp_context *ctx,graph *g,unsigned layer,const float *w) {
         for (unsigned j=0;j+4<g->count;++j)
             memcpy(log->overwritten[j],g->rows[j].qkv,sizeof(log->overwritten[j]));
     }
-    gdn_run(ctx,(gdn_job){g->delta[layer],w,g->pos,g->count,g->rows,first,log});
+    gdn_run(ctx,(gdn_job){.cache=g->delta[layer],.w=w,.pos=g->pos,.count=g->count,.rows=g->rows,
+                          .first=first,.prefix=log});
     if (prefix) prefix->layers|=UINT64_C(1)<<layer;
     return 0;
 }

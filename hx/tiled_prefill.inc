@@ -46,7 +46,8 @@ static void expand_prefill_bank(void *arg,unsigned index,unsigned workers) {
 }
 
 enum prefill_stage { PREFILL_LINEAR, PREFILL_GATE_UP, PREFILL_DOWN };
-enum { EXPERT_H=2048, EXPERT_F=512 };
+enum { EXPERT_H=2048, EXPERT_F=512, PREFILL_STRIPES=16,
+       GATE_SCRATCH_VECTORS=2*PREFILL_STRIPES };
 typedef struct {
     const HVX_Vector *pairs;
     HVX_Vector *out;
@@ -185,7 +186,7 @@ static void finish_mix_pair(const prefill_output *o,unsigned pair,unsigned index
     HVX_Vector quarter=qx_hvx_float(0.25f);
     HVX_Vector *gates=NULL;
     if (o->table) {
-        gates=o->table-32*(index+1);
+        gates=o->table-GATE_SCRATCH_VECTORS*(index+1);
         for (unsigned k=0;k<o->columns;++k)
             qx_gate_pair(o->table,o->tiles[k*o->pitch+pair],gates+2*k);
         __asm__ volatile("" ::: "memory");
@@ -278,7 +279,7 @@ static int project_tiled(qx_dsp_context *ctx,unsigned type,unsigned m,unsigned n
     unsigned batch=(ctx->vtcm_bytes-offset-panels*stripe_bytes-reserve)/(2*(stripe_bytes+extra));
     if (norm) batch&=~3u;
     if (!batch) return 0;
-    if (batch>16) batch=16;
+    if (batch>PREFILL_STRIPES) batch=PREFILL_STRIPES;
     if (batch>columns) batch=columns;
     uint16_t *a=(uint16_t *)(ctx->vtcm+offset);
     uint16_t *banks=a+panels*stripe_words+reserve/sizeof(uint16_t);
@@ -307,13 +308,13 @@ static int project_tiled(qx_dsp_context *ctx,unsigned type,unsigned m,unsigned n
     if (stage==PREFILL_GATE_UP || (!expert && !norm && (!workers || m<WIDTH || columns<8 ||
         (size_t)((uint8_t *)outputs-ctx->vtcm)+4*output_words>ctx->vtcm_bytes))) outputs=NULL;
     HVX_Vector *table=NULL;
-    if (norm && ctx->vtcm_page>=QX_GATE_TABLE_BYTES) {
+    if (norm && ctx->vtcm_page>=QX_GATE_TABLE_BYTES && ctx->vtcm_bytes>=QX_GATE_TABLE_BYTES) {
         /* A naturally aligned 256 KiB subrange cannot span two pages
            of that size or larger. The preceding per-worker gathers
            must fit above both of the live HMX output banks. */
         uintptr_t end=(uintptr_t)ctx->vtcm+ctx->vtcm_bytes;
         uintptr_t at=(end-QX_GATE_TABLE_BYTES)&~(uintptr_t)(QX_GATE_TABLE_BYTES-1);
-        size_t scratch=32*QX_WORKER_MAX*sizeof(HVX_Vector);
+        size_t scratch=GATE_SCRATCH_VECTORS*QX_WORKER_MAX*sizeof(HVX_Vector);
         if (at>=(uintptr_t)(outputs+2*output_words)+scratch) table=(HVX_Vector *)at;
     }
     prefill_output previous={0};
