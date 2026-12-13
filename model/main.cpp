@@ -384,7 +384,8 @@ void generate(char **args,bool fixed_count) {
         char error[256]={};
         if (qx_df_open(path,&s.draft,error,sizeof(error))) throw std::runtime_error(error);
         check(qx_model_dflash_enable(s.model,s.draft),"install DFlash2 weights");
-        std::fprintf(stderr,"draft=dflash2_q8 max_verify_rows=%u\n",(unsigned)QX_DF_VERIFY);
+        const char *format=qx_df_layer_bytes(s.draft)==QX_DF_Q4_LAYER_BYTES?"q4k":"q8";
+        std::fprintf(stderr,"draft=dflash2_%s max_verify_rows=%u\n",format,(unsigned)QX_DF_VERIFY);
     }
     std::fprintf(stderr,"model_open_s=%.6f startup_s=%.6f\n",transport_s+seconds(graph_start),seconds(start));
     /* The shipping MTP policy always selects one target row. Do not upload

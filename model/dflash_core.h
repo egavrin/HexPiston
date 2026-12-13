@@ -3,6 +3,7 @@
 #include "qx_dflash.h"
 #include "qx_dsp.h"
 #include "qx_dense_layout.h"
+#include "qx_k_panel.h"
 #include "compact_workers.h"
 #include "activation.h"
 #include "hyper_rows.h"
@@ -29,29 +30,32 @@ typedef struct {
     const uint8_t *section[QX_DF_SECTIONS];
     uint16_t *kv[DF_L]; /* [position, key/value, KV head, 128] */
     qx_df_work *work;
-    unsigned limit,projected;
+    unsigned limit,projected,q4;
 } qx_df_state;
 typedef struct {
     const float *rn,*fn,*qn,*kn,*att_base,*ff_base;
     const uint8_t *att_conv,*q,*k,*v,*o,*ff_conv,*gate,*up,*down;
 } qx_df_layer;
-static inline unsigned df_bytes(unsigned n,unsigned k) { return n*(k/32)*34; }
-static inline qx_df_layer df_layer(const uint8_t *bytes) {
+static inline unsigned df_bytes(unsigned n,unsigned k,unsigned q4) {
+    return q4?n*(k/256)*144:n*(k/32)*34;
+}
+static inline qx_df_layer df_layer(const uint8_t *bytes,unsigned q4) {
     qx_df_layer b;
     b.rn=(const float *)bytes; b.fn=b.rn+DF_H;
     b.qn=b.fn+DF_H; b.kn=b.qn+DF_D;
     b.att_base=b.kn+DF_D; b.ff_base=b.att_base+4*DF_H;
     b.att_conv=(const uint8_t *)(b.ff_base+4*DF_H);
-    b.q=b.att_conv+df_bytes(512,DF_H);
-    b.k=b.q+df_bytes(DF_H,DF_H); b.v=b.k+df_bytes(DF_K,DF_H);
-    b.o=b.v+df_bytes(DF_K,DF_H); b.ff_conv=b.o+df_bytes(DF_H,DF_H);
-    b.gate=b.ff_conv+df_bytes(512,DF_H);
-    b.up=b.gate+df_bytes(DF_F,DF_H); b.down=b.up+df_bytes(DF_F,DF_H);
+    b.q=b.att_conv+df_bytes(512,DF_H,q4);
+    b.k=b.q+df_bytes(DF_H,DF_H,q4); b.v=b.k+df_bytes(DF_K,DF_H,q4);
+    b.o=b.v+df_bytes(DF_K,DF_H,q4); b.ff_conv=b.o+df_bytes(DF_H,DF_H,q4);
+    b.gate=b.ff_conv+df_bytes(512,DF_H,q4);
+    b.up=b.gate+df_bytes(DF_F,DF_H,q4); b.down=b.up+df_bytes(DF_F,DF_H,q4);
     return b;
 }
-static inline int df_mat(qx_dsp_context *ctx,const uint8_t *weight,unsigned m,unsigned n,unsigned k,
+static inline int df_mat(qx_dsp_context *ctx,unsigned q4,const uint8_t *weight,unsigned m,unsigned n,unsigned k,
                          const uint16_t *a,float *out) {
-    return qx_dsp_dense_matmul(ctx,QX_DENSE_V1,8,m,n,k,a,weight,df_bytes(n,k),out);
+    if (q4) return qx_dsp_compact_matmul(ctx,QX_TYPE_Q4_K_TILED,m,n,k,a,weight,out);
+    return qx_dsp_dense_matmul(ctx,QX_DENSE_V1,8,m,n,k,a,weight,df_bytes(n,k,0),out);
 }
 static inline void df_norm(float *out,const float *x,const float *gain,unsigned n) {
     hyper_rms_finish(x,out,gain,n,hyper_squares(x,n));
@@ -77,7 +81,7 @@ static int df_project_kv(qx_dsp_context *ctx,qx_df_state *state,const qx_df_laye
                          unsigned l,unsigned pos,unsigned m,int queries) {
     qx_df_work *w=state->work;
     unsigned width=(queries?DF_H:0)+2*DF_K;
-    int rc=df_mat(ctx,queries?b->q:b->k,m,width,DF_H,w->input,w->tmp);
+    int rc=df_mat(ctx,state->q4,queries?b->q:b->k,m,width,DF_H,w->input,w->tmp);
     if (rc) return rc;
     for (unsigned j=0;j<m;++j) {
         float *row=w->tmp+j*width;
@@ -100,7 +104,7 @@ static int qx_df_append(qx_dsp_context *ctx,qx_df_state *state,unsigned pos,unsi
     const float *norm=(const float *)state->section[0];
     const uint8_t *fc=(const uint8_t *)(norm+2*DF_H);
     for (unsigned i=0;i<DF_L;++i) {
-        int rc=df_mat(ctx,fc+i*df_bytes(DF_H,DF_H),m,DF_H,DF_H,taps[i],i?w->tmp:w->x);
+        int rc=df_mat(ctx,0,fc+i*df_bytes(DF_H,DF_H,0),m,DF_H,DF_H,taps[i],i?w->tmp:w->x);
         if (rc) return rc;
         if (i) (void)hyper_inject(w->x,1.0f,w->tmp,m*DF_H);
     }
@@ -108,7 +112,7 @@ static int qx_df_append(qx_dsp_context *ctx,qx_df_state *state,unsigned pos,unsi
     qx_half_rows(w->x,m*DF_H,w->input);
     df_angles(w,pos,m);
     for (unsigned l=0;l<DF_L;++l) {
-        qx_df_layer b=df_layer(state->section[l+1]);
+        qx_df_layer b=df_layer(state->section[l+1],state->q4);
         int rc=df_project_kv(ctx,state,&b,l,pos,m,0);
         if (rc) return rc;
     }
@@ -214,11 +218,11 @@ static inline void df_convolve(qx_df_work *w,unsigned m,const float *base,const 
 #endif
     }
 }
-static int df_prepare(qx_dsp_context *ctx,qx_df_work *w,unsigned m,const float *norm,
+static int df_prepare(qx_dsp_context *ctx,qx_df_work *w,unsigned q4,unsigned m,const float *norm,
                       const float *base,const uint8_t *projection) {
     for (unsigned j=0;j<m;++j) df_norm(w->tmp+j*DF_H,w->x+j*DF_H,norm,DF_H);
     qx_half_rows(w->tmp,m*DF_H,w->input);
-    int rc=df_mat(ctx,projection,m,512,DF_H,w->input,w->coeff);
+    int rc=df_mat(ctx,q4,projection,m,512,DF_H,w->input,w->coeff);
     if (rc) return rc;
     df_convolve(w,m,base,w->tmp,0,w->proj);
     qx_half_rows(w->proj,m*DF_H,w->input);
@@ -232,8 +236,8 @@ static int qx_df_forward(qx_dsp_context *ctx,qx_df_state *state,unsigned pos,uns
         memcpy(w->x+j*DF_H,embeddings+(j!=0)*DF_H,DF_H*sizeof(float));
     df_angles(w,pos,m);
     for (unsigned l=0;l<DF_L;++l) {
-        qx_df_layer b=df_layer(state->section[l+1]);
-        int rc=df_prepare(ctx,w,m,b.rn,b.att_base,b.att_conv);
+        qx_df_layer b=df_layer(state->section[l+1],state->q4);
+        int rc=df_prepare(ctx,w,state->q4,m,b.rn,b.att_base,b.att_conv);
         if (!rc) rc=df_project_kv(ctx,state,&b,l,pos,m,1);
         if (rc) return rc;
         df_attention_job job={w,state->kv[l],b.qn,pos,m};
@@ -252,25 +256,25 @@ static int qx_df_forward(qx_dsp_context *ctx,qx_df_state *state,unsigned pos,uns
         df_attention(&job,0,1);
 #endif
         qx_half_rows(w->attn,m*DF_H,w->input);
-        rc=df_mat(ctx,b.o,m,DF_H,DF_H,w->input,w->proj);
+        rc=df_mat(ctx,state->q4,b.o,m,DF_H,DF_H,w->input,w->proj);
         if (rc) return rc;
         df_convolve(w,m,b.att_base,w->proj,1,w->x);
-        rc=df_prepare(ctx,w,m,b.fn,b.ff_base,b.ff_conv);
-        if (!rc) rc=df_mat(ctx,b.gate,m,2*DF_F,DF_H,w->input,w->gate_up);
+        rc=df_prepare(ctx,w,state->q4,m,b.fn,b.ff_base,b.ff_conv);
+        if (!rc) rc=df_mat(ctx,state->q4,b.gate,m,2*DF_F,DF_H,w->input,w->gate_up);
         if (rc) return rc;
         for (unsigned j=0;j<m;++j) {
             const float *gate=w->gate_up+j*2*DF_F;
             qx_swiglu_half(gate,gate+DF_F,DF_F,w->input+j*DF_F);
         }
-        rc=df_mat(ctx,b.down,m,DF_H,DF_F,w->input,w->proj);
+        rc=df_mat(ctx,state->q4,b.down,m,DF_H,DF_F,w->input,w->proj);
         if (rc) return rc;
         df_convolve(w,m,b.ff_base,w->proj,1,w->x);
     }
     const float *final=(const float *)state->section[0]+DF_H;
-    const uint8_t *selector=(const uint8_t *)(final+DF_H)+DF_L*df_bytes(DF_H,DF_H);
+    const uint8_t *selector=(const uint8_t *)(final+DF_H)+DF_L*df_bytes(DF_H,DF_H,0);
     /* Only masked positions produce draft candidates. */
     for (unsigned j=1;j<m;++j) df_norm(hidden+(j-1)*DF_H,w->x+j*DF_H,final,DF_H);
     qx_half_rows(hidden,(m-1)*DF_H,w->input);
-    return df_mat(ctx,selector,m-1,QX_DF_RANK,DF_H,w->input,features);
+    return df_mat(ctx,0,selector,m-1,QX_DF_RANK,DF_H,w->input,features);
 }
 #endif

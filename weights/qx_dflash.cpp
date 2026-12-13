@@ -9,7 +9,7 @@
 #include <sys/stat.h>
 #include <unistd.h>
 
-struct qx_df_pack { uint8_t *base; };
+struct qx_df_pack { uint8_t *base; size_t bytes; };
 
 int qx_df_open(const char *path,qx_df_pack **out,char *error,size_t capacity) {
     if (!out) return -1;
@@ -22,34 +22,42 @@ int qx_df_open(const char *path,qx_df_pack **out,char *error,size_t capacity) {
     int fd=open(path,O_RDONLY|O_CLOEXEC);
     if (fd<0) return fail("cannot open companion pack");
     struct stat st{};
-    if (fstat(fd,&st) || !S_ISREG(st.st_mode) || st.st_size!=QX_DF_BYTES) {
+    if (fstat(fd,&st) || !S_ISREG(st.st_mode) ||
+        (st.st_size!=QX_DF_BYTES && st.st_size!=QX_DF_Q4_BYTES)) {
         close(fd); return fail("wrong file size");
     }
-    auto *data=static_cast<uint8_t *>(mmap(nullptr,QX_DF_BYTES,PROT_READ,MAP_PRIVATE,fd,0));
+    size_t bytes=(size_t)st.st_size;
+    auto *data=static_cast<uint8_t *>(mmap(nullptr,bytes,PROT_READ,MAP_PRIVATE,fd,0));
     close(fd);
     if (data==MAP_FAILED) return fail("mapping failed");
     try {
         auto read=[&](uint64_t off,uint8_t *dst,size_t bytes) { std::memcpy(dst,data+off,bytes); };
-        if (qx_sha256::digest(QX_DF_BYTES,read,qx_sha256::available())!=
-            "e3a669c7bf594dc125c5971a3258260c3e34ff47af6fabde25be0b00c06a1406") {
-            munmap(data,QX_DF_BYTES);
-            return fail("expected the pinned QXDFL2 v1 pack from tools/pack-dflash.py");
+        const char *expected=bytes==QX_DF_Q4_BYTES ?
+            "7587b40b64f8c69a0c107e793544dde9e51e87070700a0926cf56231c1606299" :
+            "e3a669c7bf594dc125c5971a3258260c3e34ff47af6fabde25be0b00c06a1406";
+        if (qx_sha256::digest(bytes,read,qx_sha256::available())!=expected) {
+            munmap(data,bytes);
+            return fail("expected a pinned QXDFL2 v1 or v2 pack from tools/pack-dflash.py");
         }
-        *out=new qx_df_pack{data};
+        *out=new qx_df_pack{data,bytes};
         return 0;
     } catch (...) {
-        munmap(data,QX_DF_BYTES);
+        munmap(data,bytes);
         return fail("validation allocation failed");
     }
 }
 void qx_df_close(qx_df_pack *pack) {
     if (!pack) return;
-    munmap(pack->base,QX_DF_BYTES);
+    munmap(pack->base,pack->bytes);
     delete pack;
+}
+unsigned qx_df_layer_bytes(const qx_df_pack *pack) {
+    if (!pack) return 0;
+    return pack->bytes==QX_DF_Q4_BYTES ? QX_DF_Q4_LAYER_BYTES : QX_DF_LAYER_BYTES;
 }
 const uint8_t *qx_df_section(const qx_df_pack *pack,unsigned section) {
     if (!pack || section>=QX_DF_SECTIONS) return nullptr;
-    return pack->base+QX_DF_HEADER+(section?QX_DF_GLOBAL_BYTES+(section-1)*QX_DF_LAYER_BYTES:0);
+    return pack->base+QX_DF_HEADER+(section?QX_DF_GLOBAL_BYTES+(section-1)*qx_df_layer_bytes(pack):0);
 }
 
 /* The low-rank transition depends on the preceding choice. Only 17 rows
@@ -65,7 +73,8 @@ static void codebook(const uint8_t *table,unsigned token,float *values) {
 int qx_df_select(const qx_df_pack *pack,uint32_t anchor,const qx_df_candidates *rows,
                  unsigned count,uint32_t *path,unsigned *verify_rows) {
     if (!pack || !rows || !path || !count || count>=QX_DF_BLOCK || anchor>=QX_DF_VOCAB) return -1;
-    const uint8_t *before=pack->base+QX_DF_BOOKS,*after=before+QX_DF_VOCAB*QX_DF_CODE_BYTES;
+    const uint8_t *before=pack->base+pack->bytes-2*QX_DF_VOCAB*QX_DF_CODE_BYTES;
+    const uint8_t *after=before+QX_DF_VOCAB*QX_DF_CODE_BYTES;
     constexpr float keep=0.40f;
     float survival=1;
     unsigned width=2;

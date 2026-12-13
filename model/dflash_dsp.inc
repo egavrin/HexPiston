@@ -11,7 +11,13 @@ static int df_window(qx_dsp_context *ctx,graph *g,unsigned i,const uint8_t *data
         i!=(g->df?g->df->windows:0) || (!g->df && g->mtp)) return -1;
     qx_bank_span span;
     memcpy(&span,data,sizeof(span));
-    if (span.offset || span.length!=(i?QX_DF_LAYER_BYTES:QX_DF_GLOBAL_BYTES)) return -1;
+    if (span.offset) return -1;
+    /* The first layer selects one of two fixed DMA strides. Require
+       uniform layers even if a caller bypasses host pack validation. */
+    unsigned q4=span.length==QX_DF_Q4_LAYER_BYTES;
+    if (i) {
+        if ((!q4 && span.length!=QX_DF_LAYER_BYTES) || (i>1 && g->df->state.q4!=q4)) return -1;
+    } else if (span.length!=QX_DF_GLOBAL_BYTES) return -1;
     if (!g->df) {
         g->df=calloc(1,sizeof(*g->df));
         if (!g->df) return -2;
@@ -32,6 +38,7 @@ static int df_window(qx_dsp_context *ctx,graph *g,unsigned i,const uint8_t *data
     if (lease->held) return -1;
     int rc=qx_bank_acquire(&span,lease);
     if (rc) return rc;
+    if (i==1) g->df->state.q4=q4;
     g->df->state.section[i]=lease->data;
     ++g->df->windows;
     return 0;

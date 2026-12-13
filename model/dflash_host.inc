@@ -2,7 +2,7 @@
 static int df_map(qx_model *m,const qx_df_pack *pack) {
     for (unsigned i=0;i<QX_DF_SECTIONS;++i) {
         const uint8_t *data=qx_df_section(pack,i);
-        unsigned bytes=i?QX_DF_LAYER_BYTES:QX_DF_GLOBAL_BYTES;
+        unsigned bytes=i?qx_df_layer_bytes(pack):QX_DF_GLOBAL_BYTES;
         if (!data) return -1;
         qx_hmx_bank **w=m->df_windows+i;
         TRY(qx_hmx_bank_open(m->hmx,bytes+QG_WINDOW_TAIL,w));
