@@ -72,10 +72,15 @@ typedef struct {
 } compact_bank;
 
 typedef struct {
-    float hyper[QG_X], result[QG_H], inject[4], route[QG_TOP], shared;
+    float hyper[QG_X], result[QG_H];
     uint16_t input[QG_H];
+    float inject[4], route[QG_TOP], shared;
     uint8_t expert[QG_TOP];
     uint32_t token;
+#ifdef __hexagon__
+    /* Preserve vector alignment across the entire page. */
+    uint8_t padding[64];
+#endif
 } slab_row;
 enum { SLAB_FILL, SLAB_PANELS, SLAB_PANEL_ACTIVE, SLAB_ROUTED, SLAB_GROUPED, SLAB_COMPLETE, SLAB_OUTPUT };
 enum { SLAB_SINGLE, SLAB_PREFIX, SLAB_SUFFIX, SLAB_ROUTING };

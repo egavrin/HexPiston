@@ -10,7 +10,15 @@ static int slab_open(graph *g,const qg_request *p,uint64_t *allocated) {
     memcpy(s->previous,g->previous,sizeof(s->previous));
     for (unsigned offset=0;offset<s->count;offset+=QG_CHUNK) {
         unsigned n=s->count-offset<QG_CHUNK?s->count-offset:QG_CHUNK;
+#ifdef __hexagon__
+        _Static_assert(!(sizeof(slab_row)%128 || offsetof(slab_row,input)%128 ||
+                         offsetof(slab_row,result)%128),"unaligned expert slab");
+        /* Fill writes hyper and token. Each layer saves every routing
+           field and input and clears the accumulator before grouping. */
+        s->pages[offset/QG_CHUNK]=memalign(128,n*sizeof(slab_row));
+#else
         s->pages[offset/QG_CHUNK]=calloc(n,sizeof(slab_row));
+#endif
         if (!s->pages[offset/QG_CHUNK]) goto no_memory;
         s->bytes+=(uint64_t)n*sizeof(slab_row);
     }

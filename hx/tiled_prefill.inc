@@ -169,6 +169,15 @@ static void gather_expert_pairs(void *arg,unsigned index,unsigned workers) {
         HVX_Vector *dst=job->tiles+(r/WIDTH)*(EXPERT_H/2)+i%(WIDTH/2);
         const uint16_t *even=r<job->m?job->rows[r].input:NULL;
         const uint16_t *odd=r+1<job->m?job->rows[r+1].input:NULL;
+        if (odd && !(((uintptr_t)even|(uintptr_t)odd)&127)) {
+            for (unsigned d=0;d<EXPERT_H;d+=64) {
+                HVX_VectorPair paired=Q6_W_vshuff_VVR(*(const HVX_Vector *)(odd+d),
+                                                       *(const HVX_Vector *)(even+d),-2);
+                dst[d/2]=Q6_V_lo_W(paired);
+                dst[d/2+WIDTH/2]=Q6_V_hi_W(paired);
+            }
+            continue;
+        }
         for (unsigned d=0;d<EXPERT_H;d+=64) {
             HVX_Vector a=even?qx_hvx_load(even+d):Q6_V_vzero();
             HVX_Vector b=odd?qx_hvx_load(odd+d):Q6_V_vzero();
@@ -270,6 +279,16 @@ static void finish_prefill_rows(void *arg,unsigned index,unsigned workers) {
             int odd=r+1<o->m;
             HVX_Vector sa=qx_hvx_float(a[0].scale);
             HVX_Vector sb=odd?qx_hvx_float(a[1].scale):Q6_V_vzero();
+            if (odd && !(((uintptr_t)a[0].result|(uintptr_t)a[1].result)&127)) {
+                HVX_Vector *left=(HVX_Vector *)(a[0].result+o->col);
+                HVX_Vector *right=(HVX_Vector *)(a[1].result+o->col);
+                for (unsigned j=0;j<o->columns;++j) {
+                    HVX_VectorPair y=Q6_Wsf_vcvt_Vhf(o->tiles[j*o->pitch+i]);
+                    left[j]=Q6_Vsf_vadd_VsfVsf(left[j],Q6_Vsf_vmpy_VsfVsf(sa,Q6_V_lo_W(y)));
+                    right[j]=Q6_Vsf_vadd_VsfVsf(right[j],Q6_Vsf_vmpy_VsfVsf(sb,Q6_V_hi_W(y)));
+                }
+                continue;
+            }
             for (unsigned j=0;j<o->columns;++j) {
                 HVX_VectorPair y=Q6_Wsf_vcvt_Vhf(o->tiles[j*o->pitch+i]);
                 unsigned col=o->col+j*WIDTH;
