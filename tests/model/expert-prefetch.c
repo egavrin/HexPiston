@@ -21,9 +21,10 @@ int qx_hmx_bank_slice(const qx_hmx_bank *b,uint32_t offset,uint32_t length,qx_ba
     return 0;
 }
 int qx_hmx_bank_close(qx_hmx_bank **b) { free(*b); *b=NULL; return 0; }
+static unsigned record_size=RECORD;
 int qx_pack_get(const qx_pack *pack,unsigned layer,unsigned expert,qx_pack_record *out) {
     (void)pack; (void)layer; (void)expert;
-    *out=(qx_pack_record){.bytes=RECORD};
+    *out=(qx_pack_record){.bytes=record_size};
     return 0;
 }
 
@@ -66,10 +67,13 @@ static void wait_for_suffix(void) {
 int qx_pack_read_range(const qx_pack *pack,unsigned layer,unsigned expert,uint64_t offset,void *out,size_t bytes) {
     (void)pack;
     assert(layer<LAYERS && expert<256 && offset%ROUTED_SLOT_ALIGN==0 && offset+bytes<=RECORD);
-    assert(bytes==(offset==3*ROUTED_SLOT_ALIGN?64u:(unsigned)ROUTED_SLOT_ALIGN));
+    int whole=record_size!=RECORD && bytes==record_size;
+    if (whole) assert(!offset && (uintptr_t)out%ROUTED_SLOT_ALIGN==0);
+    else assert(bytes==(offset==3*ROUTED_SLOT_ALIGN?64u:(unsigned)ROUTED_SLOT_ALIGN));
     pthread_mutex_lock(&lock);
     if (!offset) ++reads[layer][expert];
     ++ranges;
+    if (whole && expert==QG_EXPERTS-1) pthread_cond_broadcast(&changed);
     while (hold_suffix && expert>=12) pthread_cond_wait(&changed,&lock);
     if (layer==gate_layer) {
         ++gated;
@@ -81,7 +85,8 @@ int qx_pack_read_range(const qx_pack *pack,unsigned layer,unsigned expert,uint64
     }
     pthread_mutex_unlock(&lock);
     if (overlap_demand && expert==10 && !offset) wait_for_suffix();
-    memset(out,expert,bytes);
+    if (whole && expert==QG_PREDICT_MAX+1) return -5;
+    memset(out,record_size==RECORD?expert:expert+layer,bytes);
     /* One failed range is enough to fail the record. */
     if (fail_first && expert==12 && !offset) return -5;
     return (int)layer==fail_layer && expert>=12 && offset==ROUTED_SLOT_ALIGN?-5:0;
@@ -235,8 +240,48 @@ static void check_slab_window(void) {
     close_model(m);
 }
 
+/* Model a long dense projection followed by three exact requests. An
+   optional read fails, so the exact range reader must recover that row. */
+static void check_slab_tail(void) {
+    record_size=3*ROUTED_SLOT_ALIGN;
+    qx_model *m=open_slots(48);
+    routed_pool *pool=open_routed_pool(m);
+    assert(pool);
+    m->cache.batch=1;
+    const uint8_t ids[]={QG_PREDICT_MAX,QG_PREDICT_MAX+1,QG_EXPERTS-1};
+    for (unsigned l=1;l<=2;++l) {
+        queue_slab_head(m,1224);
+        struct timespec limit;
+        assert(!clock_gettime(CLOCK_REALTIME,&limit));
+        limit.tv_sec+=5;
+        pthread_mutex_lock(&lock);
+        while (!reads[l][QG_EXPERTS-1]) assert(!pthread_cond_timedwait(&changed,&lock,&limit));
+        pthread_mutex_unlock(&lock);
+        pthread_mutex_lock(&pool->lock);
+        while (pool->active || next_ahead(pool)) assert(!pthread_cond_timedwait(&pool->changed,&pool->lock,&limit));
+        pthread_mutex_unlock(&pool->lock);
+        m->layer=l;
+        qg_reply r={0};
+        r.value[QG_REPLY_PREDICT]=sizeof(ids);
+        r.value[QG_REPLY_SAME_LAYER]=1;
+        memcpy(r.value+QG_REPLY_PREDICT+1,ids,sizeof(ids));
+        queue_ahead(m,&r);
+        drain_slab_reads(m);
+        assert(!pool->active && !next_ahead(pool));
+        for (unsigned i=0;i<sizeof(ids);++i) {
+            routed_slot *s=routed_cache_find(&m->cache,l,ids[i]);
+            assert(s && s->valid==ROUTED_PREFETCHED && reads[l][ids[i]]==1+(i==1));
+            for (unsigned j=0;j<record_size;++j) assert(routed_cache_data(s)[j]==(uint8_t)(ids[i]+l));
+        }
+        uint64_t total=(uint64_t)l*QG_EXPERTS*record_size;
+        assert(m->cache.read_bytes==total && m->stats.compact_read_bytes==total && pool->activity.bytes==total);
+    }
+    close_model(m);
+    record_size=RECORD;
+}
 int main(void) {
     check_slab_window();
+    check_slab_tail();
     /* A right prediction: only layer 0 reads on demand. Expert 12 is a wrong guess in each later layer. */
     qx_model *m=open_model();
     set_prediction((const uint8_t[]){10,11,12},3);
