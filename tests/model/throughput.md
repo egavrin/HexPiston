@@ -22,6 +22,8 @@ For prompts of at least 1,024 tokens, idle readers stage the next layer during d
 
 For an 8 MiB grant with large pages, the 8,192-to-260 projections keep all nine weight strips in VTCM. Workers normalize three 32-row panels at a time and write both FP32 values for mixing and FP16 pairs for HMX. The previous panels run concurrently. The 33 predictions and output bytes matched `456ec6e` at each length.
 
+`4dab352` stores the existing FP16 outputs of eight routed experts and the shared expert in the idle dense buffers. Each worker sums a token in ascending expert order in FP32, adds the shared contribution last and updates all four residuals. On 3,340 tokens the slab grows by 2.58 MiB. A prototype with separate storage reached 329.27 and 316.98 tokens/s on the phone. The final buffer reuse and fallback have only been checked off-device.
+
 ### Earlier prefill results on 3,340 tokens
 
 The table uses the target alone and 33 predictions. Every input ID, output ID and output byte matched `5594f3a`. That control is an earlier build from this branch.
@@ -63,6 +65,8 @@ At `862da19`, the same input generated a different continuation. The target alon
 At `456ec6e` the target ran at 7.90 and 8.02 tokens/s. The Q4_K draft accepted 76 of 97 proposals in 52 rounds, reaching 9.45 and 11.08 tokens/s. Both pairs produced identical 129 IDs and bytes. For comparison with short-context results, the 77-token prompt produced 9.00 and 9.88 tokens/s with the same output length. The draft accepted 60 of 112 proposals in 68 rounds. It matched all target IDs and bytes.
 
 At `da7ab67`, the 1,224-token prompt reached 8.02 tokens/s without a draft and 10.94 with Q4_K. With `d025ed8`, the pair reached 6.24 and 10.49. All 129 predictions and output bytes matched `456ec6e` throughout. The lookahead buffer is released before these decode timings.
+
+The `d025ed8` draft run committed 128 timed tokens in 52 rounds, or 2.46 per round. Drafting took 12.2 ms and target verification including commit took 221.1 ms per round. At this acceptance rate, 30 tokens/s allows 82.1 ms for the entire round. The measured DSP service time alone was 162.4 ms per round.
 
 ### Output quality
 
@@ -168,7 +172,7 @@ for name in expert-stream int-stream prefill-tiles prefill-projection prefill-ch
 done
 ```
 
-`gdn-chunk` checks disjoint panels, every output row and all recurrent heads. Its eight-panel test matched the serial state and outputs byte for byte at 4 MiB. At 8 MiB the largest relative L2 errors were 4.93e-07 per output and 2.73e-05 per state head. The convolution ring matched exactly. `gdn-verify` checks a partial commit in the last six context slots. `expert-stream` compares ordered results against the materialized path under both 4 and 8 MiB grants and checks DMA failure ownership. The tests use simulated transfers. Only the phone runs measure end-to-end latency.
+`gdn-chunk` checks disjoint panels, every output row and all recurrent heads. Its eight-panel test matched the serial state and outputs byte for byte at 4 MiB. At 8 MiB the largest relative L2 errors were 4.93e-07 per output and 2.73e-05 per state head. The convolution ring matched exactly. `gdn-verify` checks a partial commit in the last six context slots. `expert-stream` compares ordered results against the materialized path under both 4 and 8 MiB grants and checks DMA failure ownership. `expert-stream` also checks the four residuals and router metadata for 65 tokens, including a switch to an untiled projection partway through one expert. The tests use simulated transfers. Only the phone runs measure end-to-end latency.
 
 For an independent check of the draft parameters, selector, causal attention and real five-layer projections, run `CC=clang CXX=clang++ PYTHON=python3 bash tests/dflash/checkpoint.sh /path/to/model.safetensors` with NumPy, PyTorch and the original RadixArk source. Run `bash tests/dflash/verify.sh` for prefix, rollback, EOS, clipping and CLI coverage.
 
