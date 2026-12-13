@@ -83,7 +83,8 @@ static graph *open_graph(void) {
     for (unsigned k=0;k<QG_TOP;++k) {
         if (k==MISS) continue;
         unsigned slot=QG_FIXED_SLOTS+k;
-        g->bank[slot]=(compact_bank){.spec={.key=key(selected[k]),.kind=QG_BANK_EXPERT},.data=weights+selected[k]};
+        g->bank[slot]=(compact_bank){.spec={.key=key(selected[k]),.kind=QG_BANK_EXPERT},.data=weights+selected[k],.bytes=1};
+        ++g->bank_bytes[1];
     }
     g->bank[0]=(compact_bank){.spec={.key=key(QG_EXPERTS),.kind=QG_BANK_EXPERT},.data=weights+QG_EXPERTS};
     /* The token starts as a resumed yield at the expert instruction. */
@@ -224,7 +225,7 @@ int main(void) {
         g=open_graph();
         g->running=op;g->trunk_count=1;
         assert(!prepare_rows(g,2));
-        g->count=2;g->rows[1]=g->rows[0];
+        g->count=2;g->rows[1]=g->rows[0];g->bank_bytes[1]=0;
         for (unsigned k=0;k<QG_TOP;++k) {
             g->bank[QG_FIXED_SLOTS+k].data=NULL;
             g->rows[0].experts[k]=2*k;
