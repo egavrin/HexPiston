@@ -24,8 +24,9 @@ The table uses the target alone and 33 predictions. Every input ID, output ID an
 | `8931091` | Allow a single expert to span the grouping limit | 14.174 / 14.591 | 235.64 / 228.91 |
 | `a76487a` | Prepare shared RoPE angles in parallel | 13.911 / 14.200 | 240.09 / 235.21 |
 | `48b41da` | Queue the next two expert groups while the DSP runs | 13.360 / 13.714 | 250.00 / 243.54 |
+| `ca389dc` | Fetch each worker's share of dense weights into L2 | 13.042 / 13.350 | 256.11 / 250.19 |
 
-At `48b41da` the 77 and 1,224-token prompts took 2.454 and 6.589 s (31.37 and 185.77 tokens/s). On 3,340 tokens the previous build ran at 236.62 tokens/s between the two new runs. The goal of 500 tokens/s requires 6.680 s. A separate trace of the queue measured 104 ms of reader stalls, down from 879 ms. DSP work took 12.71 s, including 3.85 s for experts and routing, 2.90 s for dense projections, 2.37 s for Gated DeltaNet and 1.27 s for sparse attention.
+At `ca389dc` the 77 and 1,224-token prompts took 2.477 and 6.381 s (31.09 and 191.83 tokens/s). On 3,340 tokens the previous build ran at 247.17 tokens/s between the two new runs. The goal of 500 tokens/s requires 6.680 s. A separate trace at `48b41da` measured 104 ms of reader stalls, down from 879 ms. DSP work took 12.71 s, including 3.85 s for experts and routing, 2.90 s for dense projections, 2.37 s for Gated DeltaNet and 1.27 s for sparse attention.
 
 The DSP knows which experts the current layer needs. It returns up to 16 future IDs in the existing reply. On prompts of at least 1,024 tokens the host also reads up to 36 low-numbered experts of the next layer before it knows the routing. These guesses cost an extra 107 MB on 3,340 tokens and 219 MB on 1,224 in the trace. The latter prompt also passed with just 720 MiB of cache (171.68 tokens/s).
 
@@ -109,7 +110,7 @@ python3 tests/model/loopback/run.py "${common[@]}" --count 33 --out /tmp/qx-long
 python3 tests/model/loopback/check-v5.py /tmp/qx-short /tmp/qx-long
 ```
 
-The CPU target and Q4_K draft at `2144108` each matched all 1,139 predictions and output bytes on the 19 prompts. The checker compares each mode independently with the frozen master. The [earlier report](https://github.com/egavrin/HexPiston/blob/81d6a78d051af994efb41e15c6cba9ada7f40e16/tests/model/throughput.md) includes draft calibration, expert cache experiments, embedding reads and individual simulator cycle counts.
+The CPU target and Q4_K draft at `48b41da` each matched all 1,139 predictions and output bytes on the 19 prompts. The checker compares each mode independently with the frozen master. The [earlier report](https://github.com/egavrin/HexPiston/blob/81d6a78d051af994efb41e15c6cba9ada7f40e16/tests/model/throughput.md) includes draft calibration, expert cache experiments, embedding reads and individual simulator cycle counts.
 
 ### Expert cache calibration
 
