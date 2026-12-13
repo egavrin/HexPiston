@@ -137,6 +137,7 @@ static int compute_ready(qx_dsp_context *ctx,graph *g,unsigned layer,uint32_t *d
     b->ready_called=1;*done=0;
     size_t heap_peak=0;
     qx_half_rows(r->mixed,QG_H,b->input);
+    b->prepared=1;
     for (unsigned k=0;k<=QG_TOP;++k) {
         unsigned e=k==QG_TOP?QG_EXPERTS:r->experts[k];
         unsigned slot=resident_slot(g,qg_expert_key(layer,e),QG_BANKS);

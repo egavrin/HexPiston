@@ -139,9 +139,17 @@ typedef struct {
     uint32_t length;
 } routed_stage_record;
 typedef struct {
-    float ready[QG_TOP+1][QG_H];
-    uint16_t input[QG_H];
-    unsigned checked,ready_called,ready_mask,filled,group_end;
+    /* READY runs only on ordinary decode. Verification instead needs a
+       gather area for rows that selected the same expert. Both layouts
+       retain the converted input until the next router resets prepared. */
+    union {
+        struct { float ready[QG_TOP+1][QG_H],single[QG_H]; uint16_t input[QG_H]; };
+        struct {
+            uint16_t converted[QG_MTP_RESIDENT_ROWS*QG_H],gathered[QG_MTP_RESIDENT_ROWS*QG_H];
+            float output[QG_MTP_RESIDENT_ROWS*QG_H];
+        };
+    };
+    unsigned prepared,checked,ready_called,ready_mask,filled,group_end;
     unsigned indexed;
     uint8_t selected[QG_EXPERTS];
     routed_stage_record stage[QG_RESUME_REFS];
@@ -1187,7 +1195,7 @@ static void route_scores(float *scores,const float *x,const void *w,int bf16) {
 /* Keep the aligned activation tile on the 256 KiB queue stack. A worker
    owns only its partition of the output and reads the same six rows. */
 static __attribute__((noinline)) void route(qx_dsp_context *ctx,graph *g,const void *w,int bf16,uint32_t *ids) {
-    if (g->batch) g->batch->indexed=0;
+    if (g->batch) g->batch->indexed=g->batch->prepared=0;
 #if defined(__HEXAGON_ARCH__) && __HEXAGON_ARCH__ >= 81
     float input[QX_INT_MAX_ROWS][QG_H] __attribute__((aligned(128)));
     float tile[QX_INT_MAX_ROWS][QG_EXPERTS+1];
@@ -1242,18 +1250,39 @@ static int expert(qx_dsp_context *ctx,graph *g,unsigned id,const uint8_t *w,cons
         else for (unsigned k=0; k<QG_TOP; ++k) if (r->experts[k]==id) { picked[m]=j; scales[m++]=r->route[k]; break; }
     }
     if (!m) return -1;
-    uint16_t *a=graph_malloc(g,2*m*QG_H); float *y=graph_malloc(g,4*m*QG_H);
-    int rc=-2;
-    if (a && y) {
-        for (unsigned j=0; j<m; ++j) qx_half_rows(g->rows[picked[j]].mixed,QG_H,a+j*QG_H);
-        rc=source ? qx_dsp_extended_expert(ctx,m,a,source,length,types,y) : qx_dsp_compact_expert(ctx,m,a,w,types,y);
-        unsigned workspace=qx_dsp_workspace_bytes(ctx);
-        if (workspace>g->peak_vtcm) g->peak_vtcm=workspace;
-        if (!rc) record_peak(g,m*6u*QG_H+qx_dsp_expert_heap_bytes(ctx));
-        if (!rc) for (unsigned j=0;j<m;++j)
+    routed_batch *b=g->batch;
+    int resident=b && g->count<=QG_MTP_RESIDENT_ROWS &&
+        (g->running==QG_DECODE_START || g->running==QG_VERIFY_START || g->running==QG_REPLAY_START);
+    uint16_t *a;float *y;
+    if (resident) {
+        uint16_t *rows=g->count==1?b->input:b->converted;
+        y=g->count==1?b->single:b->output;
+        if (!b->prepared) {
+            for (unsigned j=0;j<g->count;++j) qx_half_rows(g->rows[j].mixed,QG_H,rows+j*QG_H);
+            b->prepared=1;
+        }
+        /* The picks are strictly increasing. Single-row and contiguous
+           runs (including the shared expert) need no gather or copy. */
+        if (picked[m-1]-picked[0]+1==m) a=rows+picked[0]*QG_H;
+        else {
+            a=b->gathered;
+            for (unsigned j=0;j<m;++j) memcpy(a+j*QG_H,rows+picked[j]*QG_H,2*QG_H);
+        }
+    } else {
+        a=graph_malloc(g,2*m*QG_H);y=graph_malloc(g,4*m*QG_H);
+        if (!a || !y) { free(a);free(y);return -2; }
+        for (unsigned j=0;j<m;++j) qx_half_rows(g->rows[picked[j]].mixed,QG_H,a+j*QG_H);
+    }
+    int rc=source ? qx_dsp_extended_expert(ctx,m,a,source,length,types,y) : qx_dsp_compact_expert(ctx,m,a,w,types,y);
+    unsigned workspace=qx_dsp_workspace_bytes(ctx);
+    if (workspace>g->peak_vtcm) g->peak_vtcm=workspace;
+    if (!rc) {
+        record_peak(g,(resident?0:m*6u*QG_H)+qx_dsp_expert_heap_bytes(ctx));
+        for (unsigned j=0;j<m;++j)
             hyper_inject(g->rows[picked[j]].result,scales[j],y+j*QG_H,QG_H);
     }
-    free(a); free(y); return rc;
+    if (!resident) { free(a);free(y); }
+    return rc;
 }
 
 
