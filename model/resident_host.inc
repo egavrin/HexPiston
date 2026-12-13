@@ -113,7 +113,8 @@ static int resident_plan(qx_model *m,unsigned start,const uint32_t *ids,unsigned
             double start=now();
             settle_ahead(m,&reply);
             TRY(refill_layer(m,&reply,ordinary,publish,NULL,NULL,&bytes));
-            queue_ahead(m,&reply);
+            /* A direct reference refill already queued its exact suffix. */
+            if (!bytes || !exact_suffix(&reply)) queue_ahead(m,&reply);
             m->stats.routed_refill_us+=(uint64_t)((now()-start)*1e6);
         } else if (reply.kind==QG_NEED_BANK) {
             unsigned key=reply.value[0];

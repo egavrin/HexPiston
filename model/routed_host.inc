@@ -278,6 +278,18 @@ static unsigned exact_suffix(const qg_reply *reply) {
     unsigned n=reply->value[QG_REPLY_PREDICT];
     return reply->value[QG_REPLY_SAME_LAYER]==1 && n<=QG_PREDICT_MAX ? n : 0;
 }
+static void queue_ahead(qx_model *m,const qg_reply *reply);
+/* Under the pool lock. Never expose a partially filled or failed slot. */
+static void publish_ahead(qx_model *m,routed_ahead *a) {
+    if (a->state!=AHEAD_DONE) return;
+    if (a->rc) *a->slot=(routed_slot){0};
+    else {
+        a->slot->valid=ROUTED_PREFETCHED;
+        m->cache.read_bytes+=a->bytes;
+        m->stats.compact_read_bytes+=a->bytes;
+    }
+    a->state=AHEAD_FREE;
+}
 /* A job without data needs a cache slot. Without one, read_layer reads nothing and returns ROUTED_NO_SLOT. */
 enum { ROUTED_NO_SLOT=-3 };
 static int read_layer(qx_model *m,const qg_reply *reply,routed_read jobs[QG_TOP],int run_ready,routed_io *usage) {
@@ -321,12 +333,21 @@ static int read_layer(qx_model *m,const qg_reply *reply,routed_read jobs[QG_TOP]
     }
     /* The host pins cache hits in place. Without a read or a stage
        copy, READY would just move work from RESUME to an extra RPC. */
-    if (!work) return 0;
+    int early=!usage && !jobs[0].data && exact_suffix(reply);
+    if (!work) {
+        if (early) queue_ahead(m,reply);
+        return 0;
+    }
     routed_reader workers[ROUTED_READERS]={0};
     for (unsigned i=0;i<ROUTED_READERS;++i)
         workers[i]=(routed_reader){.model=m,.jobs=jobs,.layer=m->layer,.count=reply->count};
     routed_pool *pool=open_routed_pool(m);
-    if (pool) queue_reads(pool,workers);
+    if (pool) {
+        queue_reads(pool,workers);
+        /* All primary slots are reserved. As soon as the last demand
+           range is claimed, idle readers may start the exact suffix. */
+        if (early) queue_ahead(m,reply);
+    }
     else {
         routed_reader *r=workers;
         uint8_t *bounce=NULL; size_t bounce_bytes=0;
@@ -349,6 +370,13 @@ static int read_layer(qx_model *m,const qg_reply *reply,routed_read jobs[QG_TOP]
     double ready_end=now();
     uint64_t overlap_us;
     int read_status=finish_reads(m,pool,workers,ready_start,ready_end,&overlap_us,usage);
+    if (early && pool) {
+        /* Fold completed records into this RESUME without waiting for
+           any outstanding ones. pin_references stops at the first gap. */
+        pthread_mutex_lock(&pool->lock);
+        for (unsigned i=0;i<AHEAD_LIMIT;++i) publish_ahead(m,pool->ahead+i);
+        pthread_mutex_unlock(&pool->lock);
+    }
     if (run_ready && reply->value[QG_REPLY_READY]) {
         m->stats.routed_ready_rpc_us+=(uint64_t)((ready_end-ready_start)*1e6);
         m->stats.routed_overlap_us+=overlap_us;
@@ -551,14 +579,7 @@ static void settle_ahead(qx_model *m,const qg_reply *reply) {
                 while (a->state!=AHEAD_DONE) pthread_cond_wait(&pool->changed,&pool->lock);
                 ++m->stats.prefetch_joined;
             }
-            if (a->state!=AHEAD_DONE) continue;
-            if (a->rc) *a->slot=(routed_slot){0};
-            else {
-                a->slot->valid=ROUTED_PREFETCHED;
-                m->cache.read_bytes+=a->bytes;
-                m->stats.compact_read_bytes+=a->bytes;
-            }
-            a->state=AHEAD_FREE;
+            publish_ahead(m,a);
         }
         pthread_mutex_unlock(&pool->lock);
         if (start) m->stats.prefetch_join_us+=(uint64_t)((now()-start)*1e6);
@@ -579,11 +600,13 @@ static void queue_ahead(qx_model *m,const qg_reply *reply) {
     unsigned layer=m->layer+!same;
     if (!pool || !n || n>QG_PREDICT_MAX || same>1 || layer>=40) return;
     const uint8_t *ids=(const uint8_t *)(reply->value+QG_REPLY_PREDICT+1);
+    /* Demand workers may still be setting valid in finish_job. Protect
+       both the initial hit scan and the subsequent reservations. */
+    pthread_mutex_lock(&pool->lock);
     for (unsigned i=0;i<n;++i) {
         routed_slot *s=routed_cache_find(&m->cache,layer,ids[i]);
         if (s && s->valid!=ROUTED_PREFETCHING) s->batch=m->cache.batch;
     }
-    pthread_mutex_lock(&pool->lock);
     unsigned free_entry=0,queued=0;
     for (unsigned i=0;i<n;++i) {
         if (routed_cache_find(&m->cache,layer,ids[i])) continue;
