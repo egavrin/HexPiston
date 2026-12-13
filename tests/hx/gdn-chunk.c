@@ -45,7 +45,7 @@ static void check_factors(void) {
             worst=fmax(worst,fabs(beta[h]-qx_sigmoid(zs[h])));
         }
     }
-    printf("gates=8192 max_abs=%.9g\\n",worst);
+    printf("gates=8192 max_abs=%.9g\n",worst);
     assert(worst<2e-6);
 }
 int main(void) {
@@ -102,7 +102,7 @@ int main(void) {
     for (unsigned j=0;j<64;++j) max_row=fmax(max_row,error(chunk[j].core,serial[j].core,4096));
     for (unsigned h=0;h<32;++h)
         max_head=fmax(max_head,error(final_state.memory[h][0],seed_state.memory[h][0],128*128));
-    printf("two_chunks max_output_rel_l2=%.8g max_state_rel_l2=%.8g\\n",max_row,max_head);
+    printf("two_chunks max_output_rel_l2=%.8g max_state_rel_l2=%.8g\n",max_row,max_head);
     assert(max_row<1e-4 && max_head<1e-4 && !pending);
     assert(!qx_dsp_release(&ctx));
     puts("PASS GDN recurrent state, causal convolution and all 128 rows");

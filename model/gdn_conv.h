@@ -26,15 +26,38 @@ static inline HVX_Vector gdn_exp_nonpositive(HVX_Vector x) {
     return Q6_V_vmux_QVV(tiny,Q6_V_vzero(),Q6_Vw_vadd_VwVw(p,exponent));
 }
 
-/* sigmoid(x) from t=exp(-|x|): 1/(1+t) for x >= 0, t/(1+t) otherwise. The reciprocal of 1+t in [1,2] starts
-   from a linear guess (error 1/17) and takes three Newton steps. */
-static inline HVX_Vector gdn_sigmoid(HVX_Vector x) {
-    HVX_Vector t=gdn_exp_nonpositive(Q6_V_vor_VV(x,gdn_word(0x80000000u)));
-    HVX_Vector d=Q6_Vsf_vadd_VsfVsf(t,gdn_float(1.0f)), two=gdn_float(2.0f);
+/* Newton reciprocal for d in [1,2], initial relative error <= 1/17. */
+static inline HVX_Vector gdn_reciprocal(HVX_Vector d) {
+    HVX_Vector two=gdn_float(2.0f);
     HVX_Vector y=Q6_Vsf_vsub_VsfVsf(gdn_float(24.0f/17),Q6_Vsf_vmpy_VsfVsf(d,gdn_float(8.0f/17)));
     for (unsigned i=0;i<3;++i) y=Q6_Vsf_vmpy_VsfVsf(y,Q6_Vsf_vsub_VsfVsf(two,Q6_Vsf_vmpy_VsfVsf(d,y)));
+    return y;
+}
+
+/* sigmoid(x) from t=exp(-|x|): 1/(1+t) for x >= 0, t/(1+t) otherwise. */
+static inline HVX_Vector gdn_sigmoid(HVX_Vector x) {
+    HVX_Vector t=gdn_exp_nonpositive(Q6_V_vor_VV(x,gdn_word(0x80000000u)));
+    HVX_Vector y=gdn_reciprocal(Q6_Vsf_vadd_VsfVsf(t,gdn_float(1.0f)));
     HVX_VectorPred negative=Q6_Q_vcmp_gt_VsfVsf(Q6_V_vzero(),x);
     return Q6_V_vmux_QVV(negative,Q6_Vsf_vmpy_VsfVsf(t,y),y);
+}
+
+/* Compute all 32 decays and update gates for one row. All pinned rates
+   are negative. softplus(x) = max(x,0) + log(1+t), t=exp(-|x|).
+   With z=t/(2+t) <= 1/3, the odd series 2*atanh(z) through z^13
+   has remainder below 1.1e-8 and preserves small negative-tail inputs. */
+static inline void gdn_factors(const float *rate,const float *alpha,const float *gate,float *decay,float *beta) {
+    HVX_Vector x=*(const HVX_UVector *)alpha;
+    HVX_Vector t=gdn_exp_nonpositive(Q6_V_vor_VV(x,gdn_word(0x80000000u)));
+    HVX_Vector half=Q6_Vsf_vmpy_VsfVsf(t,gdn_float(0.5f));
+    HVX_Vector z=Q6_Vsf_vmpy_VsfVsf(half,gdn_reciprocal(Q6_Vsf_vadd_VsfVsf(half,gdn_float(1))));
+    HVX_Vector z2=Q6_Vsf_vmpy_VsfVsf(z,z);
+    static const float coeff[]={2.0f/13,2.0f/11,2.0f/9,2.0f/7,2.0f/5,2.0f/3,2.0f};
+    HVX_Vector y=gdn_float(coeff[0]);
+    for (unsigned i=1;i<7;++i) y=Q6_Vsf_vadd_VsfVsf(gdn_float(coeff[i]),Q6_Vsf_vmpy_VsfVsf(y,z2));
+    y=Q6_Vsf_vadd_VsfVsf(Q6_Vsf_vmax_VsfVsf(x,Q6_V_vzero()),Q6_Vsf_vmpy_VsfVsf(y,z));
+    *(HVX_UVector *)decay=gdn_exp_nonpositive(Q6_Vsf_vmpy_VsfVsf(*(const HVX_UVector *)rate,y));
+    *(HVX_UVector *)beta=gdn_sigmoid(*(const HVX_UVector *)gate);
 }
 
 /* out[i] *= sigmoid(z[i]) for n a multiple of 32. */
