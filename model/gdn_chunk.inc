@@ -190,3 +190,47 @@ static void gdn_update_chunk(delta_cache *cache,const float *w,unsigned pos,toke
     if (ctx) qx_workers_run(ctx,gdn_gate_chunk,&job);
     else gdn_gate_chunk(&job,0,1);
 }
+
+#ifdef QG_GDN_HVX
+/* A worker owns two complete heads per Q/K group. Only the first row
+   reads the old FP32 state, and only the last one writes it back. */
+typedef struct {
+    delta_cache *cache;
+    const float *w;
+    unsigned pos;
+    token_row *panel[2];
+    float (*local)[128][128];
+} gdn_vtcm_job;
+static void gdn_vtcm_heads(void *arg,unsigned index,unsigned workers) {
+    const gdn_vtcm_job *job=arg;
+    const float *a=job->w+8192*4,*dt=a+32,*norm=dt+32;
+    float (*local)[128]=job->local[index];
+    for (unsigned g=index;g<16;g+=workers) {
+        for (unsigned i=0;i<2;++i)
+            gdn_prepare_group(job->cache,job->w,job->pos+i*QG_CHUNK,QG_CHUNK,job->panel[i],g);
+        for (unsigned h=g;h<32;h+=16) {
+            HVX_Vector carry[4];
+            float (*memory)[128]=job->cache->memory[h];
+            for (unsigned j=0;j<GDN_TOKENS;++j) {
+                token_row *r=job->panel[j/QG_CHUNK]+j%QG_CHUNK;
+                const float *q=r->qkv+128*g,*k=q+2048,*v=r->qkv+4096+128*h;
+                float *out=r->core+128*h;
+                float beta=qx_sigmoid(r->ba[h]),decay=gdn_decay(a[h],r->ba[h+32]+dt[h]);
+                const float *next=j+1<GDN_TOKENS?
+                    job->panel[(j+1)/QG_CHUNK][(j+1)%QG_CHUNK].qkv+2048+128*g:NULL;
+                gdn_recurrence_from_hvx(next?local:memory,j?local:memory,q,k,v,beta,decay,
+                                        out,NULL,next,carry,j!=0,1);
+                gdn_gate(out,norm,v+4096);
+            }
+        }
+    }
+}
+static int gdn_vtcm_chunk(qx_dsp_context *ctx,delta_cache *cache,const float *w,unsigned pos,
+                          token_row *first,token_row *second) {
+    if (!ctx || !ctx->locked || !ctx->vtcm ||
+        ctx->vtcm_bytes<QX_GDN_HMX_WORKSPACE+QX_WORKER_MAX*sizeof(cache->memory[0])) return 0;
+    gdn_vtcm_job job={cache,w,pos,{first,second},(void *)(ctx->vtcm+QX_GDN_HMX_WORKSPACE)};
+    qx_workers_run(ctx,gdn_vtcm_heads,&job);
+    return 1;
+}
+#endif

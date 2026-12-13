@@ -996,6 +996,10 @@ static int gdn_group(qx_dsp_context *ctx,graph *g,unsigned layer,const float *w)
     if (rc) return rc;
     if (enabled) {
         for (unsigned i=0;i<s->group_panels;i+=2) {
+#ifdef QG_GDN_HVX
+            if (gdn_vtcm_chunk(ctx,g->delta[layer],w,g->pos+i*QG_CHUNK,slab_group_rows(g,i),
+                               slab_group_rows(g,i+1))) continue;
+#endif
             gdn_update_chunk(g->delta[layer],w,g->pos+i*QG_CHUNK,slab_group_rows(g,i),
                              slab_group_rows(g,i+1),s->gdn_scratch,ctx);
             ++s->gdn_hmx_chunks;
