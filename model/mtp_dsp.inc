@@ -106,9 +106,10 @@ static void mtp_prefix_commit(qx_dsp_context *ctx,graph *g,unsigned used) {
     (void)ctx;
     mtp_commit_states(&job,0,1);
 #endif
-    for (unsigned j=used;j<s->verifying;++j) {
+    for (unsigned j=used;j<s->verifying && j<used+9;++j) {
         unsigned p=(base+j)%9;
-        qx_copy_bytes(g->ple_history[p],s->ple[p],sizeof(s->ple[p]));
+        const float *src=j<9?s->ple[p]:s->prefix->overwritten_ple[j-9];
+        qx_copy_bytes(g->ple_history[p],src,sizeof(s->ple[p]));
     }
     memcpy(g->previous,s->previous,sizeof(g->previous));
     for (unsigned j=0;j<used;++j) advance_previous(g->previous,g->rows[j].token);

@@ -97,8 +97,9 @@ typedef struct { uint32_t op; qg_request p; } qg_instruction;
    A DFlash verifier can return fewer picks than input rows only when
    its last pick differs from the following proposed ID. The last two
    words record target logits evaluated and prefix commit capability. */
-enum { QG_VERIFY_LOGITS=18, QG_VERIFY_CAPABILITIES=19, QG_VERIFY_CAN_COMMIT_PREFIX=1 };
 enum { QG_TIME_HEAD,QG_TIME_DENSE,QG_TIME_MOE,QG_TIME_GDN,QG_TIME_QSA,QG_TIME_COUNT };
+enum { QG_VERIFY_LOGITS=QX_DF_VERIFY+2*QG_TIME_COUNT+1,
+       QG_VERIFY_CAPABILITIES=QG_VERIFY_LOGITS+1, QG_VERIFY_CAN_COMMIT_PREFIX=1 };
 /* A resident PLE panel carries the two preceding tokens in value[0..1]
    and a 16-bit mask of missing heads per input in value[2..]. The reply
    count is the total number of missing heads. Resume supplies their Q8
@@ -113,11 +114,11 @@ enum { QG_REPLY_READY=QG_TOP, QG_REPLY_STAGE_REFUSED=1u<<14, QG_REPLY_STAGE_HELD
 enum { QG_PUBLISH_INLINE=0, QG_PUBLISH_SHARED=2 };
 /* An expert wait carries optional read-ahead IDs, one byte each after
    value[QG_REPLY_PREDICT]. An ordinary decode predicts the next layer.
-   Verify and replay use all nine words between the count and the final
+   Verify and replay use the nine words between the count and the same-layer
    tag for up to 36 missing IDs in execution order. Slabs use just four
    words for two future groups and keep QG_SLAB_CAN_REF independent.
    Verify result counters in the last words are only present on QG_DONE. */
-enum { QG_REPLY_WORDS=20, QG_REPLY_PREDICT=QG_REPLY_READY+1, QG_REPLY_SAME_LAYER=QG_REPLY_WORDS-1,
+enum { QG_REPLY_WORDS=QG_VERIFY_CAPABILITIES+1, QG_REPLY_PREDICT=QG_REPLY_READY+1, QG_REPLY_SAME_LAYER=19,
        QG_PREDICT_MAX=4*(QG_REPLY_SAME_LAYER-QG_REPLY_PREDICT-1), QG_PREDICT_TOP=12 };
 /* A decode, verify, replay or negotiated slab resume of an expert wait
    carries one qg_expert_ref for each key of the wait, in order.
@@ -154,7 +155,7 @@ static inline unsigned qg_df_head_rows(uint32_t mask) {
 }
 typedef struct {
     uint32_t count;
-    qx_df_candidates row[QX_DF_VERIFY-1];
+    qx_df_candidates row[QX_DF_PROPOSE-1];
 } qg_df_reply;
 /* In an expert wait only, this otherwise unused word permits FD references
    immediately after the zero generation in a slab resume. No bit means use

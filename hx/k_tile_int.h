@@ -101,7 +101,7 @@ static inline __attribute__((always_inline)) void k_tile_q3_group(const HVX_Vect
     }
 }
 
-/* Project m rows (1 to QX_INT_MAX_ROWS) through n tiled rows (a multiple of 32) of Q2_K (base 10), Q3_K (11) or Q4_K (12).
+/* Project m rows (1 to QX_INT_MAX_ROWS per group) through n tiled rows (a multiple of 32) of Q2_K (base 10), Q3_K (11) or Q4_K (12).
    Row j writes out[j*stride] to out[j*stride+n-1]. Each code vector is decoded once for all rows.
    Each block takes d*acc - dmin*low in float, times the activation scale of the block. */
 static inline __attribute__((always_inline)) void k_tile_matmul_rows(unsigned base, int aligned, unsigned n, unsigned k,
@@ -233,9 +233,9 @@ static inline void k_tile_matmul(unsigned base, unsigned n, unsigned k, const ui
                               : k_tile_matmul_rows(12, 0, n, k, tile, rows, M, out, stride))
 #define K_TILE_Q3(M) (aligned ? k_tile_matmul_rows(11, 1, n, k, tile, rows, M, out, stride) \
                               : k_tile_matmul_rows(11, 0, n, k, tile, rows, M, out, stride))
-    if (base == 10) QX_INT_ROWS(m, K_TILE_Q2);
-    else if (base == 11) QX_INT_ROWS(m, K_TILE_Q3);
-    else QX_INT_ROWS(m, K_TILE_Q4);
+    if (base == 10) QX_INT_ROWS(m, K_TILE_Q2, rows, 1, out, stride);
+    else if (base == 11) QX_INT_ROWS(m, K_TILE_Q3, rows, 1, out, stride);
+    else QX_INT_ROWS(m, K_TILE_Q4, rows, 1, out, stride);
 #undef K_TILE_Q3
 #undef K_TILE_Q2
 #undef K_TILE_Q4

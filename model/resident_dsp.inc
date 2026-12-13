@@ -397,10 +397,18 @@ static int graph_command(qx_dsp_context *ctx,void **state,uint32_t op,const void
     return command_impl(ctx,state,op,input,ni,output,no,NULL);
 }
 int qx_dsp_graph_command(qx_dsp_context *ctx,void **state,uint32_t op,const void *input,size_t ni,void *output,size_t no) {
+#ifdef __hexagon__
+    const graph *g=state?*state:NULL;
+    if (ctx) ctx->verifying=(op==QG_VERIFY_START || op==QG_REPLAY_START ||
+                             (g && (g->running==QG_VERIFY_START || g->running==QG_REPLAY_START)));
+#endif
     int rc=graph_command(ctx,state,op,input,ni,output,no);
     int keep=!rc && graph_keeps_workspace(*state);
 #ifdef __hexagon__
-    if (ctx) ctx->keep_workspace=keep;
+    if (ctx) {
+        ctx->verifying=0;
+        ctx->keep_workspace=keep;
+    }
 #else
     (void)keep;
 #endif

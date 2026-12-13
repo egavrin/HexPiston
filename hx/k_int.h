@@ -173,10 +173,10 @@ static inline void k_int_matmul(unsigned type, unsigned n, unsigned k, const uin
 #define K_INT_Q4(M) k_int_matmul_rows(12, n, k, raw, rows, M, out, stride)
 #define K_INT_Q5(M) k_int_matmul_rows(13, n, k, raw, rows, M, out, stride)
 #define K_INT_Q6(M) k_int_matmul_rows(14, n, k, raw, rows, M, out, stride)
-    if (type == 10) QX_INT_ROWS(m, K_INT_Q2);
-    else if (type == 12) QX_INT_ROWS(m, K_INT_Q4);
-    else if (type == 13) QX_INT_ROWS(m, K_INT_Q5);
-    else QX_INT_ROWS(m, K_INT_Q6);
+    if (type == 10) QX_INT_ROWS(m, K_INT_Q2, rows, 1, out, stride);
+    else if (type == 12) QX_INT_ROWS(m, K_INT_Q4, rows, 1, out, stride);
+    else if (type == 13) QX_INT_ROWS(m, K_INT_Q5, rows, 1, out, stride);
+    else QX_INT_ROWS(m, K_INT_Q6, rows, 1, out, stride);
 #undef K_INT_Q2
 #undef K_INT_Q4
 #undef K_INT_Q5

@@ -6,6 +6,7 @@
 #include <HAP_perf.h>
 #include "qx_hmx.h"
 #include "row_cache.h"
+#include "int_row.h"
 #ifdef QX_PREFILL_PROFILE
 #include "prefill_profile.h"
 #include <HAP_perf.h>
@@ -75,7 +76,7 @@ struct qx_dsp_context {
     void *heap_owner;
     int (*release_optional_heap)(void *);
     /* A command sets this to keep the VTCM and HMX resource for the next command of the session. */
-    int keep_workspace;
+    int keep_workspace, verifying;
 };
 static inline int qx_dsp_release_optional_heap(qx_dsp_context *ctx) {
     return ctx->release_optional_heap && ctx->release_optional_heap(ctx->heap_owner);
@@ -101,9 +102,14 @@ extern "C" {
 typedef int (*qx_record_consumer)(void *owner,unsigned index,const uint8_t *data);
 int qx_dsp_record_stream(qx_dsp_context *ctx,const uint64_t *sources,unsigned n,unsigned bytes,unsigned prefill_rows,
                          qx_record_consumer consume,void *owner,int *handled);
+enum { QX_EXPERT_INPUTS=4*QX_INT_MAX_ROWS };
+/* Verification and replay must use the arithmetic of a single decode,
+   including a partial final group. Prefill keeps its existing cutover. */
+static inline unsigned qx_int_limit(const qx_dsp_context *ctx) {
+    return ctx && ctx->verifying ? QX_EXPERT_INPUTS : QX_INT_MAX_ROWS;
+}
 /* Strictly increasing token indices and their matching router weights.
    A successful call can consume a prefix. Resume at the first unused ID. */
-enum { QX_EXPERT_INPUTS=6 };
 typedef struct {
     unsigned count;
     uint8_t pick[QX_EXPERT_INPUTS];

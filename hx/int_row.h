@@ -10,11 +10,17 @@
 /* The integer kernels take one to QX_INT_MAX_ROWS activation rows in one weight pass. */
 enum { QX_INT_ROW_K = 8192, QX_INT_MAX_ROWS = 6 };
 
-/* Expand call(M) for a constant M equal to m (1 to QX_INT_MAX_ROWS), so that the compiler keeps
-   the accumulators of each row count in registers. */
-#define QX_INT_ROWS(m, call) do { switch (m) { \
+/* Each call uses a constant row count so the accumulators stay in
+   registers. A wide verification reuses the current DMA panel for
+   the next group, advancing only the activation and output pointers. */
+#define QX_INT_ROWS(m, call, a, step, y, stride) do { \
+    unsigned live = (m) > QX_INT_MAX_ROWS ? QX_INT_MAX_ROWS : (m); \
+    switch (live) { \
     case 1: call(1); break; case 2: call(2); break; case 3: call(3); break; \
-    case 4: call(4); break; case 5: call(5); break; default: call(6); break; } } while (0)
+    case 4: call(4); break; case 5: call(5); break; default: call(6); break; } \
+    if (live == (m)) break; \
+    (a) += live*(step); (y) += live*(stride); (m) -= live; \
+} while (1)
 
 /* One activation row as one 8-bit pass. Value i of group g in 256-value block b is
    scale[b]*u*code, with u = unit of group g, 1 to QX_INT_UNIT. scale[b] is the peak of the block over

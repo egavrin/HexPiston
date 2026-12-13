@@ -71,7 +71,7 @@ static int slab_ple_work(routed_pool *pool) {
     return 1;
 }
 
-/* A resident block has at most 96 requested rows. Partition its distinct
+/* Each resident token requests up to 16 PLE rows. Partition distinct
    reads across the existing pool. A stack batch stays live until the last
    worker has published its result, including on an I/O error. */
 static int read_ple_demand(qx_model *m,uint32_t *ids,unsigned n,uint8_t *out) {

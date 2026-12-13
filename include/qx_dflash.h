@@ -13,8 +13,8 @@ enum {
     QX_DF_H=2048, QX_DF_F=6144, QX_DF_LAYERS=5, QX_DF_SECTIONS=1+QX_DF_LAYERS,
     QX_DF_WINDOW=2048, QX_DF_HEAD=128, QX_DF_KV=256, QX_DF_RANK=256,
     QX_DF_VOCAB=248320, QX_DF_MASK=248077, QX_DF_BLOCK=8, QX_DF_TOP=16,
-    /* The target integer kernels can share a weight pass across six rows. */
-    QX_DF_VERIFY=6,
+    /* The neural draft takes six rows. A history match can supply four such groups. */
+    QX_DF_PROPOSE=6, QX_DF_VERIFY=4*QX_DF_PROPOSE,
     QX_DF_HEADER=128, QX_DF_CODE_BYTES=QX_DF_RANK/32*34,
     QX_DF_GLOBAL_BYTES=2*QX_DF_H*4+(5*QX_DF_H+QX_DF_RANK)*(QX_DF_H/32*34),
     QX_DF_LAYER_FIXED=(10*QX_DF_H+2*QX_DF_HEAD)*4,

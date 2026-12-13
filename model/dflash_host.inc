@@ -89,15 +89,19 @@ static int df_round(qx_model *m,uint32_t anchor,unsigned n,int stop,uint32_t *ou
     unsigned base=m->position;
     TRY(df_project_committed(m));
     uint32_t inputs[QX_DF_VERIFY]={anchor},picks[QX_DF_VERIFY];
+    /* A 24-token match permits a wide pass. With 12 matching tokens
+       propose up to six. With six, require agreement with the draft. */
+    int lookup=n>QX_DF_PROPOSE && df_complete(m,inputs,n,1,QX_DF_VERIFY);
+    if (!lookup) {
+        if (n>QX_DF_PROPOSE) n=QX_DF_PROPOSE;
+        lookup=df_complete(m,inputs,n,1,2*QX_DF_PROPOSE);
+    }
     unsigned width=n,vocab=0;
-    /* Two matching blocks can propose on their own. For one block
-       require agreement with the draft, including its first prediction. */
-    int lookup=df_complete(m,inputs,n,1,2*QX_DF_VERIFY);
     if (!lookup) {
         TRY(df_propose(m,inputs,n,&width,&vocab));
         if (m->df_disabled) return df_one(m,anchor,out,emitted);
         if (!width || width>n) return -1;
-        if (width<n && df_complete(m,inputs,n,width<2?2:width,QX_DF_VERIFY)) {
+        if (width<n && df_complete(m,inputs,n,width<2?2:width,QX_DF_PROPOSE)) {
             lookup=1;
             width=n;
         }

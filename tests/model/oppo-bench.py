@@ -71,6 +71,7 @@ def draft_stats(log, result, fixed=False, full_head=False):
         raise ValueError("draft was requested but unavailable")
     rows = verified = accepted = emitted = vocabulary = rounds = target_logits = anchors = 0
     lookups = skipped = 0
+    wide = re.search(r"^draft=dflash2_\w+ max_verify_rows=24$", log, re.MULTILINE)
     for line in log.splitlines():
         if not line.startswith("dflash_round "):
             continue
@@ -81,7 +82,8 @@ def draft_stats(log, result, fixed=False, full_head=False):
                                     "prefix_commit", "replay_rows", "draft_rows", "draft_vocab"))
         except KeyError as e:
             raise ValueError(f"incomplete verification record: {line}") from e
-        limit = min(6, total - emitted)
+        # Only an independent history lookup can fill more than one group.
+        limit = min(24 if wide and not size and n > 6 else 6, total - emitted)
         lookup = fields.get("lookup", 0)
         if (base != result["prompt_tokens"] + emitted or limit < 2
                 or not 1 <= n <= limit or proposed != n - 1 or not 1 <= used <= n

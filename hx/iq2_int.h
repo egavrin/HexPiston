@@ -108,8 +108,8 @@ static inline void iq2_int_matmul(unsigned type, unsigned n, unsigned k, const u
                                   const qx_iq2_int_row *rows, unsigned m, float *out, size_t stride) {
 #define IQ2_XXS(M) iq2_int_matmul_rows(16, n, k, raw, rows, M, out, stride)
 #define IQ2_S(M) iq2_int_matmul_rows(22, n, k, raw, rows, M, out, stride)
-    if (type == 16) QX_INT_ROWS(m, IQ2_XXS);
-    else QX_INT_ROWS(m, IQ2_S);
+    if (type == 16) QX_INT_ROWS(m, IQ2_XXS, rows, 1, out, stride);
+    else QX_INT_ROWS(m, IQ2_S, rows, 1, out, stride);
 #undef IQ2_XXS
 #undef IQ2_S
 }

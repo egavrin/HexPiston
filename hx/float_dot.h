@@ -69,7 +69,7 @@ static inline __attribute__((always_inline)) void qx_float_dots(
     }
 }
 
-/* Project m float32 rows (1 to QX_INT_MAX_ROWS, k values each, 128-byte aligned) through n raw GGUF rows of F32 (type 0)
+/* Project m float32 rows (1 to QX_INT_MAX_ROWS per group, k values each, 128-byte aligned) through n raw GGUF rows of F32 (type 0)
    or BF16 (type 30). k is a multiple of 64. Row j writes out[j*stride] to out[j*stride+n-1]. */
 static inline __attribute__((always_inline)) void float_dot_matmul_rows(unsigned type, unsigned n, unsigned k, const uint8_t *raw,
                                     const float *x, unsigned m, float *out, size_t stride) {
@@ -87,8 +87,8 @@ static inline void float_dot_matmul(unsigned type, unsigned n, unsigned k, const
                                     const float *x, unsigned m, float *out, size_t stride) {
 #define FLOAT_F32(M) float_dot_matmul_rows(0, n, k, raw, x, M, out, stride)
 #define FLOAT_BF16(M) float_dot_matmul_rows(30, n, k, raw, x, M, out, stride)
-    if (type == 0) QX_INT_ROWS(m, FLOAT_F32);
-    else QX_INT_ROWS(m, FLOAT_BF16);
+    if (type == 0) QX_INT_ROWS(m, FLOAT_F32, x, k, out, stride);
+    else QX_INT_ROWS(m, FLOAT_BF16, x, k, out, stride);
 #undef FLOAT_F32
 #undef FLOAT_BF16
 }

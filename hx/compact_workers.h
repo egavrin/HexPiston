@@ -36,7 +36,7 @@ void qx_workers_run(qx_dsp_context *,qx_worker_job,void *arg);
 /* Convert m half rows to qx_int_row storage. Nonzero declines the
    entire batch, including rows completed before a non-finite input. */
 int qx_dsp_prepare_int_rows(qx_dsp_context *,const uint16_t *input,unsigned m,unsigned k,void *rows);
-/* Project m prepared rows (1 to QX_INT_MAX_ROWS) through n raw GGUF rows of an integer or float type with an HVX row kernel.
+/* Project m prepared rows (1 to QX_INT_MAX_ROWS per group) through n raw GGUF rows of an integer or float type with an HVX row kernel.
    Row j writes out[j*stride] to out[j*stride+n-1]. */
 void qx_int_rows_matmul(unsigned type,unsigned n,unsigned k,const uint8_t *raw,const void *rows,unsigned m,
                         float *out,size_t stride);
@@ -46,7 +46,7 @@ int qx_dsp_int_rows(qx_dsp_context *,unsigned type,unsigned n,unsigned k,const u
 /* Run k_tile_matmul over n tiled rows (a multiple of 32) on the workers. row_bytes is the GGUF row size. */
 int qx_dsp_int_tiles(qx_dsp_context *,unsigned type,unsigned n,unsigned k,const uint8_t *tiles,size_t row_bytes,
                      const void *rows,unsigned m,float *y);
-/* Project m FP16 rows (1 to QX_INT_MAX_ROWS) on the integer or float HVX path. Returns nonzero when it wrote y or set *rc.
+/* Project m FP16 rows (1 to QX_INT_MAX_ROWS per group) on the integer or float HVX path. Returns nonzero when it wrote y or set *rc.
    Returns zero for a type without that path, a non-finite row, or a failed allocation.
    For a tiled matrix, temporary may supply m aligned qx_int_row slots for
    a one-use input. NULL uses the session's prepared-row cache. */

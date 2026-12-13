@@ -6,7 +6,7 @@
 #if defined(__HVX__)
 #include "q5_head_tile.h"
 
-/* rows is a multiple of 32. Input row j (m is 1 to QX_INT_MAX_ROWS) writes logits[j*stride] to logits[j*stride+rows-1].
+/* rows is a multiple of 32. Input row j (m is 1 to QX_INT_MAX_ROWS per group) writes logits[j*stride] to logits[j*stride+rows-1].
    Each code vector is decoded once and multiplied by one activation word of each row.
    The low plane of groups 2t and 2t+1 loads twice, so that one group of codes stays in registers. */
 static inline __attribute__((always_inline)) void q5_int_window_rows(int aligned, const uint8_t *tile, unsigned rows,
@@ -54,7 +54,7 @@ static inline void q5_int_window(const uint8_t *tile, unsigned rows, const qx_in
     int aligned = !((uintptr_t)tile & 127);
 #define Q5_INT_ROWS(M) (aligned ? q5_int_window_rows(1, tile, rows, in, M, logits, stride) \
                                 : q5_int_window_rows(0, tile, rows, in, M, logits, stride))
-    QX_INT_ROWS(m, Q5_INT_ROWS);
+    QX_INT_ROWS(m, Q5_INT_ROWS, in, 1, logits, stride);
 #undef Q5_INT_ROWS
 }
 #endif

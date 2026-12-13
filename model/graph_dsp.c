@@ -141,6 +141,7 @@ typedef struct {
 } mtp_gdn_prefix;
 typedef struct {
     mtp_gdn_prefix gdn[30];
+    float overwritten_ple[QG_MTP_RESIDENT_ROWS-9][QG_X];
     float qsa_tail[10][MTP_PREFIX_ROWS][128];
     uint64_t layers;
 } mtp_prefix;
@@ -1594,6 +1595,10 @@ static int ple(graph *g,const float *w) {
     slab_row *page=active_residuals(g);
     for (unsigned j=0; j<g->count; ++j) {
         token_row *r=g->rows+j; unsigned p=(g->pos+j)%9;
+        /* A later proposal can overwrite an earlier, accepted PLE key.
+           Keep that key until the verified prefix length is known. */
+        if (j>=9 && g->running==QG_VERIFY_START && g->mtp->prefix)
+            qx_copy_bytes(g->mtp->prefix->overwritten_ple[j-9],g->ple_history[p],sizeof(*g->ple_history));
         float *hyper=page?page[j].hyper:r->hyper;
         for (unsigned h=0; h<4; ++h) {
             unsigned start=h*QG_H;

@@ -539,7 +539,7 @@ int qx_dsp_prepare_int_rows(qx_dsp_context *ctx,const uint16_t *input,unsigned m
     return 0;
 }
 
-/* One to QX_INT_MAX_ROWS rows take the integer HVX path. Its output is not bit-equal to the HMX path.
+/* Groups of up to QX_INT_MAX_ROWS rows take the integer HVX path. Its output is not bit-equal to the HMX path.
    Returns nonzero when it wrote the output or set *rc. A non-finite row leaves all rows to the HMX path.
    Cache hits skip both conversion and worker dispatch. */
 static int dense_int_route(qx_dsp_context *ctx,unsigned type,unsigned m,unsigned n,unsigned k,
@@ -547,7 +547,7 @@ static int dense_int_route(qx_dsp_context *ctx,unsigned type,unsigned m,unsigned
     /* A Q8_0 matrix with a partial final panel (the 260-row hyperconnection projections) runs its whole panels
        here and the final rows in float. */
     unsigned tail=type==8 ? n%WIDTH : 0;
-    if (m>QX_INT_MAX_ROWS || (n-tail)%WIDTH || n==tail || k>QX_INT_ROW_K) return 0;
+    if (m>qx_int_limit(ctx) || (n-tail)%WIDTH || n==tail || k>QX_INT_ROW_K) return 0;
     uint64_t start=qx_dsp_ticks();
     int ready;
     qx_int_row *rows=qx_rows_acquire(ctx->row_cache,QX_ROWS_INT,m,k,input,m*sizeof(*rows),&ready);
@@ -639,7 +639,7 @@ int qx_dsp_dense_matmul(qx_dsp_context *ctx,unsigned version,unsigned type,unsig
         bytes!=qx_dense_bytes(version,type,n,k)) return AEE_EBADPARM;
     int rc=0;
     if (dense_int_route(ctx,type,m,n,k,input,encoded,out,&rc)) return rc;
-    if (type==8 && m>QX_INT_MAX_ROWS) {
+    if (type==8 && m>qx_int_limit(ctx)) {
         int handled=qx_dsp_tiled_prefill(ctx,QX_TYPE_Q8_0_TILED,m,n,k,input,encoded,out);
         if (handled) return handled<0?handled:0;
     }
@@ -746,7 +746,7 @@ int qx_dsp_dense_matmul64(qx_dsp_context *ctx,unsigned version,unsigned type,uns
                           int stage_weights,uint32_t *prepared) {
     if (!ctx || !input || !encoded || !out || !prepared || !m || m>2*WIDTH || !bytes ||
         bytes!=qx_dense_bytes(version,type,n,k)) return AEE_EBADPARM;
-    if (stage_weights && type==8 && m>QX_INT_MAX_ROWS) {
+    if (stage_weights && type==8 && m>qx_int_limit(ctx)) {
         int handled=qx_dsp_tiled_prefill(ctx,QX_TYPE_Q8_0_TILED,m,n,k,input,encoded,out);
         if (handled) {
             *prepared=handled>0 ? ((n+WIDTH-1)/WIDTH)*(k/WIDTH) : 0;
@@ -796,14 +796,14 @@ int qx_dsp_q5_head_matmul(qx_dsp_context *ctx, const qx_q5_head_window *window,
                           qx_activation_panel *panel,qx_q5_head_pick *pick) {
     size_t bytes = qx_dsp_q5_bytes(window);
     if (!ctx || !input || !encoded || !m || m>WIDTH || !bytes || encoded_bytes!=bytes ||
-        (window->version==QX_DSP_Q5_RUN && (pick || m>QX_INT_MAX_ROWS)) ||
+        (window->version==QX_DSP_Q5_RUN && (pick || m>qx_int_limit(ctx))) ||
         (pick ? m!=1 || logits || logit_count : !logits || logit_count<(size_t)m*window->rows)) return AEE_EBADPARM;
 
-    /* One to QX_INT_MAX_ROWS rows take the integer HVX path. Its logits are not bit-equal to the HMX path.
+    /* Groups of up to QX_INT_MAX_ROWS rows take the integer HVX path. Its logits are not bit-equal to the HMX path.
        The row cache shares quantized inputs across consecutive windows of the same head. */
     uint64_t start=qx_dsp_ticks();
     int ready=0;
-    int integer=m<=QX_INT_MAX_ROWS && !(window->rows%WIDTH);
+    int integer=m<=qx_int_limit(ctx) && !(window->rows%WIDTH);
     float *scratch=integer && pick && !ctx->head_logits?memalign(128,QX_Q5_HEAD_WINDOW*sizeof(float)):NULL;
     float *window_logits=integer && pick?(ctx->head_logits?ctx->head_logits:scratch):logits;
     qx_int_row *rows=integer && window_logits?qx_rows_acquire(ctx->row_cache,QX_ROWS_INT,m,QX_Q5_HEAD_K,input,
@@ -899,7 +899,7 @@ static int expert_impl(qx_dsp_context *ctx, uint32_t m, uint32_t h, uint32_t f,
     /* Gate and up of this shape no longer use the FP16 pair path: qx_dsp_compact_panel_matmul takes
        one to three IQ2_XXS or IQ2_S rows on the integer path. The VTCM banks still serve the down projection. */
     int pair_shape=compact_shape && (m==1 || m==3) && types[0]==16 && types[1]==16 && types[2]==21;
-    int tiled_int=compact_shape && m<=QX_INT_MAX_ROWS && qx_k_tile_base(types[0]) && qx_k_tile_base(types[2]);
+    int tiled_int=compact_shape && m<=qx_int_limit(ctx) && qx_k_tile_base(types[0]) && qx_k_tile_base(types[2]);
     int use_pipeline=ctx->expert_pipeline_mode==QX_EXPERT_FORCE ||
                      (ctx->expert_pipeline_mode==QX_EXPERT_AUTO && (m==1 || pair_shape || tiled_int));
     if (use_pipeline && compact_shape) {
@@ -1011,7 +1011,7 @@ int qx_dsp_compact_expert(qx_dsp_context *ctx,unsigned m,const uint16_t *x,
     if (types && tiled_expert_types(types,base)) {
         int handled=tiled_prefill_expert(ctx,m,x,weights,types,y);
         if (handled) return handled<0?handled:0;
-        int rc=m<=QX_INT_MAX_ROWS ? expert_impl(ctx,m,2048,512,x,(const uint16_t *)weights,
+        int rc=m<=qx_int_limit(ctx) ? expert_impl(ctx,m,2048,512,x,(const uint16_t *)weights,
                    (const uint16_t *)(weights+512*qx_dsp_row_bytes(types[0],2048)),
                    (const uint16_t *)(weights+512*(qx_dsp_row_bytes(types[0],2048)+qx_dsp_row_bytes(types[1],2048))),
                    y,types) : QX_TILE_FALLBACK;
@@ -1119,7 +1119,7 @@ int qx_dsp_extended_expert(qx_dsp_context *ctx,unsigned m,const uint16_t *x,uint
     size_t expected=512*(qx_dsp_row_bytes(types[0],2048)+qx_dsp_row_bytes(types[1],2048))+
                     2048*qx_dsp_row_bytes(types[2],512);
     if (bytes!=expected) return AEE_EBADPARM;
-    if (m>QX_INT_MAX_ROWS && types[0]==types[1] && qx_k_tile_base(types[0]) && qx_k_tile_base(types[2])) {
+    if (m>qx_int_limit(ctx) && types[0]==types[1] && qx_k_tile_base(types[0]) && qx_k_tile_base(types[2])) {
         /* The compressed record occupies the end of this grant. The FP16
            banks below it remain disjoint across worker and matrix jobs. */
         int rc=acquire(ctx,64,HMX_WORKSPACE);
@@ -1137,7 +1137,7 @@ int qx_dsp_extended_expert(qx_dsp_context *ctx,unsigned m,const uint16_t *x,uint
             if (handled) return handled<0?handled:0;
         }
     }
-    if (m<=QX_INT_MAX_ROWS && tiled_expert_types(types,base)) {
+    if (m<=qx_int_limit(ctx) && tiled_expert_types(types,base)) {
         size_t gate=512*qx_dsp_row_bytes(types[0],2048),up=512*qx_dsp_row_bytes(types[1],2048);
         const uint8_t *w=QX_EXTENDED_BASE;
         ctx->extended=source;
@@ -1346,7 +1346,7 @@ int qx_dsp_slab_expert(qx_dsp_context *ctx,unsigned m,int shared,const uint16_t 
             }
             return 0;
         }
-        if (m<=QX_INT_MAX_ROWS) {
+        if (m<=qx_int_limit(ctx)) {
             *wide_tiles=0;
             if (counts) *counts=(qx_expert_dma_counts){0};
             return qx_dsp_compact_expert(ctx,m,x,weights,types,y);

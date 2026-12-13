@@ -82,7 +82,7 @@ static inline __attribute__((always_inline)) void dense_int_group(int iq4, const
     }
 }
 
-/* Project m rows (1 to QX_INT_MAX_ROWS) through versioned Q8_0 (type 8) or IQ4_XS (type 23) planes. n is a multiple of 32.
+/* Project m rows (1 to QX_INT_MAX_ROWS per group) through versioned Q8_0 (type 8) or IQ4_XS (type 23) planes. n is a multiple of 32.
    Row j writes out[j*stride] to out[j*stride+n-1]. The output is not bit-equal to the HMX path.
    Each code vector is decoded once, as unsigned bytes, and multiplied by one activation word of each row.
    Each 256-value block of the activations adds its sums times its scale. */
@@ -154,8 +154,8 @@ static inline void dense_int_matmul(unsigned type, unsigned n, unsigned k, const
                                     const qx_int_row *rows, unsigned m, float *out, size_t stride) {
 #define DENSE_Q8(M) dense_int_matmul_rows(8, n, k, block, rows, M, out, stride)
 #define DENSE_IQ4(M) dense_int_matmul_rows(23, n, k, block, rows, M, out, stride)
-    if (type == 8) QX_INT_ROWS(m, DENSE_Q8);
-    else QX_INT_ROWS(m, DENSE_IQ4);
+    if (type == 8) QX_INT_ROWS(m, DENSE_Q8, rows, 1, out, stride);
+    else QX_INT_ROWS(m, DENSE_IQ4, rows, 1, out, stride);
 #undef DENSE_Q8
 #undef DENSE_IQ4
 }

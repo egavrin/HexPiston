@@ -5,10 +5,8 @@ enum {
     UNION_SLOTS=4, UNION_GATE_TILE=WIDTH*672, UNION_DOWN_TILE=WIDTH*220,
     UNION_GATE_BYTES=1024*672, UNION_BYTES=UNION_GATE_BYTES+2048*220
 };
-_Static_assert(QX_EXPERT_INPUTS==QX_INT_MAX_ROWS,"expert route capacity");
 
 typedef struct {
-    expert_activations fallback;
     float gate[2][QX_EXPERT_INPUTS*1024];
     float sum[QX_EXPERT_INPUTS][2048];
 } union_scratch;
@@ -50,7 +48,7 @@ static void union_matrices(void *arg,unsigned index,unsigned workers) {
     }
     if (j->down) {
         const qx_expert_route *route=j->route;
-        float tile[QX_INT_MAX_ROWS*WIDTH] __attribute__((aligned(128)));
+        float tile[QX_EXPERT_INPUTS*WIDTH] __attribute__((aligned(128)));
         unsigned first=64*index/workers,end=64*(index+1)/workers;
         for (unsigned t=first;t<end;++t) {
             j->kernel(QX_TYPE_Q3_K_TILED,WIDTH,512,j->down+t*UNION_DOWN_TILE,
@@ -99,7 +97,11 @@ int qx_dsp_expert_union(qx_dsp_context *ctx,const uint64_t *sources,unsigned n,u
     unsigned off=(grant-slots*UNION_BYTES)&~127u;
     union_scratch *s=(union_scratch *)(ctx->vtcm+3*TILE);
     expert_activations *rows=expert_rows(ctx);
-    if (!rows) rows=&s->fallback;
+    int temporary=!rows,rc=0;
+    if (temporary) {
+        rows=memalign(128,sizeof(*rows));
+        if (!rows) return 0;
+    }
     uint8_t *ring=ctx->vtcm+off;
     qx_compact_workers *workers=qx_workers_for_dense(ctx);
     ctx->expert_heap_peak=0;
@@ -149,7 +151,7 @@ int qx_dsp_expert_union(qx_dsp_context *ctx,const uint64_t *sources,unsigned n,u
            failure takes precedence, since its source may still be live. */
         for (unsigned w=0;w<QX_WORKER_MAX;++w) {
             if (j.status[w]==QX_TILE_FALLBACK) valid=0;
-            else if (j.status[w]) return j.status[w];
+            else if (j.status[w]) { rc=j.status[w]; goto out; }
         }
         down=activate;activate=gate;gate=next;
         if (ctx->counters) {
@@ -161,12 +163,14 @@ int qx_dsp_expert_union(qx_dsp_context *ctx,const uint64_t *sources,unsigned n,u
             c->dma_wait_us+=j.dma_wait;
             ++c->calls;
         }
-        if (!valid) return 0;
+        if (!valid) goto out;
     }
     for (unsigned r=0;r<QX_EXPERT_INPUTS;++r)
         if (used&(1u<<r)) qx_copy_bytes(output[r],s->sum[r],sizeof(s->sum[r]));
     if (ctx->stream_rows) ctx->stream_rows[2]+=(uint64_t)n*3072;
     if (ctx->counters) ctx->counters->kernel[QX_KERNEL_EXPERT].bytes+=(uint64_t)n*bytes;
     *done=n;
-    return 0;
+out:
+    if (temporary) free(rows);
+    return rc;
 }

@@ -4,7 +4,7 @@ static unsigned resident_slot(const graph *g,unsigned key,unsigned hint);
 _Static_assert(QG_H==QX_DF_H && QG_VOCAB==QX_DF_VOCAB && QG_CHUNK==DF_N,"draft geometry");
 _Static_assert(QX_DF_LAYER_BYTES+QG_WINDOW_TAIL<=QX_HMX_BANK_MAX_PAYLOAD,"draft window size");
 _Static_assert(QG_DF_BANDS<=32,"draft head selection mask");
-_Static_assert(QX_DF_VERIFY<=QX_INT_MAX_ROWS,"preserve the target integer decode path");
+_Static_assert(QX_DF_VERIFY<=4*QX_INT_MAX_ROWS,"preserve the target integer decode path");
 
 static int df_window(qx_dsp_context *ctx,graph *g,unsigned i,const uint8_t *data,size_t bytes) {
     if (i>=QX_DF_SECTIONS || g->pos || g->plan || bytes!=sizeof(qx_bank_span) ||
@@ -101,7 +101,7 @@ static int df_draft(qx_dsp_context *ctx,graph *g,unsigned m,uint32_t mask,const 
     qx_df_state *s=&g->df->state;
     qx_df_work *w=s->work;
     if (mask && !(mask&1u)) return -1; /* df_top initializes at window zero. */
-    if (!g->plan || m<2 || m>QX_DF_VERIFY || s->projected!=g->pos || m>g->limit-g->pos) return -1;
+    if (!g->plan || m<2 || m>QX_DF_PROPOSE || s->projected!=g->pos || m>g->limit-g->pos) return -1;
     /* A fragmented PD may not have mapped the entire head. In that case
        decline before running the draft. The target can refill those banks. */
     for (unsigned i=g->trunk_count;i<g->plan_count;++i) {
