@@ -339,7 +339,8 @@ static void check_next_group_and_order(void) {
     assert(slab_groups(s,NULL)==0 && s->expert==3);
     const uint8_t weights[]={1,2,3};
     unsigned slot=QG_FIXED_SLOTS;
-    g->bank[slot]=(compact_bank){.spec={.key=qg_expert_key(0,7)},.data=malloc(1)};
+    g->bank[slot]=(compact_bank){.spec={.key=qg_expert_key(0,7)},.data=malloc(1),.bytes=1};
+    ++g->bank_bytes[1];
     qg_slab_reply reply={0};
     g->expert_cursor=3;
     assert(suspend_expert_group(g,0,&reply.step)==0);
@@ -349,7 +350,8 @@ static void check_next_group_and_order(void) {
 
     /* Add a sparse later group with one resident expert. */
     s->counts[31]=s->counts[40]=s->counts[255]=1;
-    g->bank[slot+1]=(compact_bank){.spec={.key=qg_expert_key(0,31)},.data=malloc(1)};
+    g->bank[slot+1]=(compact_bank){.spec={.key=qg_expert_key(0,31)},.data=malloc(1),.bytes=1};
+    ++g->bank_bytes[1];
     assert(suspend_expert_group(g,0,&reply.step)==0);
     assert(graph_keeps_workspace(g));
     reply.prefetch_count=prefetch_expert_group(g,0,reply.prefetch);
