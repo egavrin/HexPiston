@@ -298,7 +298,8 @@ static void prefill_worker(void *arg,unsigned index,unsigned workers) {
 static int project_tiled(qx_dsp_context *ctx,unsigned type,unsigned m,unsigned n,unsigned k,
                          const uint16_t *input,const uint8_t *weights,float *out,enum prefill_stage stage,const prefill_rows *rows) {
     unsigned base=type==30?30:qx_k_tile_base(type);
-    if (!base || m<=QX_INT_MAX_ROWS || m>QX_PREFILL_MAX_ROWS || n<WIDTH || n>248320 ||
+    unsigned limit=rows && stage==PREFILL_LINEAR?QX_GRAPH_MAX_ROWS:QX_PREFILL_MAX_ROWS;
+    if (!base || m<=QX_INT_MAX_ROWS || m>limit || n<WIDTH || n>248320 ||
         (base!=8 && base!=30 && n%WIDTH) || !k || k%256 || k>8192 ||
         !ctx || !weights || (!rows && ((!input && stage!=PREFILL_DOWN) || !out))) return 0;
     const qx_expert_row *expert=rows?rows->expert:NULL;

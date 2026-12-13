@@ -263,7 +263,7 @@ static inline __attribute__((always_inline)) int qsa_hmx(qx_dsp_context *ctx,con
 }
 
 int qx_dsp_qsa_prefill(qx_dsp_context *ctx,const uint16_t *kv,const qx_qsa_row *rows,unsigned count) {
-    if (!ctx || !kv || !rows || !count || count>256 || (count>32 && count%64) || rows[count-1].pos>=4096) return 0;
+    if (!ctx || !kv || !rows || !count || count>QX_GRAPH_MAX_ROWS || (count>32 && count%64) || rows[count-1].pos>=4096) return 0;
     unsigned total=rows[count-1].pos+1;
     for (unsigned i=0;i<count;++i)
         if (!rows[i].q || !rows[i].out || !rows[i].keep || rows[i].pos>=total ||

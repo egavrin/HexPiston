@@ -695,9 +695,9 @@ static int matrix_dense_group(qx_dsp_context *ctx,graph *g,const qg_request *p,c
 #if defined(__HVX__)
     /* The graph panels need not be adjacent. Only a complete projection
        may publish directly. A short grant leaves all rows untouched. */
-    if (m<=QX_PREFILL_MAX_ROWS && (!dense_version || (dense_version==QX_DENSE_V1 && type==8))) {
-        const float *input[QX_PREFILL_MAX_ROWS];
-        float *output[QX_PREFILL_MAX_ROWS];
+    if (m<=QX_GRAPH_MAX_ROWS && (!dense_version || (dense_version==QX_DENSE_V1 && type==8))) {
+        const float *input[QX_GRAPH_MAX_ROWS];
+        float *output[QX_GRAPH_MAX_ROWS];
         for (unsigned i=0;i<s->group_panels;++i) {
             token_row *rows=slab_group_rows(g,i);
             for (unsigned j=0;j<QG_CHUNK;++j) {
@@ -708,8 +708,8 @@ static int matrix_dense_group(qx_dsp_context *ctx,graph *g,const qg_request *p,c
         unsigned layout=dense_version?QX_TYPE_Q8_0_TILED:type;
         int handled=0;
         if (slab_mix_only(g,p)) {
-            const float *norm[QX_PREFILL_MAX_ROWS];
-            float *mixed[QX_PREFILL_MAX_ROWS];
+            const float *norm[QX_GRAPH_MAX_ROWS];
+            float *mixed[QX_GRAPH_MAX_ROWS];
             for (unsigned i=0;i<s->group_panels;++i) {
                 token_row *rows=slab_group_rows(g,i);
                 for (unsigned j=0;j<QG_CHUNK;++j) {
@@ -720,7 +720,17 @@ static int matrix_dense_group(qx_dsp_context *ctx,graph *g,const qg_request *p,c
             handled=qx_dsp_tiled_mix(ctx,layout,m,input,weights,norm,mixed);
             if (handled>0) s->mix_done=1;
         }
-        if (!handled) handled=qx_dsp_tiled_rows(ctx,layout,m,n,k,input,weights,output);
+        if (!handled) {
+            /* A full 512x8192 input alone would fill 8 MiB. Split just
+               this projection. The bank and grant stay locked, and the
+               disjoint second group never needs more space than the first. */
+            unsigned block=k>4096 && m>QX_PREFILL_MAX_ROWS?QX_PREFILL_MAX_ROWS:m;
+            handled=qx_dsp_tiled_rows(ctx,layout,block,n,k,input,weights,output);
+            if (handled>0 && block<m) {
+                handled=qx_dsp_tiled_rows(ctx,layout,m-block,n,k,input+block,weights,output+block);
+                if (!handled) return -2;
+            }
+        }
         if (handled<0) return handled;
         if (handled) {
 #ifdef QX_PREFILL_PROFILE
@@ -738,7 +748,7 @@ static int matrix_dense_group(qx_dsp_context *ctx,graph *g,const qg_request *p,c
     float *y=(float *)(a+m*k);
     for (unsigned i=0;i<s->group_panels;++i)
         matrix_input(ctx,slab_group_rows(g,i),p->src,QG_CHUNK,k,a+i*QG_CHUNK*k);
-    unsigned limit=m;
+    unsigned limit=m<QX_PREFILL_MAX_ROWS?m:QX_PREFILL_MAX_ROWS;
     if (dense_version && type!=8) limit=2*QG_CHUNK;
     for (unsigned first=0;first<m;) {
         unsigned count=m-first<limit?m-first:limit;

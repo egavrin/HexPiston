@@ -65,17 +65,19 @@ int qx_dsp_expert(qx_dsp_context *ctx, uint32_t m, uint32_t hidden, uint32_t int
                   const uint16_t *x, const uint16_t *gate, const uint16_t *up,
                   const uint16_t *down, float *y);
 
-enum { QX_PREFILL_MAX_ROWS=256 };
+/* The compressed expert and materialized APIs retain their own bounds.
+   Scattered projections share one expansion across more graph panels. */
+enum { QX_PREFILL_MAX_ROWS=256, QX_GRAPH_MAX_ROWS=512 };
 /* Tiled Q8_0/K or raw BF16 weights. Return 1 after writing all m*n results,
    0 for the small-workspace fallback, or a negative workspace error.
    Accepts 7..QX_PREFILL_MAX_ROWS rows. */
 int qx_dsp_tiled_prefill(qx_dsp_context *ctx,unsigned type,unsigned m,unsigned n,unsigned k,
                          const uint16_t *input,const uint8_t *weights,float *out);
-/* Same contract, with disjoint FP32 result rows and FP32 source rows.
+/* Disjoint FP32 result rows and FP32 source rows, up to QX_GRAPH_MAX_ROWS.
    All inputs are packed before the first result, so in-place use is safe. */
 int qx_dsp_tiled_rows(qx_dsp_context *ctx,unsigned type,unsigned m,unsigned n,unsigned k,
                       const float *const *input,const uint8_t *weights,float *const *output);
-/* Complete 256-to-8192 hyperconnection expansion. Consume the four
+/* Complete 256-to-8192 expansion for up to QX_GRAPH_MAX_ROWS. Consume the four
    2048-channel streams in order and write only the final mixed rows.
    Normalized inputs, outputs and weights must be disjoint. */
 int qx_dsp_tiled_mix(qx_dsp_context *ctx,unsigned type,unsigned m,const float *const *down,
