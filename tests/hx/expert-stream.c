@@ -228,7 +228,7 @@ static void check_pages(void) {
     puts("PASS full and short slab pages with vector-aligned activations and accumulators");
 }
 static void check_slab(unsigned grant,int wide,unsigned m,unsigned records) {
-    enum { MAX_ROWS=515 };
+    enum { MAX_ROWS=1025 };
     const unsigned lengths[N]={33,71,137,m};
     static prefill_slab slab;
     static slab_row tokens[MAX_ROWS] __attribute__((aligned(128)));
@@ -376,6 +376,7 @@ int main(void) {
        space for a single sixteen-panel expert and force a smaller retry. */
     worker_count=8;
     check_slab(VTCM_BYTES,1,515,N);
+    check_slab(VTCM_BYTES,1,1025,1);
     check_slab(4u<<20,1,515,N);
     puts("PASS record overlap, mixed routing, ordered accumulation, small grant, gap and failure ownership");
     return 0;
