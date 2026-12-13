@@ -43,6 +43,8 @@ static void check(unsigned m,unsigned boundary,int reject,int fail) {
     g->plan_count=WINDOWS+1;g->plan=calloc(g->plan_count,sizeof(*g->plan));
     g->mtp=calloc(1,sizeof(*g->mtp));g->df=calloc(1,sizeof(*g->df));
     assert(g->batch && g->rows && g->plan && g->mtp && g->df);
+    /* This fixture enters part way through the head without a preceding window. */
+    g->batch->head_next_pc=UINT32_MAX;
     g->mtp->verifying=m>1;
     for (unsigned j=0;j<m;++j) {
         g->rows[j].mixed[0]=j+1;

@@ -511,6 +511,38 @@ static void check_pick(void) {
     }
 }
 
+/* Two contiguous, fully validated windows keep their original tile
+   layout. Compare every logit with the two independent dispatches. */
+static void check_head_run(void) {
+    enum { W=QX_Q5_HEAD_WINDOW, M=INT_INPUTS, BYTES=W*QX_Q5_HEAD_ROW_BYTES };
+    static uint8_t data[2*BYTES] __attribute__((aligned(128)));
+    static float ref[M*W],both[M*2*W+1];
+    uint32_t state=13;
+    int_inputs(&state,QX_Q5_HEAD_K,input);
+    for (size_t i=0;i<sizeof(data);++i) data[i]=lcg(&state)>>24;
+    for (size_t b=0;b<sizeof(data);b+=32*QX_Q5_HEAD_BLOCK_BYTES)
+        for (unsigned i=0;i<64;++i) data[b+2*i+1]=0x20;
+    qx_dsp_context ctx={0};
+    qx_q5_head_window run={QX_DSP_Q5_RUN,3*W,2*W};
+    assert(!qx_q5_head_bytes(&run)); /* Never a serialized pack descriptor. */
+    assert(qx_dsp_q5_head_matmul(&ctx,&run,1,input,data,sizeof(data)-1,both,2*W,NULL,NULL));
+    assert(qx_dsp_q5_head_matmul(&ctx,&run,1,input,data,sizeof(data),both,2*W-1,NULL,NULL));
+    qx_q5_head_pick pick;
+    assert(qx_dsp_q5_head_matmul(&ctx,&run,1,input,data,sizeof(data),NULL,0,NULL,&pick));
+    for (unsigned m=1;m<=M;m+=M-1) {
+        both[2*W*m]=-7.0f;
+        assert(!qx_dsp_q5_head_matmul(&ctx,&run,m,input,data,sizeof(data),both,2*W*m,NULL,NULL));
+        assert(both[2*W*m]==-7.0f);
+        for (unsigned i=0;i<2;++i) {
+            qx_q5_head_window single={QX_Q5_HEAD_V1,(3+i)*W,W};
+            assert(!qx_dsp_q5_head_matmul(&ctx,&single,m,input,data+i*BYTES,BYTES,ref,W*m,NULL,NULL));
+            for (unsigned j=0;j<m;++j) assert(!memcmp(both+(2*j+i)*W,ref+j*W,W*sizeof(float)));
+        }
+    }
+    assert(!qx_dsp_release(&ctx));
+    puts("PASS grouped Q5 jobs match both 1024-row windows at widths one and six");
+}
+
 /* Six rows take the integer head and dense routes. Each row equals the same row alone, bit for bit. */
 static void check_six_rows(void) {
     enum { M=INT_INPUTS, N=64, K=512 };
@@ -544,6 +576,7 @@ static void check_six_rows(void) {
 int main(void) {
     check_v5();
     check_pick();
+    check_head_run();
     check_six_rows();
     puts("PASS six head and dense rows take the integer routes and equal one row each");
     puts("PASS head window pick equals a scalar scan, with ties");
