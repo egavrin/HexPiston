@@ -36,6 +36,20 @@ Each draft run matched the target of the same build on all predicted IDs and out
 
 The second phone session (`aa197c7`) matched the earlier target (`cfa49da`) on all 33 predictions and output bytes for 77 and 1,224 tokens. On 3,340 tokens the first prediction changed from 198 to 271. Both speculative runs matched their own target. The 2,048-row split in routed experts affects the last few activation rows and therefore can change later routing. On the CPU the intermediate build `baaf477` changed 32 of 33 predictions at this length. Preserving the integer tails at `1183fc4` restored all 33 CPU predictions. The cause of the phone difference still needs testing with this fix. The instrumented 3,340-token run reproduced all 33 plain target predictions and bytes.
 
+### Time to the first and last predictions
+
+The following pairs use `aa197c7`, a 2,040 MiB cache and 33 predictions. Each cell shows **target alone / target with DFlash2**. The [runner](../../model/main.cpp) starts the clock at entry to `generate`. The `elapsed_us` timestamps in the run records include tokenizer and model setup. The last column is the largest gap between consecutive logged predictions. The UI and ADB are outside this interval.
+
+| Prompt tokens | First prediction, s | Prediction 33, s | Longest gap, ms |
+|---:|---:|---:|---:|
+| 77 | 7.631 / 4.693 | 11.608 / 8.816 | 141 / 334 |
+| 1,224 | 11.240 / 12.132 | 15.444 / 15.472 | 158 / 408 |
+| 3,340 | 24.751 / 25.833 | 29.338 / 29.895 | 179 / 303 |
+
+On 1,224 tokens the draft saved 0.864 s over the 32 decode steps but the first prediction arrived 0.892 s later. On 3,340 tokens the corresponding values were 0.524 s and 1.081 s. These short generations did not recover the initial delay. The 77-token pair had much more variability before the first prediction. Compare repeat runs in both orders before choosing a default.
+
+The long inputs combine field notes and excerpts from a fixed README. They exercise routing and context size. They are weak tests of instruction following. For example, the 3,340-token prompt asked for a summary. The `aa197c7` output started with a benchmark heading, and `cfa49da` continued the field notes. Exact speculative replay can reproduce either behavior.
+
 ## Architecture and latency budget
 
 The 3,340-token budget is 6.68 s. `aa197c7` took 24.05 s for an ordinary target run. The separate instrumented run took 24.41 s, with 22.32 s of DSP service. Reader wall time was 3.24 s, of which 3.03 s overlapped graph calls. The table uses inclusive durations within the DSP. Do not add them to the worker wait time or to the I/O counters.
@@ -56,6 +70,10 @@ The 30 tok/s decode budget is 33.33 ms per emitted token. On `aa197c7` the 1,224
 The most predictable control accepted all draft proposals. At the same 14,299,086,848 bytes processed by expert kernels, total slowest-worker time increased from 1.059 to 1.716 s between the two measured builds. That regression prompted a change after `aa197c7`. The [new verifier](../../hx/expert_union.inc) keeps up to four records in flight. For step `i` the DMA engine reads `i+1`, workers project gate/up for `i` and down for `i-2`, and the owner prepares middle activations for `i-1`. Ring slots, paired gates and prepared rows have separate lifetimes. The next stage sees published sums only after a successful drain. At 4 MiB, the ring has three slots. The fourth transfer waits for the old down projection to finish. The other stages continue, and a final activation can run without an empty worker submission. Below the three-slot threshold the runtime uses the individual record pipeline. The v81 fixture delays worker writes until join, delays DMA until wait, and injects errors after earlier contributions. A handset speedup from this new schedule still needs measurement.
 
 The [host reader](../../model/routed_host.inc) and [DSP interpreter](../../model/routed_dsp.inc) use the same 96-byte reply. For verification and replay, the first wait can require just two records and list up to 36 exact later IDs. A full primary group can carry eight required keys and 36 optional IDs. The host pins a contiguous ready prefix, reads later misses in parallel, and stops at the first gap. While a cold read runs, the DSP may compute the independent shared contribution. It is added only after the last routed expert. Rebuild and deploy the host and DSP together because the suffix length and flag location are private to this revision.
+
+Across nine speculative phone runs, the traces contain 182 draft rounds. In 25 full rounds the target accepted all five proposals and emitted six tokens. These intervals took 323–446 ms (median 373 ms). Sustaining 30 tokens/s at this width requires **200 ms per six tokens** on average, even with perfect acceptance. Twenty of the 25 intervals came from the counting control.
+
+To reproduce the intervals, use `elapsed_us[i + 6] - elapsed_us[i]` from each [speculative run](results/oppo-v81.json). The index `i` points to the prediction immediately before a full round. The `dflash_round` logs with `emitted=6` give indices 18 and 26 on `cfa49da` at 1,224 tokens, 48 and 79 on `0b7e9cc` at 77 tokens, and 25 on `aa197c7` at 1,224 tokens. Both counting runs have indices 0 through 54 in steps of six.
 
 ### What has to improve together
 
