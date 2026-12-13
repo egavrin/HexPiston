@@ -77,7 +77,7 @@ static void check_group(qx_dsp_context *ctx) {
             memcpy(expected[p*QG_CHUNK+j],serial[j].core,sizeof(serial[j].core));
         }
     }
-    unsigned at=QX_GDN_HMX_WORKSPACE,stop=at+QX_WORKER_MAX*sizeof(seed_state.memory[0]);
+    unsigned at=QX_GDN_HMX_WORKSPACE,stop=at+2*QX_WORKER_MAX*sizeof(seed_state.memory[0]);
     ctx->vtcm[at-1]=ctx->vtcm[stop]=0xab;
     sim_worker_runs=0;
     unsigned long long start=hexagon_sim_read_pcycles();
@@ -118,6 +118,12 @@ int main(void) {
     assert(!gdn_try_vtcm(&ctx,(gdn_job){&resident_state,w,123,64,resident_rows,.extra=resident_rows+32}));
     assert(!memcmp(&seed_state,&resident_state,sizeof(seed_state)));
     assert(!memcmp(resident_rows,serial,sizeof(serial)));
+    /* Leave the last vector of the second set of head states outside the grant.
+       A refusal must not consume convolution history or advance any head. */
+    ctx.vtcm_bytes+=2*QX_WORKER_MAX*sizeof(seed_state.memory[0])-128;
+    assert(!gdn_try_vtcm(&ctx,(gdn_job){&resident_state,w,123,64,resident_rows,.extra=resident_rows+32}));
+    assert(!memcmp(&seed_state,&resident_state,sizeof(seed_state)));
+    assert(!memcmp(resident_rows,serial,sizeof(serial)));
     ctx.vtcm_bytes=actual;
     unsigned long long v0=hexagon_sim_read_pcycles();
     assert(gdn_try_vtcm(&ctx,(gdn_job){&resident_state,w,123,64,resident_rows,.extra=resident_rows+32}));
@@ -133,6 +139,8 @@ int main(void) {
     assert(!memcmp(&resident_state,&seed_state,sizeof(seed_state)));
     for (unsigned j=0;j<64;++j)
         assert(!memcmp(resident_rows[j].core,serial[j].core,sizeof(serial[j].core)));
+    for (unsigned j=0;j<64;++j)
+        assert(!memcmp(resident_rows[j].qkv,serial[j].qkv,sizeof(serial[j].qkv)));
     double max_row=0,max_head=0;
     for (unsigned j=0;j<64;++j) max_row=fmax(max_row,error(chunk[j].core,serial[j].core,4096));
     for (unsigned h=0;h<32;++h)
@@ -161,6 +169,8 @@ int main(void) {
     assert(!memcmp(&resident_state,&seed_state,sizeof(seed_state)));
     for (unsigned j=0;j<64;++j)
         assert(!memcmp(resident_rows[j].core,serial[j].core,sizeof(serial[j].core)));
+    for (unsigned j=0;j<64;++j)
+        assert(!memcmp(resident_rows[j].qkv,serial[j].qkv,sizeof(serial[j].qkv)));
     for (unsigned j=0;j<64;++j) max_row=fmax(max_row,error(chunk[j].core,serial[j].core,4096));
     for (unsigned h=0;h<32;++h)
         max_head=fmax(max_head,error(final_state.memory[h][0],seed_state.memory[h][0],128*128));
