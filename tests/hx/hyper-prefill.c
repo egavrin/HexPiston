@@ -21,9 +21,10 @@ static unsigned sample(void) {
 static void run(qx_dsp_context *ctx,unsigned panels,unsigned type,unsigned workers,unsigned fallback) {
     unsigned m=panels*QG_CHUNK,bytes=QG_X*qx_dsp_row_bytes(type,256);
     uint8_t *weights=memalign(128,bytes);
-    token_row *rows=malloc((size_t)m*sizeof(*rows));
+    /* The standalone simulator heap cannot hold 256 complete graph rows. */
+    static token_row rows[QX_PREFILL_MAX_ROWS];
     float *expected=malloc(m*QG_H*sizeof(float));
-    assert(weights && rows && expected);
+    assert(weights && expected && m<=QX_PREFILL_MAX_ROWS);
     if (type==30) {
         for (unsigned i=0;i<bytes/2;++i)
             ((uint16_t *)weights)[i]=(uint16_t)((sample()&1?0x8000:0)|0x3b00|sample());
@@ -103,7 +104,7 @@ static void run(qx_dsp_context *ctx,unsigned panels,unsigned type,unsigned worke
            m,type,workers,fallback,(unsigned long long)ref,(unsigned long long)ref_workers,
            (unsigned long long)cycles,(unsigned long long)callbacks);
     fflush(stdout);
-    free(rows);free(expected);free(weights);
+    free(expected);free(weights);
 }
 int main(void) {
     sim_enable_hmx();
