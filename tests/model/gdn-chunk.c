@@ -31,6 +31,7 @@ static void gdn_hmx_store(qx_dsp_context *ctx,unsigned out_tile,unsigned bias_ti
     if (!retain) gdn_hmx_clear();
 }
 
+#define QG_ROW_WORKERS 1
 #define QG_GDN_CHUNK 1
 #define QG_QSA_BATCH 1
 #define main slab_graph_fixture_main
@@ -308,10 +309,11 @@ static void check_schedule(unsigned rows,unsigned vtcm,unsigned expect_hmx,unsig
 enum { QSA_LAYER=3, QSA_KEY=256, QSA_ROUTER_KEY=512, QSA_PC=1, QSA_SUFFIX_PC, QSA_ROUTER_PC };
 
 /* Force out-of-order query preparation and exercise the last scratch slot. */
-static unsigned parallel_panels;
+static unsigned parallel_panels,row_jobs;
 void qx_workers_run(qx_dsp_context *ctx,qx_worker_job job,void *arg) {
     assert(ctx);
-    ++parallel_panels;
+    if (job==qsa_prepare_queries) ++parallel_panels;
+    else ++row_jobs;
     for (unsigned i=QX_WORKER_MAX;i;--i) job(arg,i-1,QX_WORKER_MAX);
 }
 /* Projection sizes, retry when a smaller grant is available, and no
@@ -664,4 +666,6 @@ int main(void) {
     check_qsa_schedule(3,64);
     check_qsa_schedule(3,34);
     check_qsa_schedule(3,7);
+    assert(row_jobs>100);
+    printf("PASS %u row jobs under reverse worker scheduling and serial graph comparisons\\n",row_jobs);
 }
