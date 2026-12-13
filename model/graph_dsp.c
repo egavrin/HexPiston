@@ -1422,12 +1422,14 @@ static float route_dot(const float *row,const void *weights,unsigned expert,int 
 #endif
 #if defined(__HEXAGON_ARCH__) && __HEXAGON_ARCH__ >= 81
 #include "float_dot.h"
-/* The 256 routed scores and the shared gate score (row 256) on the HVX float kernel of F32 and BF16 rows.
-   Its lane order of additions differs from route_dot, so a near tie can pick a different expert. */
-static void route_scores(float *scores,const float *x,const void *w,int bf16) {
+/* A lookahead needs only the routed scores. Each worker owns complete
+   dots, retaining the v81 reduction order and all ties at the cutoff. */
+static void route_scores(qx_dsp_context *ctx,float *scores,const float *x,const void *w,int bf16) {
     float row[QG_H] __attribute__((aligned(128)));
     memcpy(row,x,sizeof(row));
-    float_dot_matmul(bf16?30:0,QG_EXPERTS+1,QG_H,(const uint8_t *)w,row,1,scores,QG_EXPERTS+1);
+    qx_float_batch job={w,row,scores,bf16?30:0,1,QG_EXPERTS,QG_H,QG_EXPERTS};
+    if (ctx) qx_workers_run(ctx,qx_float_batch_run,&job);
+    else qx_float_batch_run(&job,0,1);
 }
 #endif
 

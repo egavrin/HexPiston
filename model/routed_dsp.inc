@@ -45,7 +45,7 @@ static unsigned prefetch_expert_group(const graph *g,unsigned layer,uint32_t key
 /* Predict the routed experts of the next layer: its router on this layer's MoE input of each row,
    top QG_PREDICT_TOP of each row, union of the rows, best first. The prediction changes no state.
    It returns zero at the last layer or when the next router is not resident. */
-static unsigned predict_next_layer(const graph *g,uint8_t ids[QG_PREDICT_MAX]) {
+static unsigned predict_next_layer(qx_dsp_context *ctx,const graph *g,uint8_t ids[QG_PREDICT_MAX]) {
 #if defined(__HEXAGON_ARCH__) && __HEXAGON_ARCH__ >= 81
     unsigned pc=g->pc+1;
     while (pc<g->plan_count && (g->plan[pc].op!=QG_COMPACT_PARAM || g->plan[pc].p.src!=QG_ROUTER)) ++pc;
@@ -58,9 +58,9 @@ static unsigned predict_next_layer(const graph *g,uint8_t ids[QG_PREDICT_MAX]) {
     if (b->spec.kind!=QG_BANK_PARAM || b->spec.type[0]!=QG_ROUTER || b->bytes!=QG_ROUTER_VALUES*(bf16?2:4)) return 0;
     unsigned n=0;
     for (unsigned j=0;j<g->count;++j) {
-        float scores[QG_EXPERTS+1],best[QG_PREDICT_TOP];
+        float scores[QG_EXPERTS],best[QG_PREDICT_TOP];
         uint8_t top[QG_PREDICT_TOP];
-        route_scores(scores,g->rows[j].mixed,b->data,bf16);
+        route_scores(ctx,scores,g->rows[j].mixed,b->data,bf16);
         for (unsigned k=0;k<QG_PREDICT_TOP;++k) best[k]=-INFINITY;
         for (unsigned e=0;e<QG_EXPERTS;++e) {
             float s=scores[e];
@@ -77,7 +77,7 @@ static unsigned predict_next_layer(const graph *g,uint8_t ids[QG_PREDICT_MAX]) {
     }
     return n;
 #else
-    (void)g; (void)ids;
+    (void)ctx; (void)g; (void)ids;
     return 0;
 #endif
 }
@@ -102,7 +102,7 @@ static int suspend_expert_group(graph *g,unsigned layer,qg_reply *reply) {
     }
     return 0;
 }
-static unsigned layer_misses(graph *g,unsigned layer,qg_reply *reply) {
+static unsigned layer_misses(qx_dsp_context *ctx,graph *g,unsigned layer,qg_reply *reply) {
     routed_batch *b=g->batch; token_row *r=g->rows;
     b->checked=1;b->ready_called=b->ready_mask=b->filled=0;
     uint32_t keys[QG_TOP]; unsigned n=0,ready=0;
@@ -115,7 +115,7 @@ static unsigned layer_misses(graph *g,unsigned layer,qg_reply *reply) {
     if (n) {
         if (suspend_decode(g,QG_NEED_EXPERTS,keys,n,reply)) return UINT32_MAX;
         reply->value[QG_REPLY_READY]=ready;
-        reply->value[QG_REPLY_PREDICT]=predict_next_layer(g,(uint8_t *)(reply->value+QG_REPLY_PREDICT+1));
+        reply->value[QG_REPLY_PREDICT]=predict_next_layer(ctx,g,(uint8_t *)(reply->value+QG_REPLY_PREDICT+1));
     }
     return n;
 }

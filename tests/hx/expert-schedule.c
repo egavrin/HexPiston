@@ -147,7 +147,7 @@ static void check_prediction(unsigned bf16) {
     uint8_t ids[QG_PREDICT_MAX+1];
     assert(!predict_next_layer(&ctx,&g,ids));
     compact_bank *bank=g.bank+hint;
-    *bank=(compact_bank){.data=bf16?(const void *)halves:(const void *)weights,
+    *bank=(compact_bank){.data=bf16?(void *)halves:(void *)weights,
         .spec={.key=key,.kind=QG_BANK_PARAM,.type={QG_ROUTER},.cols=bf16?0:QG_ROUTER_VALUES},
         .bytes=QG_ROUTER_VALUES*(bf16?2:4)};
     const unsigned sizes[]={1,3,8,0};

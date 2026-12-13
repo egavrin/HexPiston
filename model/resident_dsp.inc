@@ -174,7 +174,7 @@ static int step_plan(qx_dsp_context *ctx,graph *g,qg_reply *reply,qsa_input *qsa
         }
         if (op==QG_COMPACT_EXPERT) {
             if (g->running==QG_DECODE_START && g->batch && !g->batch->checked) {
-                unsigned n=layer_misses(g,p.layer,reply);
+                unsigned n=layer_misses(ctx,g,p.layer,reply);
                 if (n) return n==UINT32_MAX?-1:0;
             }
             unsigned e=g->expert_cursor;
