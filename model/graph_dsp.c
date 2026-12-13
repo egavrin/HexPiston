@@ -241,17 +241,11 @@ static float *reg(token_row *t, unsigned id) {
     float *v[] = {t->hyper,t->norm,t->down,t->up,t->mixed,t->qkv,t->ba,t->key,t->value,t->iq,t->ik,t->core,t->result};
     return v[id];
 }
-static float dot(const float *a, const float *b, unsigned n) {
-    float sum = 0;
-    for (unsigned i=0; i<n; ++i) sum += a[i]*b[i];
-    return sum;
+static float dot(const float *a,const float *b,unsigned n) {
+    return hyper_dot(a,b,n);
 }
-static void rms_finish(const float *in,float *out,const float *weight,unsigned n,float sum) {
-    float scale = 1.0f / sqrtf(sum/n + 1e-6f);
-    for (unsigned i=0; i<n; ++i) out[i] = in[i]*scale*weight[i];
-}
-static void rms(const float *in, float *out, const float *weight, unsigned n) {
-    rms_finish(in,out,weight,n,dot(in,in,n));
+static void rms(const float *in,float *out,const float *weight,unsigned n) {
+    hyper_rms_finish(in,out,weight,n,hyper_squares(in,n));
 }
 
 static void release_bank(compact_bank *b) {
@@ -718,7 +712,8 @@ static void gdn_prepare_group(delta_cache *cache,const float *w,unsigned pos,uns
         }
         float *q=r->qkv+g*128, *k=q+2048;
         float qs=1.0f/sqrtf((dot(q,q,128)+1e-6f)*128), ks=1.0f/sqrtf(dot(k,k,128)+1e-6f);
-        for (unsigned d=0; d<128; ++d) { q[d]*=qs; k[d]*=ks; }
+        row_scale(q,q,qs,128);
+        row_scale(k,k,ks,128);
     }
 }
 
@@ -818,10 +813,7 @@ static void qsa_rotation_at(qsa_rotation *rotation,unsigned pos) {
 }
 
 static inline void rotate(float *v,const qsa_rotation *rotation) {
-    for (unsigned i=0;i<32;++i) {
-        float c=rotation->cosine[i],s=rotation->sine[i],x=v[i],y=v[i+32];
-        v[i]=c*x-s*y; v[i+32]=s*x+c*y;
-    }
+    row_rotate(v,rotation->cosine,rotation->sine,32);
 }
 
 #if defined(__HEXAGON_ARCH__) && __HEXAGON_ARCH__ >= 81 && defined(__HVX__)
@@ -986,11 +978,12 @@ static void qsa_prepare_queries(void *arg,unsigned worker,unsigned workers) {
         qsa_index_query(r,job->pos+i,job->w,job->rotation+i);
         qsa_keep_groups(r->iq,job->index,(job->pos+i+1)/4,
                         job->groups+worker*job->stride,job->masks+i*job->stride);
-        for (unsigned h=0;h<16;++h) {
-            float *q=r->qkv+h*512;
-            rms(q,q,job->w,256);
-            rotate(q,job->rotation+i);
-        }
+    }
+    /* Split heads as well as rows. A one-token query still uses all workers. */
+    for (unsigned i=worker;i<16*job->count;i+=workers) {
+        float *q=job->rows[i/16].qkv+(i%16)*512;
+        rms(q,q,job->w,256);
+        rotate(q,job->rotation+i/16);
     }
 }
 
@@ -1112,14 +1105,28 @@ static int ple(graph *g,const float *w) {
             rms(key,key,w+start,QG_H); rms(r->hyper+start,query,w+QG_X+start,QG_H);
             float score=dot(key,query,QG_H)/sqrtf(QG_H);
             float gate=qx_sigmoid(score==0 ? 0 : copysignf(sqrtf(fmaxf(fabsf(score),1e-6f)),score));
-            for (unsigned i=0; i<QG_H; ++i) query[i]=gate*r->value[i];
+            row_scale(query,r->value,gate,QG_H);
             rms(query,key,w+2*QG_X+start,QG_H);
+#if defined(__HVX__) && __HEXAGON_ARCH__ >= 81
+            float *oldest=g->ple_history[p]+start;
+            const float *h1=g->ple_history[(p+3)%9]+start,*h2=g->ple_history[(p+6)%9]+start;
+            for (unsigned i=0;i<QG_H;i+=32) {
+                HVX_Vector current=qx_hvx_load(key+i);
+                HVX_Vector cv=conv4_channels(conv+4*(start+i),qx_hvx_load(oldest+i),
+                                             qx_hvx_load(h1+i),qx_hvx_load(h2+i),current);
+                HVX_Vector delta=Q6_Vsf_vadd_VsfVsf(qx_hvx_load(query+i),qx_silu_hvx(cv));
+                float *out=r->hyper+start+i;
+                qx_hvx_store(out,Q6_Vsf_vadd_VsfVsf(qx_hvx_load(out),delta));
+                qx_hvx_store(oldest+i,current);
+            }
+#else
             for (unsigned i=0; i<QG_H; ++i) {
                 unsigned at=start+i;
                 float cv=conv[at*4]*g->ple_history[p][at]+conv[at*4+1]*g->ple_history[(p+3)%9][at]+
                          conv[at*4+2]*g->ple_history[(p+6)%9][at]+conv[at*4+3]*key[i];
                 r->hyper[at]+=query[i]+qx_silu(cv); g->ple_history[p][at]=key[i];
             }
+#endif
         }
     }
     return 0;
@@ -1219,7 +1226,8 @@ static int expert(qx_dsp_context *ctx,graph *g,unsigned id,const uint8_t *w,cons
         unsigned workspace=qx_dsp_workspace_bytes(ctx);
         if (workspace>g->peak_vtcm) g->peak_vtcm=workspace;
         if (!rc) record_peak(g,m*6u*QG_H+qx_dsp_expert_heap_bytes(ctx));
-        if (!rc) for (unsigned j=0; j<m; ++j) for (unsigned i=0; i<QG_H; ++i) g->rows[picked[j]].result[i]+=scales[j]*y[j*QG_H+i];
+        if (!rc) for (unsigned j=0;j<m;++j)
+            hyper_inject(g->rows[picked[j]].result,scales[j],y+j*QG_H,QG_H);
     }
     free(a); free(y); return rc;
 }

@@ -108,7 +108,7 @@ static int merge_ready(graph *g,unsigned expert) {
     }
     if (!(b->ready_mask&(1u<<k))) return 0;
     float scale=k==QG_TOP?r->shared:r->route[k];
-    for (unsigned d=0;d<QG_H;++d) r->result[d]+=scale*b->ready[k][d];
+    hyper_inject(r->result,scale,b->ready[k],QG_H);
     b->ready_mask&=~(1u<<k);return 1;
 }
 static int compute_ready(qx_dsp_context *ctx,graph *g,unsigned layer,uint32_t *done) {

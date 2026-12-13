@@ -44,6 +44,21 @@ static inline void gdn_sigmoid_mul(float *restrict out,const float *restrict z,u
     for (unsigned i=0;i<n/32;++i) o[i]=Q6_Vsf_vmpy_VsfVsf(o[i],gdn_sigmoid(g[i]));
 }
 
+/* The PLE and GDN histories have different ring lengths and share the
+   same four adjacent FP32 coefficients per channel. */
+static inline HVX_Vector conv4_channels(const float *w,HVX_Vector h0,HVX_Vector h1,
+                                        HVX_Vector h2,HVX_Vector current) {
+    const HVX_UVector *wv=(const HVX_UVector *)w;
+    HVX_VectorPair low=Q6_W_vdeal_VVR(wv[1],wv[0],-4), high=Q6_W_vdeal_VVR(wv[3],wv[2],-4);
+    HVX_VectorPair even=Q6_W_vdeal_VVR(Q6_V_lo_W(high),Q6_V_lo_W(low),-4);
+    HVX_VectorPair odd=Q6_W_vdeal_VVR(Q6_V_hi_W(high),Q6_V_hi_W(low),-4);
+    HVX_Vector x=Q6_Vsf_vmpy_VsfVsf(Q6_V_lo_W(even),h0);
+    x=Q6_Vsf_vadd_VsfVsf(x,Q6_Vsf_vmpy_VsfVsf(Q6_V_lo_W(odd),h1));
+    x=Q6_Vsf_vadd_VsfVsf(x,Q6_Vsf_vmpy_VsfVsf(Q6_V_hi_W(even),h2));
+    x=Q6_Vsf_vadd_VsfVsf(x,Q6_Vsf_vmpy_VsfVsf(Q6_V_hi_W(odd),current));
+    return x;
+}
+
 /* Convolve channels first to end (multiples of 32) and apply SiLU, 32 channels per vector.
    The weights hold four taps per channel. Two deal steps split them into one vector per tap. */
 __attribute__((noinline))
@@ -52,15 +67,9 @@ static void gdn_conv_block(float *restrict qkv,float history[4][8192],unsigned p
     float *restrict next=history[p];
     const float *restrict h0=history[(p+1)%4], *restrict h1=history[(p+2)%4], *restrict h2=history[(p+3)%4];
     for (unsigned c=first;c<end;c+=32) {
-        const HVX_UVector *wv=(const HVX_UVector *)(w+c*4);
-        HVX_VectorPair low=Q6_W_vdeal_VVR(wv[1],wv[0],-4), high=Q6_W_vdeal_VVR(wv[3],wv[2],-4);
-        HVX_VectorPair even=Q6_W_vdeal_VVR(Q6_V_lo_W(high),Q6_V_lo_W(low),-4);
-        HVX_VectorPair odd=Q6_W_vdeal_VVR(Q6_V_hi_W(high),Q6_V_hi_W(low),-4);
         HVX_Vector current=*(const HVX_UVector *)(qkv+c);
-        HVX_Vector x=Q6_Vsf_vmpy_VsfVsf(Q6_V_lo_W(even),*(const HVX_UVector *)(h0+c));
-        x=Q6_Vsf_vadd_VsfVsf(x,Q6_Vsf_vmpy_VsfVsf(Q6_V_lo_W(odd),*(const HVX_UVector *)(h1+c)));
-        x=Q6_Vsf_vadd_VsfVsf(x,Q6_Vsf_vmpy_VsfVsf(Q6_V_hi_W(even),*(const HVX_UVector *)(h2+c)));
-        x=Q6_Vsf_vadd_VsfVsf(x,Q6_Vsf_vmpy_VsfVsf(Q6_V_hi_W(odd),current));
+        HVX_Vector x=conv4_channels(w+c*4,*(const HVX_UVector *)(h0+c),*(const HVX_UVector *)(h1+c),
+                                    *(const HVX_UVector *)(h2+c),current);
         *(HVX_UVector *)(next+c)=current;
         *(HVX_UVector *)(qkv+c)=Q6_Vsf_vmpy_VsfVsf(x,gdn_sigmoid(x));
     }

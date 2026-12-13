@@ -169,8 +169,8 @@ static int slab_apply_expert(qx_dsp_context *ctx,graph *g,unsigned e,const uint8
         s->dma.handoffs+=dma.handoffs;
         record_peak(g,qx_dsp_expert_heap_bytes(ctx));
         QX_PROFILE_START(ctx,reduce);
-        for (unsigned i=0;i<n;++i) for (unsigned d=0;d<QG_H;++d)
-            rows[i]->result[d]+=scales[i]*output[i*QG_H+d];
+        for (unsigned i=0;i<n;++i)
+            hyper_inject(rows[i]->result,scales[i],output+i*QG_H,QG_H);
         QX_PROFILE_END(ctx,reduce,QX_DSP_SLAB_REDUCE);
         s->expert_offset+=n;
         if (one_batch) break;

@@ -5,6 +5,7 @@
 #include "qx_dense_layout.h"
 #include "compact_workers.h"
 #include "activation.h"
+#include "hyper_rows.h"
 #include <math.h>
 #include <string.h>
 #if defined(__HVX__)
@@ -54,10 +55,7 @@ static inline int df_mat(qx_dsp_context *ctx,const uint8_t *weight,unsigned m,un
     return qx_dsp_dense_matmul(ctx,QX_DENSE_V1,8,m,n,k,a,weight,df_bytes(n,k),out);
 }
 static inline void df_norm(float *out,const float *x,const float *gain,unsigned n) {
-    float sum=0;
-    for (unsigned d=0;d<n;++d) sum+=x[d]*x[d];
-    float scale=1.0f/sqrtf(sum/n+1e-6f);
-    for (unsigned d=0;d<n;++d) out[d]=x[d]*scale*gain[d];
+    hyper_rms_finish(x,out,gain,n,hyper_squares(x,n));
 }
 static void df_angles(qx_df_work *w,unsigned pos,unsigned m) {
     for (unsigned i=0;i<64;++i) {
@@ -70,10 +68,7 @@ static void df_angles(qx_df_work *w,unsigned pos,unsigned m) {
 }
 static inline void df_norm_rotate(qx_df_work *w,float *row,const float *gain,unsigned j) {
     df_norm(row,row,gain,DF_D);
-    for (unsigned d=0;d<64;++d) {
-        float x=row[d],y=row[d+64],c=w->cosine[j][d],s=w->sine[j][d];
-        row[d]=c*x-s*y;row[d+64]=s*x+c*y;
-    }
+    row_rotate(row,w->cosine[j],w->sine[j],64);
 }
 static int df_kv(qx_dsp_context *ctx,qx_df_state *state,const qx_df_layer *b,
                  unsigned l,unsigned pos,unsigned m) {
