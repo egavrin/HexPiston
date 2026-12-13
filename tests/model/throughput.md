@@ -48,6 +48,12 @@ On `2d1c5ca` all eight runs above passed. The two prompts had 77 and 40 input to
 
 A draft amortizes a target pass over multiple outputs but can require more expert reads than ordinary greedy decoding. On the Russian translation the shortlist cost two extra rounds. Compare policies on the actual workload before selecting one.
 
+### Skipping rejected suffixes
+
+On `6afc3ba` the same eight runs reproduced every output ID, output byte, verification width, draft vocabulary count and expert byte count from `6561bf4`. Across the six speculative runs the target evaluated 61,492,736 logits in verification, down from 110,254,080. These counts exclude prefill and the final ordinary one-token tail. Each committed prediction still competes against the complete vocabulary.
+
+While the target scans windows in increasing token order it can prove a mismatch as soon as the proposed ID's own window has passed and a different token leads. A later window may change the winner but can never make that proposal win. The engine finishes that row and all earlier rows. It skips the remaining windows only for later positions in the rejected suffix. The host accepts a shorter result only if the last returned winner really differs from the next proposal.
+
 ## v81 simulator checks
 
 Use the [pinned Hexagon tools](../../README.md#build-the-expert-target) and run the shell scripts below from the project root. The recorded values are simulator pcycles for individual test regions with their own input shapes. They do not include the rest of the model, real storage, host transfers or throttling. Do not add up the speedups.
@@ -59,6 +65,17 @@ Use the [pinned Hexagon tools](../../README.md#build-the-expert-target) and run 
 | `bash tests/hx/gdn-chunk.sh` | 64 rows, 32 heads | `996f5b9` 81,314,019 | `c523e42` 14,198,361 |
 | `bash tests/hx/prefill-projection.sh` | Routed expert, 137 rows | `f48e1a1` 2,204,577 | `1c3b629` 2,129,925 |
 | `bash tests/hx/prefill-projection.sh` | Shared expert, 256 rows | `f48e1a1` 1,911,234 | `1c3b629` 1,749,612 |
+
+The `bash tests/hx/gdn-verify.sh` case starts at position 4,090 with nonzero states in all 30 recurrent layers, verifies six tokens and commits three. It compares every state element and convolution slot with a serial run. During verification the first row writes into a shadow buffer. On partial acceptance a single pass applies the saved rank-one updates in order. The test on `6561bf4` also discards the parameter banks before commit.
+
+| Simulator region | `dd1001f` | `6561bf4` |
+|---|---:|---:|
+| Mark | 37,783,983 | 2,389,089 |
+| Verify | 90,816,840 | 108,989,820 |
+| Commit three rows | 83,515,101 | 20,566,617 |
+| Total pcycles | 212,115,924 | 131,945,526 |
+
+The added work during verification captures updates that avoid re-evaluating all gates on a partial commit. A full acceptance avoids the partial commit cost on both paths. The standalone worker fixture runs worker partitions sequentially.
 
 The attention test checks a shorter committed prefix after overwriting a rejected suffix. The chunk test compares outputs and recurrent state. The expert test checks the fused result byte for byte against separately materialized projections and reports temporary heap use.
 
