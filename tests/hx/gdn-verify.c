@@ -39,6 +39,7 @@ static void exercise(unsigned base,unsigned count,unsigned used) {
     g->pos=base; g->count=count; g->running=0;
     mtp.replay_limit=0;
     for (unsigned l=0;l<40;++l) if (l%4!=3) {
+        state.bank[l].data=(uint8_t *)weights;
         seed_layer(g->delta[l],l);
         memset(mtp.saved[l],0xff,sizeof(delta_cache));
     }
@@ -64,6 +65,12 @@ static void exercise(unsigned base,unsigned count,unsigned used) {
             assert(!memcmp(reference[j].core,rows[j].core,sizeof(rows[j].core)));
         }
         assert(!memcmp(&expected,g->delta[l],sizeof(expected)));
+    }
+    /* Eviction of a parameter window after its use must not force a
+       second target run or leave a dangling reference in the prefix. */
+    for (unsigned l=0;l<40;++l) {
+        state.bank[l].data=NULL;
+        ++state.bank[l].used;
     }
     assert(mtp_prefix_available(g));
     g->running=0; g->pos=base+count; mtp.resident_verified=1;
