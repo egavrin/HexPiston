@@ -165,7 +165,13 @@ static void check_union(unsigned grant,unsigned records,unsigned fail_after,int 
        slice of the requested record, after all its other slices. */
     sim_fail_after=(fail_after+1)*(worker_count?worker_count:1)-1;
     sim_start_fail=fail_after && !timeout;sim_wait_fail=timeout;
+    for (unsigned j=0;j<M;++j) {
+        rows[j].core[4095]=123.0f;
+        rows[j].down[0]=-456.0f;
+    }
     int rc=consume_stage_expert(&ctx,&g,batch.stage+records-1,0);
+    for (unsigned j=0;j<M;++j)
+        assert(rows[j].core[4095]==123.0f && rows[j].down[0]==-456.0f);
     if (fail_after) {
         assert(rc && sim_transfers==sim_fail_after+timeout);
         assert(batch.stage_remaining==records && !g.resident_experts);
