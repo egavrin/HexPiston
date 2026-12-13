@@ -59,6 +59,13 @@ static void check(unsigned op,unsigned m,unsigned cached) {
         } else {
             unsigned count=r.value[QG_REPLY_PREDICT];
             const uint8_t *hints=(const uint8_t *)(r.value+QG_REPLY_PREDICT+1);
+            /* Keep two records for streaming, then advertise a full
+               window if that takes more than two mandatory records. */
+            if (!groups) {
+                unsigned min=n<2?n:2;
+                assert(r.count>=min);
+                assert(r.count==min || count==QG_PREDICT_MAX);
+            }
             assert((visited==n)==(count==0) && count<=n-visited);
             for (unsigned i=0;i<count;++i)
                 assert(qg_expert_key(LAYER,hints[i])==expected[visited+i]);

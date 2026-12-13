@@ -275,6 +275,34 @@ int main(void) {
     assert(qx_model_get_stats(m).compact_read_bytes==4*RECORD);
     assert(!release_pins(m));
     close_model(m);
+    /* A warm first pair can be served before the first read on this
+       host. Hold all later I/O until both hot references are in flight. */
+    m=open_model();layer=LAYERS-1;
+    ++m->cache.batch;
+    for (unsigned k=0;k<MISSES;++k) {
+        int hit=0;
+        routed_slot *s=routed_cache_slot(&m->cache,layer,10+k,RECORD,&hit);
+        assert(s && !hit);s->valid=1;memset(routed_cache_data(s),10+k,RECORD);
+    }
+    set_prediction((const uint8_t[]){12,13,14,15,16,17},6);
+    expert_wait(&wait);wait.value[QG_REPLY_READY]=0;wait.value[QG_REPLY_SAME_LAYER]=1;
+    assert(!m->readers);
+    hold_suffix=1;
+    assert(!refill_layer(m,&wait,0,(qg_request){0},NULL,NULL,&bytes));
+    assert(bytes==MISSES*sizeof(qg_expert_ref) && m->pin_count==MISSES);
+    assert(m->readers && m->stats.prefetch_reads==6);
+    check_refs(payload(m));
+    release_suffix();wait_reads_ahead(m);
+    check_refs(payload(m));
+    assert(!release_pins(m));
+    wait.count=6;wait.value[QG_REPLY_PREDICT]=0;
+    for (unsigned k=0;k<6;++k) wait.value[k]=qg_expert_key(layer,12+k);
+    settle_ahead(m,&wait);
+    assert(!refill_layer(m,&wait,0,(qg_request){0},NULL,NULL,&bytes));
+    assert(bytes==6*sizeof(qg_expert_ref) && m->stats.prefetch_used==6 && ranges==24);
+    for (unsigned k=0;k<6;++k) assert(reads[layer][12+k]==1);
+    assert(!release_pins(m));
+    close_model(m);
     /* Two demanded records followed by twelve additional IDs. Supply
        only the contiguous hit prefix and never skip over a missing ID.
        On the second wait, use the finished reads without another copy. */
