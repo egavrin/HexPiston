@@ -119,7 +119,7 @@ qx_compact_workers *qx_workers_for_matrix(qx_dsp_context *ctx,unsigned type,unsi
    and panel partitioning without relying on QuRT scheduling in the simulator. */
 #ifdef QX_SIM_TIME_WORKERS
 #include <hexagon_sim_timer.h>
-static uint64_t worker_cycles;
+static uint64_t worker_cycles,async_longest,async_total;
 #endif
 static unsigned worker_count;
 static qx_worker_job pending;
@@ -154,11 +154,22 @@ void qx_workers_start_job(qx_compact_workers *p,qx_worker_job j,void *arg) {
 void qx_workers_join_job(qx_compact_workers *p) {
     assert(pending);
 #ifdef QX_SIM_TIME_WORKERS
-    uint64_t start=hexagon_sim_read_pcycles();
+    uint64_t start=hexagon_sim_read_pcycles(),longest=0;
 #endif
-    for (unsigned i=worker_count;i;--i) pending(pending_arg,i-1,worker_count);
+    for (unsigned i=worker_count;i;--i) {
 #ifdef QX_SIM_TIME_WORKERS
-    if (worker_count) worker_cycles+=hexagon_sim_read_pcycles()-start;
+        uint64_t before=hexagon_sim_read_pcycles();
+#endif
+        pending(pending_arg,i-1,worker_count);
+#ifdef QX_SIM_TIME_WORKERS
+        uint64_t elapsed=hexagon_sim_read_pcycles()-before;
+        if (elapsed>longest) longest=elapsed;
+        async_total+=elapsed;
+#endif
+    }
+#ifdef QX_SIM_TIME_WORKERS
+    async_longest+=longest;
+    worker_cycles+=hexagon_sim_read_pcycles()-start;
 #endif
     pending=NULL;
     pending_arg=NULL;

@@ -148,6 +148,7 @@ static void projection(qx_dsp_context *ctx,unsigned base,unsigned m,unsigned n,u
     ctx->vtcm_bytes=prev_grant;
     for (unsigned i=0;i<(n+5)*m*4;++i) assert(((uint8_t *)dst)[i]==0xa5);
     before=ctx->tiles;
+    async_longest=async_total=0;
     uint64_t callbacks=worker_cycles,started=hexagon_sim_read_pcycles();
     assert(qx_dsp_tiled_rows(ctx,type,m,n,k,sources,tiles+skew,outputs)==1 && !pending);
     uint64_t elapsed=hexagon_sim_read_pcycles()-started;
@@ -156,6 +157,16 @@ static void projection(qx_dsp_context *ctx,unsigned base,unsigned m,unsigned n,u
     printf("scatter type=%u m=%u n=%u k=%u serial=%llu callbacks=%llu queue=%llu\n",
            base,m,n,k,(unsigned long long)elapsed,(unsigned long long)callbacks,
            (unsigned long long)(elapsed-callbacks));
+    if (workers) {
+        printf("bank work type=%u m=%u n=%u k=%u workers=%u total=%llu longest=%llu\n",
+               base,m,n,k,workers,async_total,async_longest);
+        /* One 8192-channel input stripe is enough work for eight workers.
+           This is a load balance check. The simulator runs jobs serially. */
+        if (n==32 && k==8192 && workers==8) {
+            fflush(stdout);
+            assert(async_total && async_longest*2<async_total);
+        }
+    }
     assert(ctx->tiles-before==((m+31)/32)*((n+31)/32)*(k/32));
     for (unsigned i=0;i<m;++i) {
         assert(!memcmp(expected+i*n,outputs[i],4*n));
@@ -402,6 +413,7 @@ int main(void) {
     /* All possible 256-wide tails of a 32-crouton reduction. The
        reference uses a separate ordinary activation for each 32 values. */
     for (unsigned k=256;k<2048;k+=256) projection(&ctx,11,35,64,k,8);
+    projection(&ctx,30,63,32,8192,8);
     assert(!qx_dsp_release(&ctx));
     puts("PASS HMX prefill projections");
     return 0;
