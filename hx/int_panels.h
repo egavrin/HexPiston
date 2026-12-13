@@ -107,6 +107,11 @@ static void int_panels_work(int_panels *j,unsigned index,unsigned count) {
     size_t spare=128+(j->unit_rows==1 && 8*ub>16384 ? 16384 : 0);
     unsigned chunk=half_bytes>spare ? (half_bytes-spare)/ub : 0,quarter=(end-begin+3)/4;
     if (chunk>quarter) chunk=quarter;
+    /* Bound the fill and drain cost of the first and final bursts. */
+    if (j->unit_rows>1 && ub && chunk>1 && chunk*ub>32768) {
+        unsigned cap=32768/ub;
+        chunk=cap?cap:1;
+    }
     qx_dma *dma=j->ring && j->dma ? j->dma+index : NULL;
     if (chunk && dma && !qx_dma_open(dma)) {
         size_t half[2]={index*slot,index*slot+half_bytes};
