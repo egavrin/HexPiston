@@ -2,6 +2,7 @@
    state, all 16 Q/K groups, 32 distinct gates and the production HMX
    operators. The reference advances the same state one token at a time. */
 #define QX_SIM_HMX
+#define QX_SIM_EXTENDED
 #include "standalone.inc"
 #include "../../model/graph_dsp.c"
 
@@ -48,6 +49,43 @@ static void check_factors(void) {
     printf("gates=8192 max_abs=%.9g\n",worst);
     assert(worst<2e-6);
 }
+/* Feed two nonadjacent row allocations into the production scheduler.
+   Save the serial result before reusing each input for the next panel. */
+static void check_group(qx_dsp_context *ctx) {
+    enum { PANELS=8, COUNT=PANELS*QG_CHUNK };
+    static token_row extra[COUNT-QG_CHUNK];
+    static float expected[COUNT][4096];
+    static prefill_slab slab;
+    static graph g;
+    const unsigned base=267;
+    resident_state=seed_state;
+    g.rows=resident_rows; g.pos=base; g.delta[0]=&resident_state;
+    g.count=QG_CHUNK; g.slab=&slab; g.running=QG_SLAB_START;
+    slab.phase=SLAB_PREFIX; slab.extra_rows=extra; slab.group_panels=PANELS;
+    slab.gdn_scratch=&scratch;
+    for (unsigned p=0;p<PANELS;++p) {
+        token_row *panel=slab_group_rows(&g,p);
+        for (unsigned j=0;j<QG_CHUNK;++j) {
+            for (unsigned i=0;i<12288;++i) panel[j].qkv[i]=sample(1.7f);
+            for (unsigned h=0;h<64;++h) panel[j].ba[h]=sample(13);
+        }
+        memcpy(serial,panel,QG_CHUNK*sizeof(*panel));
+        gdn_update(NULL,&seed_state,w,base+p*QG_CHUNK,QG_CHUNK,serial);
+        for (unsigned j=0;j<QG_CHUNK;++j)
+            memcpy(expected[p*QG_CHUNK+j],serial[j].core,sizeof(serial[j].core));
+    }
+    unsigned at=QX_GDN_HMX_WORKSPACE,stop=at+QX_WORKER_MAX*sizeof(seed_state.memory[0]);
+    ctx->vtcm[at-1]=ctx->vtcm[stop]=0xab;
+    sim_worker_runs=0;
+    unsigned long long start=hexagon_sim_read_pcycles();
+    assert(!gdn_group(ctx,&g,0,w));
+    printf("GDN panels=%u launches=%u pcycles=%llu\n",PANELS,sim_worker_runs,hexagon_sim_read_pcycles()-start);
+    assert(!slab.gdn_hmx_chunks && !memcmp(&resident_state,&seed_state,sizeof(seed_state)));
+    for (unsigned j=0;j<COUNT;++j)
+        assert(!memcmp(slab_group_rows(&g,j/QG_CHUNK)[j%QG_CHUNK].core,expected[j],sizeof(expected[j])));
+    assert(sim_worker_runs==1 && ctx->vtcm[at-1]==0xab && ctx->vtcm[stop]==0xab && !pending);
+}
+
 int main(void) {
     sim_enable_hmx();
     qx_dsp_context ctx={0};
@@ -86,8 +124,8 @@ int main(void) {
     unsigned long long t1=hexagon_sim_read_pcycles();
     printf("chunk rows=64 heads=32 tiles=%llu pcycles=%llu\n",(unsigned long long)ctx.tiles,t1-t0);
     fflush(stdout);
-    gdn_update(&ctx,&seed_state,w,123,32,serial);
-    gdn_update(&ctx,&seed_state,w,155,32,serial+32);
+    gdn_update(NULL,&seed_state,w,123,32,serial);
+    gdn_update(NULL,&seed_state,w,155,32,serial+32);
     assert(!memcmp(seed_state.conv,final_state.conv,sizeof(seed_state.conv)));
     assert(!memcmp(&resident_state,&seed_state,sizeof(seed_state)));
     for (unsigned j=0;j<64;++j)
@@ -114,8 +152,8 @@ int main(void) {
     assert(gdn_vtcm_chunk(&ctx,&resident_state,w,187,resident_rows,resident_rows+32));
     worker_count=8;
     gdn_update_chunk(&final_state,w,187,chunk,chunk+32,&scratch,&ctx);
-    gdn_update(&ctx,&seed_state,w,187,32,serial);
-    gdn_update(&ctx,&seed_state,w,219,32,serial+32);
+    gdn_update(NULL,&seed_state,w,187,32,serial);
+    gdn_update(NULL,&seed_state,w,219,32,serial+32);
     assert(!memcmp(seed_state.conv,final_state.conv,sizeof(seed_state.conv)));
     assert(!memcmp(&resident_state,&seed_state,sizeof(seed_state)));
     for (unsigned j=0;j<64;++j)
@@ -125,6 +163,7 @@ int main(void) {
         max_head=fmax(max_head,error(final_state.memory[h][0],seed_state.memory[h][0],128*128));
     printf("two_chunks max_output_rel_l2=%.8g max_state_rel_l2=%.8g\n",max_row,max_head);
     assert(max_row<1e-4 && max_head<1e-4 && !pending);
+    check_group(&ctx);
     assert(!qx_dsp_release(&ctx));
     puts("PASS GDN recurrent state, causal convolution and all 128 rows");
     return 0;

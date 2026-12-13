@@ -59,6 +59,21 @@ static void exercise(unsigned base,unsigned count,unsigned used) {
         memcpy(rows,raw,count*sizeof(*rows));
         unsigned long long t=TICKS();
         assert(!gdn(CTX,g,l,weights));
+#ifdef __hexagon__
+        if (!l) {
+            unsigned at=QX_GDN_HMX_WORKSPACE;
+            /* The prefix path reads from a shadow and must keep its
+               intermediate states on chip until the last verified row. */
+            for (unsigned i=0;i<worker_count;++i) {
+                const uint8_t *slot=CTX->vtcm+at+i*sizeof(initial.memory[0]);
+                unsigned changed=0;
+                for (unsigned j=0;j<128;++j) changed+=slot[j]!=0x93;
+                assert(changed);
+            }
+            assert(CTX->vtcm[at-1]==0x93);
+            assert(CTX->vtcm[at+QX_WORKER_MAX*sizeof(initial.memory[0])]==0x93);
+        }
+#endif
         verified+=TICKS()-t;
         seed_layer(&expected,l);
         memcpy(reference,raw,count*sizeof(*raw));
@@ -128,7 +143,11 @@ int main(void) {
 #ifdef __hexagon__
     sim_enable_hmx();
     worker_count=8;
+    int enabled=0;
+    assert(!qx_dsp_gdn_workspace(CTX,&enabled) && enabled);
+    memset(CTX->vtcm+QX_GDN_HMX_WORKSPACE-1,0x93,QX_WORKER_MAX*sizeof(initial.memory[0])+2);
     exercise(4090,6,3);
+    assert(!qx_dsp_release(CTX));
 #else
     for (unsigned n=2;n<=QX_DF_VERIFY;++n)
         for (unsigned used=0;used<=n;++used) exercise(509+n+used,n,used);
