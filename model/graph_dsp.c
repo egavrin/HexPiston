@@ -1016,7 +1016,7 @@ static void hyper_rows(void *arg,unsigned index,unsigned workers) {
 
 #ifdef QG_GDN_HVX
 enum { GDN_BLOCK=8 };
-_Static_assert(QG_CHUNK%GDN_BLOCK==0,"A GDN block cannot cross a panel allocation");
+_Static_assert(QG_CHUNK%GDN_BLOCK==0 && GDN_BLOCK%4==0,"GDN blocks cover whole rings within one panel");
 
 /* Keep the four causal taps in registers across a block. Each worker owns
    its Q/K group and both value heads, including their convolution rings. */
@@ -1026,6 +1026,9 @@ static void gdn_convolve_block(delta_cache *restrict cache,const float *restrict
         HVX_Vector h0=qx_hvx_load(cache->conv[(pos+1)%4]+c);
         HVX_Vector h1=qx_hvx_load(cache->conv[(pos+2)%4]+c);
         HVX_Vector h2=qx_hvx_load(cache->conv[(pos+3)%4]+c),h3;
+        /* QuIC 19.0.02 otherwise reorders the live history on v81.
+           The serial comparison in gdn-chunk catches the changed state. */
+#pragma clang loop unroll(disable) pipeline(disable)
         for (unsigned i=0;i<GDN_BLOCK;++i) {
             HVX_Vector *data=(HVX_Vector *)(rows[i].qkv+c);
             HVX_Vector current=*data;
