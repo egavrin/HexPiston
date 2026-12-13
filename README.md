@@ -4,7 +4,7 @@ HexPiston is an experimental open-source runtime for running large language mode
 
 The Android arm64 host loads a v5 device pack and calls a v81 cDSP module through FastRPC. The module uses Hexagon Matrix Extensions (HMX) for prefill and Hexagon Vector Extensions (HVX) for small matrix products. The expert target runs one selected expert. The full target adds the tokenizer, the 40-layer text graph and an optional [DFlash2 draft model](#optional-dflash2-decoding).
 
-See [OPPO benchmarking](#oppo-benchmarking) for a paired, fixed-count run with token-by-token comparison.
+See [OPPO benchmarking](#oppo-benchmarking) for a paired, fixed-count run with token-by-token comparison. The [validation notes](tests/model/throughput.md) include reproducible prompts, CPU checks with real weights and v81 simulator results.
 
 ## Weights
 
@@ -91,7 +91,9 @@ tools/build-android.sh full
 
 For an existing Android tokenizer archive, run `tools/build-android.sh full /absolute/path/to/libqx_tokenizer.a`. The full build checks for all three graph sources and the archive before compilation.
 
-The full build targets Android API 31 and cDSP v81. The context holds 4,096 tokens including the requested output. Prefill uses 32-row panels and tries to group each layer's experts across the whole prompt. If the larger slab allocation fails it retries with 2,048 rows. Eight reader threads service misses in a 2,040 MiB routed expert cache. Greedy decoding runs the target alone by default.
+The full build targets Android API 31 and cDSP v81. The context holds 4,096 tokens including the requested output. Prefill uses 32-row panels and tries to group each layer's experts across the whole prompt. If the larger slab allocation fails it retries with 2,048 rows. Eight reader threads service routed expert cache misses. Greedy decoding runs the target alone by default.
+
+The automatic cache budget uses `MemAvailable` less 4 GiB, rounded down in 40 MiB steps and clamped to 720–4,480 MiB. It starts at 2,040 MiB if the kernel does not report available memory. Set `QX_EXPERT_CACHE_MIB` on the phone, or pass `--cache-mib` to the benchmark driver, to request 720–5,760 MiB in steps of 40. Failed mappings retry at smaller sizes. Compare the actual `expert_cache_mib` values in the logs. Larger caches can increase memory pressure and slow startup.
 
 Use `qx-run` and `libqx_rpc_skel.so` from the **same build**. The host and DSP exchange new message types, expert hints and prefix state. The example reuses an existing v5 pack. Otherwise, place the three Q2_K shards and the MTP file in `/data/local/tmp/qwen4-hexagon-weights/`. The converter checks the pinned source hashes, writes a new pack and verifies it against a fresh conversion. You can also [build it on a host](#export-the-device-weights).
 
@@ -113,7 +115,7 @@ The final arguments specify the required context and panel values, maximum new t
 qx-run benchmark PACK TIKTOKEN_MODEL 4096 32 33 RAW_TEXT
 ```
 
-The dense v5 pack contains all 912 tensors. It keeps Q2_K gate and up projections, converts routed down projections from Q4_K to Q3_K, and stores them as 32-row tiles. It retains Q8_0 shared experts. Selected attention and GDN matrices use Q3_K, other eligible matrices use Q4_K, and the vocabulary head uses Q5_K. See `qxp_layout` in [weights/qx_pack.cpp](weights/qx_pack.cpp). These conversions can change predictions relative to the source GGUF. `qx-pack check` compares the entire pack against a fresh conversion.
+Converting the four pinned sources on Linux produced a 25,869,839,232-byte pack with SHA-256 `6cd51471d4562d116d8e6525f9afe29b3086a7cecf05c672042f71e642a73174`. The dense v5 pack contains all 912 tensors. It keeps Q2_K gate and up projections, converts routed down projections from Q4_K to Q3_K, and stores them as 32-row tiles. It retains Q8_0 shared experts. Selected attention and GDN matrices use Q3_K, other eligible matrices use Q4_K, and the vocabulary head uses Q5_K. See `qxp_layout` in [weights/qx_pack.cpp](weights/qx_pack.cpp). These conversions can change predictions relative to the source GGUF. `qx-pack check` compares the entire pack against a fresh conversion.
 
 ### Optional DFlash2 decoding
 
@@ -143,6 +145,8 @@ adb -t "$ANDROID_TRANSPORT_ID" shell 'cd /data/local/tmp/hexpiston-v81 &&
     export ADSP_LIBRARY_PATH=$PWD QX_DFLASH_PACK=$PWD/Qwen4-35B-A3B-DFlash2-Q8-v1.qxdf &&
     ./qx-run generate /data/local/tmp/qwen4-hexagon-weights/Qwen4-35B-A3B-device-v5-q3k.qxpack tiktoken.model 4096 32 64 "The capital of France is"'
 ```
+
+By default, draft selection uses a subset of the vocabulary and confidence limits the number of rows sent to the target. `QX_DFLASH_FULL_HEAD=1` scores all 248,320 draft entries. `QX_DFLASH_FIXED=1` verifies the full available draft. The equivalent benchmark switches are `--full-draft-head` and `--fixed-draft`. These controls apply only to the optional draft.
 
 ### OPPO benchmarking
 
