@@ -100,7 +100,13 @@ static void projection(qx_dsp_context *ctx,unsigned base,unsigned m,unsigned n,u
     uint64_t before=ctx->tiles;
     hexagon_sim_clear_timer();
     hexagon_sim_start_timer();
-    int rc=qx_dsp_tiled_prefill(ctx,type,m,n,k,x,tiles+skew,actual);
+    /* The packed API remains capped at 256. Compare a full graph
+       stripe below with both this split and the original FP16 path. */
+    int rc=1;
+    for (unsigned r=0;r<m && rc==1;r+=QX_PREFILL_MAX_ROWS) {
+        unsigned count=m-r<QX_PREFILL_MAX_ROWS?m-r:QX_PREFILL_MAX_ROWS;
+        rc=qx_dsp_tiled_prefill(ctx,type,count,n,k,x+r*k,tiles+skew,actual+r*n);
+    }
     hexagon_sim_end_timer();
     printf("tiled projection ");
     hexagon_sim_show_timer(stdout);
@@ -122,8 +128,8 @@ static void projection(qx_dsp_context *ctx,unsigned base,unsigned m,unsigned n,u
     /* Scatter the input and output rows, leaving unaligned gaps on both
        sides of each field, as in two independent token_row allocations. */
     float *src=malloc((k+3)*m*sizeof(*src)),*dst=malloc((n+5)*m*sizeof(*dst));
-    const float *sources[QX_PREFILL_MAX_ROWS];
-    float *outputs[QX_PREFILL_MAX_ROWS];
+    const float *sources[QX_GRAPH_MAX_ROWS];
+    float *outputs[QX_GRAPH_MAX_ROWS];
     assert(src && dst);
     memset(dst,0xa5,(n+5)*m*sizeof(*dst));
     for (unsigned i=0;i<m;++i) {
@@ -422,6 +428,9 @@ int main(void) {
     projection(&ctx,11,128,256,2048,8);
     projection(&ctx,11,256,256,2048,8);
     projection(&ctx,11,256,256,4096,8);
+    projection(&ctx,11,512,256,2048,8);
+    projection(&ctx,11,512,64,4096,8);
+    projection(&ctx,8,512,96,2048,8);
     projection(&ctx,8,256,260,8192,8);
     projection(&ctx,30,256,260,8192,8);
     projection(&ctx,30,256,8192,256,8);
