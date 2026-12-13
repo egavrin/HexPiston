@@ -16,7 +16,8 @@ static void *fixture_calloc(size_t count,size_t bytes) {
 
 static int fail_decode,run_expert;
 static unsigned releases,order[16],order_count;
-static int check_order;
+static int check_order,mark_integer;
+static unsigned marked_batches;
 static uint64_t fake_clock(void) {
     static uint64_t now;
     return now+=UINT64_C(4000000);
@@ -37,6 +38,10 @@ int qx_dsp_compact_expert(qx_dsp_context *ctx,unsigned rows,const uint16_t *inpu
     (void)ctx; (void)input; (void)weights; (void)types;
     if (!run_expert) return -7;
     float value=1;
+    if (mark_integer) {
+        value=rows<=QX_INT_MAX_ROWS?2:1;
+        ++marked_batches;
+    }
     if (check_order) {
         order[order_count++]=*weights;
         value=*weights==1 ? 0x1p24f : *weights==2 ? -0x1p24f : 1;
@@ -338,6 +343,63 @@ static void check_large_group(int low_memory) {
     assert(!qx_dsp_graph_close(g));
 }
 
+/* A repeated 2,048-token invocation must quantize exactly the same
+   expert inputs as a single full slab. Mark the chosen activation type
+   for each input as it travels through grouping, dispatch and reduction. */
+static void check_expert_tails(int low_memory) {
+    static const unsigned counts[][2]={
+        {1,15},{6,33},{7,26},{32,33},{33,31},{38,38},{39,25},
+        {65,7},{71,31},{0,35},{41,0},{257,259},{256,256},{155,169}
+    };
+    const uint32_t tiled[]={QX_TYPE_Q2_K_TILED,QX_TYPE_Q2_K_TILED,QX_TYPE_Q3_K_TILED};
+    const uint8_t weights=0;
+    graph *g=calloc(1,sizeof(*g));
+    g->limit=QG_CONTEXT;g->last=39;
+    uint64_t bytes;
+    assert(!slab_open(g,&(qg_request){.rows=QG_CONTEXT},&bytes) && bytes);
+    prefill_slab *s=g->slab;
+    if (low_memory) { free(s->wide);s->wide=NULL; }
+    s->cursor=s->count;s->stage=SLAB_PANELS;
+    enum { TESTS=sizeof(counts)/sizeof(counts[0]) };
+    for (unsigned part=0;part<2;++part) {
+        unsigned r=part*QG_SLAB_FALLBACK;
+        for (unsigned e=0;e<TESTS;++e)
+            for (unsigned i=0;i<counts[e][part];++i)
+                slab_at(s,r++)->expert[0]=e;
+        assert(r<=(part+1)*QG_SLAB_FALLBACK);
+        while (r<(part+1)*QG_SLAB_FALLBACK) slab_at(s,r++)->expert[0]=TESTS;
+    }
+    for (unsigned i=0;i<s->count;++i) {
+        slab_row *row=slab_at(s,i);
+        row->route[0]=1;
+        for (unsigned k=1;k<QG_TOP;++k) row->expert[k]=TESTS+k;
+        for (unsigned k=0;k<QG_TOP;++k) ++s->counts[row->expert[k]];
+    }
+    assert(!slab_groups(s,NULL));
+    mark_integer=run_expert=1;
+    for (unsigned e=0;e<TESTS;++e) {
+        marked_batches=0;
+        assert(s->expert==e);
+        assert(!slab_apply_expert(NULL,g,e,&weights,tiled,QG_CHUNK,NULL));
+        if (s->expert==e) assert(!slab_apply_expert(NULL,g,e,&weights,tiled,QG_SLAB_MAX,NULL));
+        /* A 39+25 row group has no integer tail anywhere. */
+        if (counts[e][0]==39) assert(marked_batches==1);
+        unsigned member=s->starts[e];
+        for (unsigned part=0;part<2;++part) {
+            unsigned n=counts[e][part],tail=n%QG_CHUNK;
+            for (unsigned i=0;i<n;++i) {
+                unsigned row=s->members[member++]/QG_TOP;
+                assert(row/QG_SLAB_FALLBACK==part);
+                float want=tail<=QX_INT_MAX_ROWS && i>=n-tail?2:1;
+                assert(slab_at(s,row)->result[0]==want && slab_at(s,row)->result[QG_H-1]==want);
+            }
+        }
+    }
+    mark_integer=run_expert=0;
+    assert(!qx_dsp_graph_close(g));
+    puts("PASS full slab preserves per-expert integer tails across the 2048-row boundary");
+}
+
 static void check_next_group_and_order(void) {
     graph *g=calloc(1,sizeof(*g));
     prefill_slab *s=calloc(1,sizeof(*s));
@@ -461,6 +523,8 @@ int main(void) {
     check_ref_resume(1);
     check_large_group(0);
     check_large_group(1);
+    check_expert_tails(0);
+    check_expert_tails(1);
     check_yield_with_lease(0);
     check_yield_with_lease(1);
     check_next_group_and_order();
