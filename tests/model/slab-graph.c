@@ -475,6 +475,34 @@ static void check_dense_head(void) {
         memcpy(packet,&span,sizeof(span));
         memcpy(packet+sizeof(span),&e,sizeof(e));
         uint32_t accepted=0;
+        if (!t) {
+            void *state=g;
+            g->active=1;g->slab=calloc(1,sizeof(*g->slab));
+            g->wait=(qg_reply){.kind=QG_NEED_BANK,.ticket=7,.count=1,.value={e.spec.key}};
+            uint8_t cmd[sizeof(qg_request)+sizeof(packet)];
+            qg_request request={.rows=1,.src=7};
+            memcpy(cmd,&request,sizeof(request));
+            memcpy(cmd+sizeof(request),packet,sizeof(packet));
+            acquire_data=weights;
+            g->running=QG_DECODE_START;
+            assert(graph_command(NULL,&state,QG_FIXED_WINDOW,cmd,sizeof(cmd),&accepted,4)==-1);
+            g->running=QG_SLAB_START;
+            ++g->wait.ticket;
+            assert(graph_command(NULL,&state,QG_FIXED_WINDOW,cmd,sizeof(cmd),&accepted,4)==-1);
+            --g->wait.ticket;
+            ++g->wait.value[0];
+            assert(graph_command(NULL,&state,QG_FIXED_WINDOW,cmd,sizeof(cmd),&accepted,4)==-1);
+            --g->wait.value[0];
+            assert(!g->nwindow && !g->bank[0].data);
+            acquire_data=NULL;
+            assert(!graph_command(NULL,&state,QG_FIXED_WINDOW,cmd,sizeof(cmd),&accepted,4) && !accepted);
+            acquire_data=weights;
+            assert(!graph_command(NULL,&state,QG_FIXED_WINDOW,cmd,sizeof(cmd),&accepted,4) && accepted);
+            assert(g->wait.kind==QG_NEED_BANK && g->wait.ticket==7 && g->bank[0].data==weights);
+            assert(graph_command(NULL,&state,QG_FIXED_WINDOW,cmd,sizeof(cmd),&accepted,4)==-1);
+            assert(!qx_dsp_graph_close(g));
+            g=calloc(1,sizeof(*g));
+        }
         acquire_data=weights;
         int rc=fixed_window(NULL,g,(qg_request){.rows=1},packet,sizeof(packet),&accepted);
         acquire_data=NULL;
