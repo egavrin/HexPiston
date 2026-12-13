@@ -49,7 +49,7 @@ static void check(unsigned op,unsigned m,unsigned cached) {
         qg_reply r;
         assert(!suspend_expert_group(&g,LAYER,&r));
         assert(r.kind==QG_NEED_EXPERTS && r.count && r.count<=QG_TOP);
-        assert(visited+r.count<=n);
+        assert(visited+r.count<=n && !r.value[QG_REPLY_READY]);
         for (unsigned i=0;i<r.count;++i) assert(r.value[i]==expected[visited++]);
         if (op==QG_SLAB_START) {
             uint32_t hints[QG_TOP];

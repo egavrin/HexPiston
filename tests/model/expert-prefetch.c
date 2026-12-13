@@ -74,7 +74,10 @@ int qx_pack_read_range(const qx_pack *pack,unsigned layer,unsigned expert,uint64
     if (layer==gate_layer) {
         ++gated;
         pthread_cond_broadcast(&changed);
-        while (!gate_open) pthread_cond_wait(&changed,&lock);
+        struct timespec deadline;
+        assert(!clock_gettime(CLOCK_REALTIME,&deadline));
+        deadline.tv_sec+=5;
+        while (!gate_open) assert(!pthread_cond_timedwait(&changed,&lock,&deadline));
     }
     pthread_mutex_unlock(&lock);
     if (overlap_demand && expert==10 && !offset) wait_for_suffix();
@@ -97,7 +100,7 @@ static void *open_gate(void *arg) {
 }
 
 /* The scripted DSP. It checks each staged record against the expert that its key names. */
-static unsigned layer,ticket,ready_calls;
+static unsigned layer,ticket,ready_calls,verify_shared;
 static uint8_t predict[QG_PREDICT_MAX];
 static unsigned predicted;
 /* The DSP computes long enough for every read ahead to finish.
@@ -140,7 +143,17 @@ int qx_hmx_command(qx_hmx *hmx,uint32_t op,const void *in,size_t ni,void *out,si
     const uint8_t *data=(const uint8_t *)in+sizeof(p);
     if (op==QG_DECODE_START) { expert_wait(out); return 0; }
     assert(p.id==ticket);
-    if (op==QG_ROUTED_READY) { ++ready_calls; *(uint32_t *)out=READY; return 0; }
+    if (op==QG_ROUTED_READY) {
+        if (verify_shared) {
+            /* The primary readers are held until the shared expert starts. */
+            pthread_mutex_lock(&lock);
+            assert(!gate_open && gate_layer==layer);
+            gate_open=1;
+            pthread_cond_broadcast(&changed);
+            pthread_mutex_unlock(&lock);
+        }
+        ++ready_calls; *(uint32_t *)out=verify_shared?1:READY; return 0;
+    }
     assert(op==QG_DECODE_RESUME && ni==sizeof(p)+MISSES*sizeof(qg_expert_ref));
     wait_reads_ahead(current);
     check_refs((const qg_expert_ref *)data);
@@ -274,6 +287,21 @@ int main(void) {
     assert(reads[layer][12]==1 && reads[layer][13]==1 && ranges==16);
     assert(qx_model_get_stats(m).compact_read_bytes==4*RECORD);
     assert(!release_pins(m));
+    close_model(m);
+    /* An available shared expert overlaps first-pair misses. A hot
+       primary must not pay for an additional round trip. */
+    m=open_model();layer=LAYERS-1;
+    gate_layer=layer;gate_open=gated=ready_calls=0;verify_shared=1;
+    set_prediction((const uint8_t[]){12,13},2);
+    expert_wait(&wait);wait.value[QG_REPLY_READY]=1;wait.value[QG_REPLY_SAME_LAYER]=1;
+    assert(!refill_layer(m,&wait,0,(qg_request){0},NULL,NULL,&bytes));
+    assert(ready_calls==1 && m->stats.routed_ready_experts==1);
+    check_refs(payload(m));assert(!release_pins(m));
+    wait_reads_ahead(m);settle_ahead(m,&wait);
+    assert(!refill_layer(m,&wait,0,(qg_request){0},NULL,NULL,&bytes));
+    assert(ready_calls==1 && m->stats.routed_ready_experts==1);
+    check_refs(payload(m));assert(!release_pins(m));
+    verify_shared=0;gate_layer=UINT32_MAX;
     close_model(m);
     /* A warm first pair can be served before the first read on this
        host. Hold all later I/O until both hot references are in flight. */

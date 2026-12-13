@@ -49,9 +49,12 @@ int qx_dsp_expert(qx_dsp_context *c,uint32_t m,uint32_t h,uint32_t z,const uint1
 
 /* Each expert output is its first weight byte times a power of two, so the sum is exact and order-sensitive in the bits. */
 static int fail_expert;
+static const uint8_t *shared_bank;
+static unsigned shared_calls;
 int qx_dsp_compact_expert(qx_dsp_context *ctx,unsigned rows,const uint16_t *input,const uint8_t *weights,
                           const uint32_t types[3],float *out) {
     (void)ctx; (void)input; (void)types;
+    if (weights==shared_bank) ++shared_calls;
     if (fail_expert) return -7;
     if (count_expert_work) {
         for (unsigned i=0;i<rows*QG_H;++i) out[i]=input[i]*(1+weights[0]%13)*0x1p-10f;
@@ -183,10 +186,25 @@ static void replay_groups(unsigned rows,unsigned extra,float expected[5][QG_H]) 
     qg_reply next,wait=g->wait;
     extended_calls=0;
     assert(!command(g,QG_REPLAY_RESUME,resume(&wait),NULL,0,&next,sizeof(next)));
+    shared_bank=weights+QG_EXPERTS;shared_calls=0;
     unsigned e=0,calls=0;
     while (next.kind==QG_NEED_EXPERTS) {
         wait=next;
         unsigned n=wait.count,hints=wait.value[QG_REPLY_PREDICT];
+        assert(wait.value[QG_REPLY_READY]==!calls);
+        if (!calls && extra && extra!=QG_PREDICT_MAX) {
+            uint32_t done=0;
+            qg_request req={.layer=EPOCH,.id=wait.ticket};
+            assert(!command(g,QG_ROUTED_READY,req,NULL,0,&done,sizeof(done)) && done==1);
+            assert(command(g,QG_ROUTED_READY,req,NULL,0,&done,sizeof(done))==-1);
+            assert(!g->poisoned && shared_calls==1);
+            for (unsigned r=0;r<rows;++r)
+                for (unsigned d=0;d<QG_H;++d) assert(g->rows[r].result[d]==0);
+        } else if (calls) {
+            /* Warm prefix with a cold gap must run shared work in its
+               existing resume. All later waits still owe the reduction. */
+            assert(shared_calls==1);
+        }
         if (!calls) {
             if (rows==2) assert(n==2 && hints==14);
             else assert(n==8 && hints==QG_PREDICT_MAX);
@@ -225,6 +243,8 @@ static void replay_groups(unsigned rows,unsigned extra,float expected[5][QG_H]) 
         if (!extra) memcpy(expected[j],g->rows[j].result,sizeof(expected[j]));
         else assert(!memcmp(expected[j],g->rows[j].result,sizeof(expected[j])));
     }
+    assert(shared_calls==1);
+    shared_bank=NULL;
     if (!extra) assert(calls==(rows==2?3:5));
     if (extra==QG_PREDICT_MAX) assert(calls==(rows==2?1:2));
     printf("replay rows=%u suffix=%u resumes=%u records=%u\n",rows,extra,calls,extended_calls);
@@ -441,6 +461,20 @@ int main(void) {
         const uint8_t *next=(const uint8_t *)(reply.value+QG_REPLY_PREDICT+1);
         for (unsigned k=0;k<2;++k) assert(reply.value[k]==key(k));
         for (unsigned k=0;k<14;++k) assert(next[k]==2+k);
+        assert(reply.value[QG_REPLY_READY]==1);
+        uint32_t done=0;
+        qg_request req={.layer=EPOCH,.id=reply.ticket+1};
+        assert(command(g,QG_ROUTED_READY,req,NULL,0,&done,sizeof(done))==-1);
+        --req.id;
+        if (op==QG_VERIFY_START) {
+            fail_expert=1;
+            assert(command(g,QG_ROUTED_READY,req,NULL,0,&done,sizeof(done))==-7);
+            fail_expert=0;
+            assert(g->poisoned && !graph_keeps_workspace(g));
+            close_graph(g);
+            continue;
+        }
+        assert(!command(g,QG_ROUTED_READY,req,NULL,0,&done,sizeof(done)) && done==1);
         assert(graph_keeps_workspace(g));
         close_graph(g);
     }
@@ -453,6 +487,8 @@ int main(void) {
     assert(!command(g,QG_REPLAY_RESUME,resume(&yielded),NULL,0,&reply,sizeof(reply)));
     assert(reply.kind==QG_NEED_EXPERTS && reply.count==1 && reply.value[0]==key(selected[MISS]));
     assert(graph_keeps_workspace(g));
+    uint32_t done=0;
+    assert(!command(g,QG_ROUTED_READY,(qg_request){.layer=EPOCH,.id=reply.ticket},NULL,0,&done,sizeof(done)) && done==1);
     assert(!command(g,QG_REPLAY_RESUME,resume(&reply),&good,sizeof(good),&reply,sizeof(reply)));
     assert(reply.kind==QG_DONE && !g->running && !g->stage_lease.held && !graph_keeps_workspace(g));
     memcpy(replay,g->rows->result,sizeof(replay));
