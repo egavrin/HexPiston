@@ -1264,15 +1264,17 @@ static void qsa_rotation_at(qsa_rotation *rotation,unsigned pos) {
     }
 }
 
-/* Only the graph thread prepares angles, before dispatching parallel
-   queries. They survive rewind because they contain no token data. */
-static inline void qsa_angles(graph *g,qsa_rotation *out,unsigned pos) {
-    if (!g->rotations || pos>=g->limit) { qsa_rotation_at(out,pos);return; }
+/* A rotation depends only on position and survives a rewind. */
+static inline void qsa_cache_angle(graph *g,unsigned pos) {
     uint32_t bit=UINT32_C(1)<<(pos%32);
     if (!(g->rotated[pos/32]&bit)) {
         qsa_rotation_at(g->rotations+pos,pos);
         g->rotated[pos/32]|=bit;
     }
+}
+static inline void qsa_angles(graph *g,qsa_rotation *out,unsigned pos) {
+    if (!g->rotations || pos>=g->limit) { qsa_rotation_at(out,pos);return; }
+    qsa_cache_angle(g,pos);
     *out=g->rotations[pos];
 }
 
@@ -1427,6 +1429,16 @@ static void qsa_reduce(qx_dsp_context *ctx,const attention_cache *c,const qsa_qu
 
 #ifdef QG_QSA_BATCH
 #include "compact_workers.h"
+/* Each worker owns whole bitmap words, including the partial words
+   at either end. All ten attention layers share these rotations. */
+static void qsa_slab_angles(void *arg,unsigned index,unsigned workers) {
+    graph *g=arg;
+    unsigned first=g->slab->base,end=first+g->slab->count;
+    for (unsigned w=first/32+index;w*32<end;w+=workers)
+        for (unsigned p=w*32;p<(w+1)*32 && p<end;++p)
+            if (p>=first) qsa_cache_angle(g,p);
+}
+
 typedef struct {
     token_row *rows;
     unsigned count,pos,stride;
@@ -1530,6 +1542,8 @@ static int qsa(qx_dsp_context *ctx,graph *g,unsigned layer,const float *w) {
     if (ctx && layer<40 && g->count && g->count<=QG_CHUNK &&
         (target || (g->running==QG_SLAB_START && g->count>=4))) {
         prefill_slab *slab=target?NULL:g->slab;
+        if (slab && layer==3 && g->pos==slab->base && g->rotations)
+            qx_workers_run(ctx,qsa_slab_angles,g);
         unsigned panels=slab && slab->phase==SLAB_PREFIX && !slab->panel ? slab->group_panels : 1;
         unsigned count=panels*g->count;
         if (panels>1 && slab->wide && slab->wide_bytes>=count*(sizeof(qx_qsa_row)+group_count)) {
