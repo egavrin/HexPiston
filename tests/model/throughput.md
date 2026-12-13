@@ -20,8 +20,11 @@ The table uses the target alone and 33 predictions. Every input ID, output ID an
 | `92efcc3` | Prepare expert row descriptors while grouping tokens | 15.949 / 15.620 | 209.42 / 213.83 |
 | `b3e8c54` | Keep scalar activation reads in cacheable memory | 15.418 / 15.077 | 216.63 / 221.53 |
 | `67ccd95` | Fetch all six GDN slices one block ahead | 14.778 / 14.560 | 226.01 / 229.40 |
+| `2144108` | Keep a lone staged expert in VTCM | 14.602 / 14.757 | 228.73 / 226.33 |
+| `8931091` | Allow a single expert to span the grouping limit | 14.174 / 14.591 | 235.64 / 228.91 |
+| `a76487a` | Prepare shared RoPE angles in parallel | 13.911 / 14.200 | 240.09 / 235.21 |
 
-At `67ccd95` the 77 and 1,224-token prompts took 2.570 and 7.288 s (29.96 and 167.94 tokens/s). The 3,340-token budget is 6.680 s. A separate diagnostic build took 14.89 s, including 13.42 s of DSP service. Experts and routing used 4.16 s, dense projections 2.97 s, Gated DeltaNet 2.36 s and sparse attention 1.63 s. Host reads overlapped the DSP for 2.55 s.
+At `a76487a` the 77 and 1,224-token prompts took 2.660 and 7.248 s (28.94 and 168.86 tokens/s). On 3,340 tokens the previous build ran at 231.42 tokens/s between the two new runs. The 500 tokens/s budget is 6.680 s. A separate trace measured 14.205 s total and 12.680 s of DSP service. Experts and routing took 3.83 s, dense projections 2.91 s, Gated DeltaNet 2.37 s and sparse attention 1.26 s. Computing the position angles took 81 ms, down from 419 ms.
 
 ### Decode on 1,224 input tokens
 
@@ -33,11 +36,11 @@ The same 129 predictions included 128 timed decode steps. All runs reproduced th
 | `b3e8c54` | None | 16.004 | 8.00 |
 | `b3e8c54` | Q4_K | 8.758 / 8.904 | 14.62 / 14.37 |
 
-DFlash2 delivered 1.80–1.83× on this input. Both candidate runs accepted 98 of 102 proposals and emitted 4.27 tokens per round. Target verification took 279–284 ms per round and drafting took 12–13 ms. At this acceptance rate 30 tokens/s would require 142 ms total per round.
+DFlash2 delivered 1.80–1.83× on this input. With the calibration switches removed, `2144108` reproduced all 129 predictions at 14.39 tokens/s. Both candidate runs accepted 98 of 102 proposals and emitted 4.27 tokens per round. Target verification took 279–284 ms per round and drafting took 12–13 ms. At this acceptance rate 30 tokens/s would require 142 ms total per round.
 
 ### Output quality
 
-The phone reference on 77 tokens diverged from master at prediction 9. The 3,340-token reference differs from `cfa49da` and starts with a benchmark heading despite a request for a summary. Preserving these IDs does not establish original-model quality. The [earlier 51 device records](https://github.com/egavrin/HexPiston/blob/81d6a78d051af994efb41e15c6cba9ada7f40e16/tests/model/results/oppo-v81.json) include Q8 and Q4_K draft comparisons.
+The two `master` rows in the CSV use `8738cd4`, the same phone, weights, cache, tokenizer and input IDs. That build took 129.728 s on 77 tokens and 1,761.111 s on 1,224. Its predictions first differ from `5594f3a` at positions 9 and 1 respectively. On 3,340 tokens the branch reference differs from `cfa49da` and starts with a benchmark heading despite a request for a summary. Agreement within the branch does not establish original-model quality. The [earlier 51 device records](https://github.com/egavrin/HexPiston/blob/81d6a78d051af994efb41e15c6cba9ada7f40e16/tests/model/results/oppo-v81.json) include Q8 and Q4_K draft comparisons.
 
 The [RadixArk model card](https://huggingface.co/RadixArk/Qwen4-35B-A3B-Dflash2/blob/162f0a55c9d0649a91eaf7d4514df15f6c5c95c8/README.md) reports 4.664 tokens per greedy step across six tasks on GB300, with eight verification positions. HexPiston uses at most six. [FastFlowLM on XDNA2](https://fastflowlm.com/docs/benchmarks/qwen4_results/) reports 2.70× on five prompts, about 1.93× across 27, and about 127 ms for its eight-position step. [TensorFold on DGX Spark](https://joshuawarren.com/blog/qwen4-35b-day0-multi-hardware-benchmarks/) reports 86.59 versus 34.03 tok/s on code. The costs of a batched target pass differ by backend and workload.
 
