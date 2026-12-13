@@ -8,6 +8,7 @@
 #include "standalone.inc"
 #include "qx_k_panel.h"
 #include "activation.h"
+#include "../../model/hyper_rows.h"
 
 static uint32_t seed=27;
 static uint8_t random_byte(void) {
@@ -196,6 +197,41 @@ static void projection(qx_dsp_context *ctx,unsigned base,unsigned m,unsigned n,u
 }
 /* Run complete experts in one pass and against ordinary 64-row batches.
    A 640 KiB grant only fits the latter. The split includes a partial panel. */
+static void check_accumulation(qx_dsp_context *ctx,unsigned m,const uint32_t types[3],
+                               const uint16_t *x,const uint8_t *weights,const float *expected) {
+    enum { H=2048, STRIDE=H+5 };
+    qx_expert_row rows[QX_PREFILL_MAX_ROWS];
+    float *actual=memalign(128,m*STRIDE*sizeof(float));
+    float *want=memalign(128,m*STRIDE*sizeof(float));
+    assert(actual && want);
+    for (unsigned i=0;i<m*STRIDE;++i) actual[i]=((int)(i%211)-97)*0x1.0p-8f;
+    memcpy(want,actual,m*STRIDE*sizeof(float));
+    for (unsigned i=0;i<m;++i) {
+        unsigned j=m-1-i;
+        rows[i]=(qx_expert_row){x+j*H,actual+j*STRIDE+1,((int)(i%7)-3)*0.17f};
+    }
+    unsigned grant=ctx->vtcm_bytes;
+    ctx->vtcm_bytes=8192;
+    assert(qx_dsp_accumulate_expert(ctx,m,rows,weights,types)==0 && !pending);
+    ctx->vtcm_bytes=grant;
+    assert(qx_dsp_accumulate_expert(ctx,6,rows,weights,types)==0 && !pending);
+    float *last=rows[m-1].result;rows[m-1].result=NULL;
+    assert(qx_dsp_accumulate_expert(ctx,m,rows,weights,types)==0 && !pending);
+    rows[m-1].result=last;
+    assert(!memcmp(want,actual,m*STRIDE*sizeof(float)));
+    for (unsigned i=0;i<m;++i) {
+        unsigned j=m-1-i;
+        hyper_inject(want+j*STRIDE+1,rows[i].scale,expected+j*H,H);
+    }
+    uint64_t callbacks=worker_cycles,start=hexagon_sim_read_pcycles();
+    assert(qx_dsp_accumulate_expert(ctx,m,rows,weights,types)==1 && !pending);
+    uint64_t elapsed=hexagon_sim_read_pcycles()-start;
+    assert(!memcmp(want,actual,m*STRIDE*sizeof(float)) && !ctx->expert_heap_peak);
+    printf("PASS direct expert type=%u m=%u workers=%u serial=%llu callbacks=%llu\n",types[0],m,worker_count,
+           (unsigned long long)elapsed,(unsigned long long)(worker_cycles-callbacks));
+    free(want);free(actual);
+}
+
 /* Independent unfused oracle. Keep the full FP32 projections and round
    SwiGLU once to FP16, even on the 7-row boundary and an odd panel tail.
    The fused path must not write past m rows or request a heap intermediate. */
@@ -221,6 +257,7 @@ static void check_middle(qx_dsp_context *ctx,unsigned m,unsigned shared,const ui
     assert(!memcmp(out,want,m*H*4) && !pending);
     for (unsigned i=0;i<128;++i) assert(((uint8_t *)(out+m*H))[i]==0x5a);
     assert(!ctx->expert_heap_peak);
+    check_accumulation(ctx,m,types,x,weights,want);
 }
 
 static void expert(qx_dsp_context *ctx,unsigned m,unsigned shared) {

@@ -150,8 +150,28 @@ static void check_slab(unsigned grant,int wide) {
         }
     }
     slab.counts[QG_EXPERTS]=M;slab.expert=ids[0];
-    for (unsigned i=0;i<N;++i)
-        assert(!slab_apply_expert(&ctx,&g,ids[i],weights[i],types,QG_SLAB_MAX,NULL));
+    /* Build a golden with materialized inputs/outputs, independently of
+       the direct slab route. Keep the 1-row integer tails at 33 and 257. */
+    uint16_t *x=memalign(128,M*QG_H*2);
+    float *out=memalign(128,M*QG_H*4);
+    assert(x && out);
+    for (unsigned j=0;j<M;++j) memcpy(x+j*QG_H,tokens[j].input,QG_H*2);
+    for (unsigned i=0;i<N;++i) {
+        unsigned offset=0;
+        while (offset<lengths[i]) {
+            unsigned n=slab_expert_width(lengths[i]-offset,ids[i],types);
+            if (!wide && n>SLAB_EXPERT_ROWS) n=SLAB_EXPERT_ROWS;
+            uint32_t tiles=0;
+            assert(!qx_dsp_slab_expert(&ctx,n,0,x+offset*QG_H,weights[i],types,out,NULL,&tiles));
+            for (unsigned j=0;j<n;++j) {
+                slab_row *r=tokens+offset+j;
+                hyper_inject(r->result,r->route[i],out+j*QG_H,QG_H);
+            }
+            offset+=n;
+        }
+    }
+    free(x);free(out);
+    if (wide) memset(slab.wide,0x6d,QX_PREFILL_MAX_ROWS*QG_H*6);
     for (unsigned j=0;j<M;++j) {
         memcpy(golden[j],tokens[j].result,sizeof(golden[j]));
         assert(isfinite(golden[j][0]) && golden[j][0]!=0);
@@ -166,6 +186,8 @@ static void check_slab(unsigned grant,int wide) {
     assert(reply.step.kind==QG_NEED_BANK && reply.step.value[0]==qg_expert_key(LAYER,QG_EXPERTS));
     assert(!batch.stage_remaining && g.resident_experts==N && slab.expert==QG_EXPERTS && !slab.expert_offset);
     for (unsigned j=0;j<M;++j) assert(!memcmp(golden[j],tokens[j].result,sizeof(golden[j])));
+    if (wide) for (unsigned j=0;j<QX_PREFILL_MAX_ROWS*QG_H*6;++j)
+        assert(((const uint8_t *)slab.wide)[j]==0x6d);
     assert(!sim_pending && ctx.vtcm_bytes==grant && !qx_dsp_release(&ctx));
     printf("slab_stream wide=%u grant=%u records=%u transfers=%u bytes=%u overlap=%u cycles=%llu\n",
            wide,grant,N,sim_transfers,(unsigned)sim_read,sim_overlap,cycles);
