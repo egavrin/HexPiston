@@ -24,6 +24,30 @@ static double error(const float *actual,const float *expected,unsigned n) {
     assert(isfinite(diff) && norm>0);
     return sqrt(diff/norm);
 }
+/* All 32 gate lanes matter. Stress softplus at either tail, slow decay,
+   abrupt resets, nonuniform time steps and a mix of large and tiny logits.
+   The scalar recurrence below remains the independent end-to-end oracle. */
+static void check_factors(void) {
+    float alpha[32],rates[32],beta[32],zs[32],decay[32];
+    double worst=0;
+    static const float edge[]={-120,-90,-60,-30,-16,-5,-1,-1e-5f,0,1e-5f,1,5,16,30,60,90,120};
+    for (unsigned j=0;j<256;++j) {
+        for (unsigned h=0;h<32;++h) {
+            rates[h]=-ldexpf(1,(int)((h+3*j)%23)-16);
+            alpha[h]=j<32?edge[(h+j)%17]:sample(26);
+            zs[h]=j<32?edge[(31-h+j)%17]:sample(18);
+        }
+        gdn_factors(rates,alpha,zs,decay,beta);
+        for (unsigned h=0;h<32;++h) {
+            assert(isfinite(decay[h]) && decay[h]>=0 && decay[h]<=1.000001f);
+            assert(isfinite(beta[h]) && beta[h]>=0 && beta[h]<=1.000001f);
+            worst=fmax(worst,fabs(decay[h]-gdn_decay(rates[h],alpha[h])));
+            worst=fmax(worst,fabs(beta[h]-qx_sigmoid(zs[h])));
+        }
+    }
+    printf("gates=8192 max_abs=%.9g\\n",worst);
+    assert(worst<2e-6);
+}
 int main(void) {
     sim_enable_hmx();
     qx_dsp_context ctx={0};
@@ -60,7 +84,27 @@ int main(void) {
         max_head=fmax(max_head,error(final_state.memory[h][0],seed_state.memory[h][0],128*128));
     printf("max_output_rel_l2=%.8g max_state_rel_l2=%.8g\n",max_row,max_head);
     assert(max_row<1e-4 && max_head<1e-4 && !pending);
+    check_factors();
+    // Continue the same nonzero state with a second, very different chunk.
+    // Alternating exact underflow and unity must not need reciprocal decays.
+    for (unsigned j=0;j<64;++j) {
+        for (unsigned i=0;i<12288;++i) serial[j].qkv[i]=sample(1.7f);
+        for (unsigned h=0;h<32;++h) {
+            serial[j].ba[h]=(h%3?sample(10):100);
+            serial[j].ba[32+h]=h%4==0?-120:h%4==1?120:sample(30);
+        }
+    }
+    memcpy(chunk,serial,sizeof(chunk));
+    gdn_update_chunk(&final_state,w,187,chunk,chunk+32,&scratch,&ctx);
+    gdn_update(&ctx,&seed_state,w,187,32,serial);
+    gdn_update(&ctx,&seed_state,w,219,32,serial+32);
+    assert(!memcmp(seed_state.conv,final_state.conv,sizeof(seed_state.conv)));
+    for (unsigned j=0;j<64;++j) max_row=fmax(max_row,error(chunk[j].core,serial[j].core,4096));
+    for (unsigned h=0;h<32;++h)
+        max_head=fmax(max_head,error(final_state.memory[h][0],seed_state.memory[h][0],128*128));
+    printf("two_chunks max_output_rel_l2=%.8g max_state_rel_l2=%.8g\\n",max_row,max_head);
+    assert(max_row<1e-4 && max_head<1e-4 && !pending);
     assert(!qx_dsp_release(&ctx));
-    puts("PASS GDN recurrent state, causal convolution and all 64 rows");
+    puts("PASS GDN recurrent state, causal convolution and all 128 rows");
     return 0;
 }
