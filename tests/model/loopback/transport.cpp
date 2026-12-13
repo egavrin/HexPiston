@@ -114,6 +114,33 @@ int qx_hmx_command(qx_hmx *s, uint32_t op, const void *in, size_t ni, void *out,
     s->stats.input_bytes += ni;
     s->stats.output_bytes += no;
     int rc = qx_dsp_graph_command(nullptr, &s->graph, op, in, ni, out, no);
+    // The target-only calibration run observes DSP demand before the host
+    // supplies hits or misses. Verify replies may omit a suffix of hits.
+    static FILE *routes = []() -> FILE * {
+        const char *path = std::getenv("QX_LOOPBACK_ROUTES");
+        if (!path) return nullptr;
+        FILE *f = std::fopen(path, "wx");
+        assert(f);
+        return f;
+    }();
+    bool prefill = op == QG_SLAB_START || op == QG_SLAB_RESUME;
+    if (routes && !rc && (prefill || op == QG_DECODE_START || op == QG_DECODE_RESUME)) {
+        assert(ni >= sizeof(qg_request) && no >= sizeof(qg_reply));
+        qg_reply reply;
+        std::memcpy(&reply, out, sizeof(reply));
+        if (reply.kind == QG_NEED_EXPERTS) {
+            assert(reply.count && reply.count <= QG_TOP);
+            unsigned layer = (reply.value[0] - QG_DENSE_KEYS) / 257;
+            assert(layer < 40);
+            std::fprintf(routes, "%c %u %u", prefill ? 'P' : 'D', static_cast<const qg_request *>(in)->start, layer);
+            for (unsigned i = 0; i < reply.count; ++i) {
+                unsigned id = reply.value[i] - qg_expert_key(layer, 0);
+                assert(id < QG_EXPERTS);
+                std::fprintf(routes, " %u", id);
+            }
+            if (std::fputc('\n', routes) == EOF) std::abort();
+        }
+    }
     if (rc) std::fprintf(stderr, "loopback command %u (%zu,%zu) failed %d\n", op, ni, no, rc);
     return rc;
 }

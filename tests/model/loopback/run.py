@@ -40,6 +40,8 @@ def run(args, binary, prompt, out, mode, golden, revision):
            "4096", "32", str(args.count), prompt.decode("utf-8")]
     settings = dict(OMP_NUM_THREADS=str(args.threads), OMP_WAIT_POLICY="ACTIVE",
                     QX_EXPERT_CACHE_MIB=str(args.cache_mib))
+    if args.target_routes:
+        settings["QX_LOOPBACK_ROUTES"] = str(out / "routes.txt")
     fixed = mode == "fixed"
     full = fixed or mode == "full"
     if mode != "target":
@@ -64,6 +66,8 @@ def run(args, binary, prompt, out, mode, golden, revision):
             if key in result:
                 record[key] = result[key]
         record["output_sha256"] = digest(out / "stdout.bin")
+        if args.target_routes:
+            record["routes_sha256"] = digest(out / "routes.txt")
         if mode != "target":
             record.update(bench.draft_stats(log, result, fixed, full))
         if golden:
@@ -82,8 +86,12 @@ def run(args, binary, prompt, out, mode, golden, revision):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    for name in ("pack", "draft", "tokenizer", "tokenizer-lib", "out"):
+    for name in ("pack", "tokenizer", "tokenizer-lib", "out"):
         parser.add_argument("--" + name, required=True, type=lambda p: Path(p).resolve())
+    mode = parser.add_mutually_exclusive_group(required=True)
+    mode.add_argument("--draft", type=lambda p: Path(p).resolve())
+    mode.add_argument("--target-routes", action="store_true",
+                      help="only run the target and record expert IDs to calibrate the cache")
     parser.add_argument("--prompt", action="append", required=True, type=Path,
                         help="UTF-8 file, repeat for additional prompts")
     parser.add_argument("--threads", type=int, default=8)
@@ -92,6 +100,8 @@ def main():
     parser.add_argument("--compare", action="store_true",
                         help="also test fixed verification and a full draft vocabulary")
     args = parser.parse_args()
+    if args.compare and args.target_routes:
+        parser.error("--compare needs --draft")
     if not 1 <= args.count <= 4095 or args.threads < 1:
         parser.error("use 1..4095 predictions and at least one thread")
     if not 720 <= args.cache_mib <= 5760 or args.cache_mib % 40:
@@ -101,9 +111,11 @@ def main():
     metadata = dict(revision=revision, driver=shlex.join(sys.argv), cwd=str(Path.cwd()),
                     platform=platform.platform(), started_utc=time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
                     input_sha256={str(p): digest(p) for p in
-                                  (args.pack, args.draft, args.tokenizer, args.tokenizer_lib)},
+                                  (args.pack, args.draft, args.tokenizer, args.tokenizer_lib) if p},
                     purpose="CPU graph correctness and logical reads only. No phone timing.",
                     expected="Every prompt ID, output ID and output byte matches target-only greedy decoding.")
+    if args.target_routes:
+        metadata["expected"] = "Target-only greedy decoding with one trace of expert requests per prompt."
     manifest = args.out / "manifest.json"
     save(manifest, metadata)
     with tempfile.TemporaryDirectory() as tmp:
@@ -118,6 +130,8 @@ def main():
             folder.mkdir()
             prompt = path.read_bytes()
             golden = run(args, binary, prompt, folder / "target", "target", None, revision)
+            if args.target_routes:
+                continue
             for mode in (("fixed", "full", "draft") if args.compare else ("draft",)):
                 run(args, binary, prompt, folder / mode, mode, golden, revision)
     metadata["passed"] = True
