@@ -18,8 +18,8 @@ static int mtp_draft_attention(qx_dsp_context *ctx,graph *g,const qg_request *p,
         if (s->marked || p->rows!=cell || cell+1>=g->pos) return -1;
         if (prepare_cache(g,40)) return -2;
         qsa_rotation rotation;
-        qsa_rotation_at(&rotation,cell);
-        qsa_write_cache(g->attn+40,g->rows,cell,w,&rotation);
+        qsa_angles(g,&rotation,cell);
+        qsa_write_cache(g,g->attn+40,g->rows,cell,w,&rotation);
     } else {
         if (p->flag || p->rows) return -1;
         int rc=qsa(ctx,g,40,w);

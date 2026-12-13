@@ -48,6 +48,7 @@ typedef struct {
 } token_row;
 
 typedef struct { float conv[4][8192], memory[32][128][128]; } delta_cache;
+typedef struct { float cosine[32], sine[32]; } qsa_rotation;
 typedef struct {
     uint16_t *kv; /* [context,2,512] */
     float *index; /* One key per four tokens, tiled by 32 groups on HVX. */
@@ -176,6 +177,8 @@ typedef struct {
     token_row *rows;
     delta_cache *delta[40];
     attention_cache attn[41];
+    qsa_rotation *rotations;
+    uint32_t rotated[QG_CONTEXT/32];
     mtp_state *mtp;
     df_session *df;
     routed_batch *batch;
@@ -223,6 +226,7 @@ static uint64_t retained(const graph *g) {
         if (g->attn[40].index) bytes+=qx_qsa_index_floats(g->limit)*4;
     }
     if (g->ple_history) bytes+=9*sizeof(*g->ple_history);
+    if (g->rotations) bytes+=(uint64_t)g->limit*sizeof(qsa_rotation);
     for (unsigned i=g->first; i<=g->last; ++i) {
         if (g->delta[i]) bytes+=sizeof(delta_cache);
         if (g->attn[i].kv) bytes+=(uint64_t)g->limit*1024*sizeof(uint16_t);
@@ -341,7 +345,7 @@ int qx_dsp_graph_close(void *state) {
 #ifdef QX_PREFILL_PROFILE
     free(g->capture);
 #endif
-    free(g->rows); free(g->ple_history); free(g); return 0;
+    free(g->rotations); free(g->rows); free(g->ple_history); free(g); return 0;
 }
 
 static int validate_record(const graph *g,qg_bank_spec s,unsigned slot,unsigned bytes,unsigned *allocation) {
@@ -469,6 +473,10 @@ static int prepare_cache(graph *g,unsigned layer) {
         return g->delta[layer] ? 0 : -2;
     }
     attention_cache *c=g->attn+layer;
+    /* QSA layers use the same position angles. The table is optional on
+       a small heap and consumes at most 1 MiB for the full context. */
+    if (layer==3 && !c->kv && !g->rotations && g->limit<=QG_CONTEXT)
+        g->rotations=malloc((size_t)g->limit*sizeof(qsa_rotation));
     if (!c->kv) c->kv=calloc((size_t)g->limit*1024,sizeof(*c->kv));
     if (!c->index) c->index=calloc(qx_qsa_index_floats(g->limit),sizeof(*c->index));
     return c->kv && c->index ? 0 : -2;
@@ -807,14 +815,24 @@ static int gdn(qx_dsp_context *ctx,graph *g,unsigned layer,const float *w) {
     return 0;
 }
 
-typedef struct { float cosine[32], sine[32]; } qsa_rotation;
-
 static void qsa_rotation_at(qsa_rotation *rotation,unsigned pos) {
     for (unsigned i=0; i<32; ++i) {
         float phase=(float)pos*powf(1.0e7f,-(float)i/32.0f);
         rotation->cosine[i]=cosf(phase);
         rotation->sine[i]=sinf(phase);
     }
+}
+
+/* Only the graph thread prepares angles, before dispatching parallel
+   queries. They survive rewind because they contain no token data. */
+static inline void qsa_angles(graph *g,qsa_rotation *out,unsigned pos) {
+    if (!g->rotations || pos>=g->limit) { qsa_rotation_at(out,pos);return; }
+    uint32_t bit=UINT32_C(1)<<(pos%32);
+    if (!(g->rotated[pos/32]&bit)) {
+        qsa_rotation_at(g->rotations+pos,pos);
+        g->rotated[pos/32]|=bit;
+    }
+    *out=g->rotations[pos];
 }
 
 static inline void rotate(float *v,const qsa_rotation *rotation) {
@@ -833,7 +851,7 @@ static inline void qsa_decode_kv(float *out,const uint16_t *in,unsigned count) {
 static inline void qsa_decode_tile(float decoded[256],const uint16_t *packed) { qsa_decode_kv(decoded,packed,256); }
 #endif
 
-static void qsa_write_cache(attention_cache *c,token_row *r,unsigned pos,
+static void qsa_write_cache(graph *g,attention_cache *c,token_row *r,unsigned pos,
                             const float *w,const qsa_rotation *rotation) {
     unsigned total=pos+1, full=total/4;
     uint16_t *kv=c->kv+pos*1024;
@@ -845,7 +863,7 @@ static void qsa_write_cache(attention_cache *c,token_row *r,unsigned pos,
     if (total%4==0) {
         float key[128];
         qsa_rotation index_rotation;
-        qsa_rotation_at(&index_rotation,pos-3);
+        qsa_angles(g,&index_rotation,pos-3);
         rms(c->tail,key,w+640,128); rotate(key,&index_rotation);
         qx_qsa_index_store(c->index,full-1,key);
         memset(c->tail,0,sizeof(c->tail));
@@ -859,7 +877,7 @@ static void qsa_index_query(token_row *r,unsigned pos,const float *w,const qsa_r
 
 static void qsa_append_row(graph *g,attention_cache *c,token_row *r,unsigned layer,
                             unsigned j,unsigned pos,const float *w,const qsa_rotation *rotation) {
-    qsa_write_cache(c,r,pos,w,rotation);
+    qsa_write_cache(g,c,r,pos,w,rotation);
     if (g->running==QG_VERIFY_START && g->mtp->prefix && j+1<g->count) {
         mtp_prefix *prefix=g->mtp->prefix;
         memcpy(prefix->qsa_tail[layer/4][j],c->tail,sizeof(c->tail));
@@ -1007,7 +1025,7 @@ static int qsa_panel(qx_dsp_context *ctx,graph *g,unsigned layer,const float *w,
         token_row *r=g->rows+i;
         unsigned pos=g->pos+i;
         qsa_rotation local,*rotation=rotations?rotations+i:&local;
-        qsa_rotation_at(rotation,pos);
+        qsa_angles(g,rotation,pos);
         qsa_append_row(g,c,r,layer,i,pos,w,rotation);
         rows[i]=(qx_qsa_row){r->qkv,r->core,keep+i*stride,pos};
         if (!rotations) {
@@ -1072,7 +1090,7 @@ static int qsa(qx_dsp_context *ctx,graph *g,unsigned layer,const float *w) {
                                             .keep=(uint8_t *)extra+score_bytes,.scores=extra};
         for (unsigned i=0;i<rows;++i) {
             qsa_query *query=queries+i;
-            qsa_rotation_at(&query->rotation,query->pos);
+            qsa_angles(g,&query->rotation,query->pos);
             qsa_append_row(g,c,query->row,layer,j+i,query->pos,w,&query->rotation);
             qsa_index_query(query->row,query->pos,w,&query->rotation);
             qsa_keep_groups(query->row->iq,c->index,(query->pos+1)/4,groups,query->keep);
