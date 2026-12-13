@@ -4,25 +4,30 @@ The goals are 30 committed decode tokens/s and 500 prompt tokens/s. **Both remai
 
 ## OPPO Find N6 measurements
 
-Each [run](results/oppo-prefill.csv) used the same CPH2765, v5 Q3_K pack, tokenizer and 2,040 MiB expert cache except for cases with `3440` in their names, which used 3,440 MiB. The first prediction counts toward prefill. Time includes host reads, DSP work and the output head. It excludes process and model startup. Each process started fresh. Android reported thermal status 0 before and after each run. File cache and temperature varied.
+Each [run](results/oppo-prefill.csv) used the same CPH2765, v5 Q3_K pack, tokenizer and 2,040 MiB expert cache unless the case name includes `3440` or `4480` for the corresponding cache size in MiB. The first prediction counts toward prefill. Time includes host reads, DSP work and the output head. It excludes process and model startup. Each process started fresh. Android reported thermal status 0 before and after each run. File cache and temperature varied.
 
 ### Long context with and without DFlash2
 
-The same OPPO ran `5792ae3` with 3,340 input tokens, 3,440 MiB of expert cache and 129 predictions. The first prediction ends prefill. Decode includes all work for the next 128 tokens. All 129 IDs and output bytes matched the target for each input.
+The phone ran each text with 3,340 input tokens and 129 predictions. Decode counts the 128 tokens after the first prediction and includes all draft, verification, rollback and I/O time. Each pair matched the target on all 129 IDs and output bytes. The table uses **4,480 MiB** for experts throughout.
 
-| Input | Mode | Prefill, tokens/s | Decode, tokens/s |
+| Input | Revision and mode | Prefill, tokens/s | Decode, tokens/s |
 |---|---|---:|---:|
-| README | DFlash2 Q4_K | 316.18 | 17.66 |
-| README | Target alone | 313.64 | 8.81 |
-| README | DFlash2 Q4_K, repeats | 305.63 / 301.63 | 17.49 / 17.26 |
-| Library log in Russian | DFlash2 Q4_K | 301.41 | 11.04 |
-| Library log in Russian | Target alone | 296.01 | 8.89 |
+| README | `5792ae3` Q4_K | 300.71 | 18.41 |
+| README | `6b0dfd4` Q4_K | 304.71 | **19.45** |
+| README | `6b0dfd4` repeat | 292.05 | 18.66 |
+| README | `6b0dfd4` target alone | 293.89 | 9.30 |
+| Library log in Russian | `5792ae3` Q4_K | 292.00 | 11.54 |
+| Library log in Russian | `6b0dfd4` Q4_K | 312.41 | **12.09** |
+| Library log in Russian | `6b0dfd4` repeat | 305.65 | 11.85 |
+| Library log in Russian | `6b0dfd4` target alone | 292.32 | 9.31 |
 
-The model continues the README instead of summarizing it. It accepts 97 of 104 proposals over 30 rounds, then takes one final unassisted step. The 17 six-position rounds emit 101 tokens out of 102 positions. Even at six tokens every round, their mean 289 ms would limit decode to 20.7 tokens/s. The library task accepts 58 of 78 proposals in 70 rounds, including 27 anchor-only rounds. At this length, changing the text changes the speedup from about 2× to 1.24× on the first runs.
+`6b0dfd4` copies each 2,048-value expert sum with 128-byte HVX loads and stores. The 17 six-position README checks averaged 241.4 ms, down from 259.3 ms. The model continues the README instead of summarizing it. Its final 122 predicted tokens repeat a passage in the input. DFlash2 accepts 97 of 104 proposals over 30 rounds, then takes one final unassisted step. The Russian task accepts 58 of 78 proposals over 70 rounds, including 27 anchor-only rounds. Mean target verification there fell from 139.3 to 132.8 ms.
 
-A separate instrumented pass on the README gave 296.95 / 17.26 tokens/s. Of 11.248 s through the first prediction, 2.952 s went to dense projections, 2.308 s to routing and experts, 1.425 s to GDN, 1.220 s to sparse attention and 2.059 s to other DSP work including the head. The remaining 1.284 s includes transport. Storage overlaps DSP work. At 500 tokens/s the entire pass must fit in 6.680 s.
+A smaller cache can hide the kernel gain behind storage waits. At 3,440 MiB the README measured 299.32 / 17.13 tokens/s on `6b0dfd4` and 316.18 / 17.66, 305.63 / 17.49 and 301.63 / 17.26 on `5792ae3`. File-cache state and temperature varied. The change only affects decode.
 
-Generate the inputs with `throughput-prompts.py`. Run `oppo-bench.py` on `p3340.txt` and `p3340-city.txt` with `--cache-mib 3440 --count 129`, using a fresh output directory for each invocation. Run the target first and pass its `result.json` as `--golden` with `--draft` for the paired comparison.
+A separate instrumented pass on the README at `5792ae3` with 3,440 MiB gave 296.95 / 17.26 tokens/s. Of 11.248 s through the first prediction, 2.952 s went to dense projections, 2.308 s to routing and experts, 1.425 s to GDN, 1.220 s to sparse attention and 2.059 s to other DSP work including the head. The remaining 1.284 s includes transport. Storage overlaps DSP work. At 500 tokens/s the entire pass must fit in 6.680 s.
+
+Generate the inputs with `throughput-prompts.py`. Run `oppo-bench.py` on `p3340.txt` and `p3340-city.txt` with `--cache-mib 4480 --count 129`, using a fresh output directory for each invocation. Run the target first and pass its `result.json` as `--golden` with `--draft` for the paired comparison.
 
 ### Current prefill
 
@@ -56,8 +61,9 @@ For an 8 MiB grant with large pages, the 8,192-to-260 projections keep all nine 
 | 2,040 MiB | `5792ae3` | 192.4 / 194.7 ms | 11.97 / 11.83 |
 | 3,440 MiB | `4d6f84f` | 175.3 ms | 13.06 |
 | 3,440 MiB | `5792ae3` | 167.9 ms | 13.56 |
+| 3,440 MiB | `6b0dfd4` | 156.0 ms | 14.56 |
 
-Each Q4_K run made the same decisions over 52 rounds and matched all 129 target IDs and output bytes. The check column averages `dflash_round verify_us` and excludes drafting and commit. The rate counts the 128 committed tokens after prefill and includes all work. At 2,040 MiB the eleven six-position checks fell from 356.9 to 338.2 / 339.9 ms. Without a draft, the two revisions ran at 8.19 and 8.52 tokens/s. Temperature and storage contention varied.
+The new 1,224-token run measured 225.04 prompt tokens/s. Each Q4_K run made the same decisions over 52 rounds and matched all 129 target IDs and output bytes. The check column averages `dflash_round verify_us` and excludes drafting and commit. The rate counts the 128 committed tokens after prefill and includes all work. At 2,040 MiB the eleven six-position checks fell from 356.9 to 338.2 / 339.9 ms. Without a draft, the two revisions ran at 8.19 and 8.52 tokens/s. Temperature and storage contention varied.
 
 The exact QSA cutoff in `4d6f84f` compares 32 scores per HVX vector and keeps the lower group ID on ties. In the v81 simulator, the 1,024-group selection took 211,383 cycles versus 358,008 previously. The 1,224-token input stays below the 512-group cutoff.
 
