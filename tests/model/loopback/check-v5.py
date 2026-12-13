@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Check two v5 loopback runs against frozen predictions from the CPU baseline."""
 import argparse
+import csv
 import hashlib
 import json
 from pathlib import Path
@@ -34,10 +35,19 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("runs", type=Path, nargs=2, help="the 16 short and three long prompt directories")
     args = parser.parse_args()
-    data = json.loads((Path(__file__).resolve().parents[1] / "results" / "loopback-v5.json").read_bytes())
-    cases = {c["case"]: c for c in data["cases"]}
-    target = {data["inputs"][key] for key in ("target-v5.qxpack", "tiktoken.model")}
-    drafts = {v for k, v in data["inputs"].items() if k.endswith(".qxdf")}
+    refs = Path(__file__).resolve().parents[1] / "results"
+    with (refs / "loopback-v5.csv").open(newline="") as stream:
+        records = list(csv.DictReader(stream))
+    cases = {row["case"]: row for row in records}
+    if len(cases) != 19 or len(records) != len(cases):
+        raise SystemExit("expected 19 unique master results")
+    for row in records:
+        row["prompt_tokens"] = int(row["prompt_tokens"])
+        row["predictions"] = int(row["predictions"])
+    files = (refs / "loopback-v5.sha256").read_text().splitlines()
+    digests = {name: sha for sha, name in map(str.split, files)}
+    target = {digests["target-v5.qxpack"], digests["tiktoken.model"]}
+    drafts = {sha for name, sha in digests.items() if name.endswith(".qxdf")}
     builds = set()
     for run in args.runs:
         manifest = json.loads((run / "manifest.json").read_bytes())
@@ -55,8 +65,8 @@ def main():
     if cases or len(builds) != 1:
         raise SystemExit(f"expected one revision and draft, got {len(builds)} combinations, missing {sorted(cases)}")
     revision, draft = builds.pop()
-    count = sum(c["predictions"] for c in data["cases"])
-    print(f"PASS {revision} draft {draft} matched {len(data['cases'])} prompts and {count} predictions per mode")
+    count = sum(c["predictions"] for c in records)
+    print(f"PASS {revision} draft {draft} matched {len(records)} prompts and {count} predictions per mode")
 
 
 if __name__ == "__main__":
