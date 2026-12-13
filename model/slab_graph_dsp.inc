@@ -157,7 +157,7 @@ static int slab_step(qx_dsp_context *ctx,graph *g,qg_slab_reply *reply) {
                 uint32_t key=qg_expert_key(s->layer,e);
                 routed_stage_record *staged=stage_expert(g,key);
                 p.src=e;
-                p.id=resident_slot(g,key,QG_BANKS);
+                if (!staged) p.id=resident_slot(g,key,QG_BANKS);
                 if (!staged && p.id==QG_BANKS) {
                     if (g->stage_lease.held) return -1;
                     if (e==QG_EXPERTS) return suspend_decode(g,QG_NEED_BANK,&key,1,&reply->step);

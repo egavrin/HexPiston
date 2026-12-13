@@ -39,6 +39,9 @@ invalid:
 static unsigned resident_slot(const graph *g,unsigned key,unsigned hint) {
     if (hint<QG_BANKS && g->bank[hint].data && g->bank[hint].spec.key==key) return hint;
     int routed=key>=QG_DENSE_KEYS && (key-QG_DENSE_KEYS)%257!=QG_EXPERTS;
+    /* Extended references and leased stages do not occupy DSP banks.
+       Skip all 512 slots until a fallback upload actually installs one. */
+    if (routed && !g->bank_bytes[1]) return QG_BANKS;
     unsigned first=routed?QG_FIXED_SLOTS:0,end=routed?QG_BANKS:QG_FIXED_SLOTS;
     for (unsigned i=first;i<end;++i) if (g->bank[i].data && g->bank[i].spec.key==key) return i;
     return QG_BANKS;
