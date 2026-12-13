@@ -54,7 +54,24 @@ The Q8 draft uses three quarters of its rank-256 transition score when it select
 
 All 1,040 output IDs and the corresponding bytes matched. The number of verification rounds fell from 410 to 403, verified rows from 1,558 to 1,520, and logical expert records from 33,911 to 33,097. These totals are workload dependent.
 
-### Prompt embedding reads
+### Expert cache calibration
+
+The v5 cache gives more space to layers where additional slots avoided the most misses in 32 calibration prompts. These prompts are separate from the 16 comparison prompts. To reproduce the two allocation tables in `model/graph_host.c`, run the target alone with 65 predictions per prompt.
+
+```bash
+python3 tests/model/loopback/cache-profile.py --prompts /tmp/qx-cal-input
+inputs=()
+for f in /tmp/qx-cal-input/*.txt; do inputs+=(--prompt "$f"); done
+python3 tests/model/loopback/run.py --target-routes --pack "$pack" \
+  --tokenizer tokenizer/assets/tiktoken.model \
+  --tokenizer-lib "${CARGO_TARGET_DIR:-tokenizer/target}/release/libqx_tokenizer.a" \
+  --cache-mib 4480 --count 65 "${inputs[@]}" --out /tmp/qx-cal
+python3 tests/model/loopback/cache-profile.py --runs /tmp/qx-cal
+```
+
+The script primes a per-layer LRU stack with prefill and counts reuse distances for 655,360 decode accesses (32 × 64 × 40 × 8). It allocates 2,880 and 4,480 MiB in increments of up to 4 MiB. At runtime the host interpolates between these tables and equal shares at 1,040 and 5,760 MiB. Smaller budgets use equal shares. Each total is exact. This method estimates reuse under LRU. The actual host can also issue read-ahead or pin several experts together.
+
+### Embedding reads
 
 The first slab can derive every bigram and trigram key from the prompt. The host deduplicates the keys, then uses idle expert readers to fetch them while the fixed weights and the first layer are being prepared. The DSP requests missing rows in its own order. An unknown key, failed read, unavailable pool or missing scratch buffer leaves ordinary demand reads available. The temporary host index and rows take at most 9.3 MiB at 4,096 tokens.
 
@@ -66,7 +83,9 @@ On `464a509`, the three `--count 33` draft runs with a 4,480 MiB cache matched a
 | 1,224 | 19,008 | 15,005 | 4,003 |
 | 3,340 | 49,952 | 37,171 | 12,781 |
 
-Run `bash tests/model/decode-pipeline.sh` to exercise the reader pool, EOS resets, failed and reordered requests, cancellation and cleanup.
+During decode, the DSP can request every missing bigram and trigram row for the entire verification block in one host round trip. The host reproduces the keys from the preceding tokens, reads each distinct row once and returns the rows in DSP order. The six-token test repeats a sequence after EOS and supplies all 96 rows from 48 reads.
+
+Run `bash tests/model/decode-pipeline.sh` to exercise all 127 cache budgets, recovery from rejected mappings, the reader pool, EOS resets, failed and reordered requests, cancellation and cleanup.
 
 ### Skipping rejected suffixes
 
@@ -90,8 +109,13 @@ Use the [pinned Hexagon tools](../../README.md#build-the-expert-target) and run 
 | `bash tests/hx/prefill-tiles.sh` | Q3_K down, depth 512, aligned | `2a57c65` 7,497 | `bc34ba6` 4,173 |
 | `bash tests/hx/prefill-projection.sh` | Routed expert, 137 rows, wide scratch | `e8e979c` 2,129,994 | `bc34ba6` 1,784,730 |
 | `bash tests/hx/prefill-projection.sh` | Shared expert, 256 rows, wide scratch | `e8e979c` 1,749,681 | `bc34ba6` 1,767,681 |
+| `QX_DENSE_INT_K=2048 bash tests/model/dense-int.sh` | Q8_0, 1 row, 64 outputs | `dd8917f` 16,416 | `20c0032` 10,821 |
+| `QX_DENSE_INT_K=2048 bash tests/model/dense-int.sh` | Q8_0, 6 rows, 64 outputs | `dd8917f` 35,955 | `20c0032` 24,816 |
+| `tests/dflash/checkpoint.sh` (see below) | Five-layer draft, 3 context tokens, 6 rows | `e576f09` 75,262,194 | `20c0032` 65,897,682 |
 
-The last two rows time the complete projection and SwiGLU sequence. The routed expert improved by 16.2%. The shared expert took 1.0% more cycles in this build. The tile test compares the expanded half-precision values with the GGUF decoders, including cancellation, signed zero, subnormals and unaligned input. The packed weights are unchanged.
+The wide-scratch tests time the complete projection and SwiGLU sequence. The routed expert improved by 16.2%. The shared expert took 1.0% more cycles in this build. The tile test compares the expanded half-precision values with the GGUF decoders, including cancellation, signed zero, subnormals and unaligned input. The packed weights are unchanged.
+
+Scheduling the eight independent Q8_0 dot products together reduced the draft region by 12.4%. Preparing its three context tokens took 5,266,581 pcycles, down from 6,425,931. The dense test covers one to six rows, three pointer alignments and a partial final block. Repeat it with `QX_DENSE_INT_K` set to 256, 512, 2,048, 6,144 and 8,192 (without commas).
 
 The `bash tests/hx/gdn-verify.sh` case starts at position 4,090 with nonzero states in all 30 recurrent layers, verifies six tokens and commits three. It compares every state element and convolution slot with a serial run. During verification the first row writes into a shadow buffer. On partial acceptance a single pass applies the saved rank-one updates in order. The test on `6561bf4` also discards the parameter banks before commit.
 

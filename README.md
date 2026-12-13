@@ -93,7 +93,9 @@ For an existing Android tokenizer archive, run `tools/build-android.sh full /abs
 
 The full build targets Android API 31 and cDSP v81. The context holds 4,096 tokens including the requested output. Prefill uses 32-row panels and tries to group each layer's experts across the whole prompt. If the larger slab allocation fails it retries with 2,048 rows. Eight reader threads service routed expert cache misses. Greedy decoding runs the target alone by default.
 
-The automatic cache budget uses `MemAvailable` less 4 GiB, rounded down in 40 MiB steps and clamped to 720–4,480 MiB. It starts at 2,040 MiB if the kernel does not report available memory. Set `QX_EXPERT_CACHE_MIB` on the phone, or pass `--cache-mib` to the benchmark driver, to request 720–5,760 MiB in steps of 40. Failed mappings retry at smaller sizes. Compare the actual `expert_cache_mib` values in the logs. Larger caches can increase memory pressure and slow startup.
+The automatic cache budget uses `MemAvailable` less 4 GiB, rounded down in 40 MiB steps and clamped to 720–4,480 MiB. It starts at 2,040 MiB if the kernel does not report available memory. Set `QX_EXPERT_CACHE_MIB` on the phone, or pass `--cache-mib` to the benchmark driver, to request 720–5,760 MiB in steps of 40. Larger caches can increase memory pressure and slow startup.
+
+The v5 runtime [divides the budget among layers](tests/model/throughput.md#expert-cache-calibration) according to measured reuse. If a mapping fails, it tries equal shares before reducing the total. Compare both `expert_cache_mib` and `split` in the logs.
 
 Use `qx-run` and `libqx_rpc_skel.so` from the **same build**. The host and DSP exchange new message types, expert hints and prefix state. The example reuses an existing v5 pack. Otherwise, place the three Q2_K shards and the MTP file in `/data/local/tmp/qwen4-hexagon-weights/`. The converter checks the pinned source hashes, writes a new pack and verifies it against a fresh conversion. You can also [build it on a host](#export-the-device-weights).
 
