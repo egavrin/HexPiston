@@ -53,14 +53,14 @@ static double relative(const float *a,const float *b,unsigned n) {
     return sqrt(error/norm);
 }
 static void copy_rows(void) {
-    static unsigned char src[49408],dst[49408],ref[49408];
-    unsigned sizes[]={0,16,124,128,132,508,512,516,1040,4096,32768,49152};
+    static unsigned char src[9*32768+256],dst[sizeof(src)],ref[sizeof(src)];
+    unsigned sizes[]={0,1,16,124,127,128,129,132,508,511,512,513,516,1040,4096,32768,49152,98304,131072,9*32768};
     for (unsigned i=0;i<sizeof(src);++i) src[i]=(i*37u+i/257u)&255u;
     for (unsigned i=0;i<sizeof(sizes)/sizeof(*sizes);++i) {
-        unsigned off=4*(i*13%32),at=4*(i*5%32);
+        unsigned off=i*13%128,at=i*5%128;
         memset(ref,0x92,sizeof(ref)); memset(dst,0x92,sizeof(dst));
         memcpy(ref+off,src+at,sizes[i]);
-        graph_copy(dst+off,src+at,sizes[i]);
+        qx_copy_bytes(dst+off,src+at,sizes[i]);
         assert(!memcmp(ref,dst,sizeof(dst)));
     }
     puts("PASS exact unaligned projection copies and untouched guards");

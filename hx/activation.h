@@ -82,6 +82,24 @@ static inline HVX_Vector qx_half_hvx(HVX_Vector low, HVX_Vector high) {
 }
 #endif
 
+/* Unaligned, non-overlapping activation and state buffers. Keep every
+   vector access within the requested span, including on short rows. */
+static inline void qx_copy_bytes(void *dest,const void *source,size_t bytes) {
+    unsigned char *dst=(unsigned char *)dest;
+    const unsigned char *src=(const unsigned char *)source;
+#if defined(__HVX__)
+    for (;bytes>=512;bytes-=512,src+=512,dst+=512) {
+        HVX_Vector a=qx_hvx_load(src),b=qx_hvx_load(src+128);
+        HVX_Vector c=qx_hvx_load(src+256),d=qx_hvx_load(src+384);
+        qx_hvx_store(dst,a); qx_hvx_store(dst+128,b);
+        qx_hvx_store(dst+256,c); qx_hvx_store(dst+384,d);
+    }
+    for (;bytes>=128;bytes-=128,src+=128,dst+=128)
+        qx_hvx_store(dst,qx_hvx_load(src));
+#endif
+    if (bytes) memcpy(dst,src,bytes);
+}
+
 /* out[i] = binary16 of x[i], for n values. */
 static inline void qx_half_rows(const float *x, unsigned n, uint16_t *out) {
     unsigned i = 0;

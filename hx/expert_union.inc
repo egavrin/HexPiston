@@ -87,13 +87,6 @@ static const qx_int_row *union_input(const qx_int_row *rows,const qx_expert_rout
     return gather;
 }
 
-/* Transfer one FP32 accumulator in 128-byte vectors. A scalar copy
-   from VTCM can cost more than projecting a short expert group. */
-static void union_copy(float *dst,const float *src) {
-    for (unsigned i=0;i<2048;i+=WIDTH)
-        qx_hvx_store(dst+i,qx_hvx_load(src+i));
-}
-
 int qx_dsp_expert_union(qx_dsp_context *ctx,const uint64_t *sources,unsigned n,unsigned bytes,
                         const qx_expert_route *routes,const void *prepared,float *const *output,unsigned *done) {
     *done=0;
@@ -147,7 +140,7 @@ int qx_dsp_expert_union(qx_dsp_context *ctx,const uint64_t *sources,unsigned n,u
         }
         if (!i) {
             for (unsigned r=0;r<QX_EXPERT_INPUTS;++r)
-                if (used&(1u<<r)) union_copy(s->sum[r],output[r]);
+                if (used&(1u<<r)) qx_copy_bytes(s->sum[r],output[r],sizeof(s->sum[r]));
         }
         unsigned bank=i&1;
         int valid=activate==n || union_activate(s->gate[bank],rows->middle[bank],routes[activate].count);
@@ -171,7 +164,7 @@ int qx_dsp_expert_union(qx_dsp_context *ctx,const uint64_t *sources,unsigned n,u
         if (!valid) return 0;
     }
     for (unsigned r=0;r<QX_EXPERT_INPUTS;++r)
-        if (used&(1u<<r)) union_copy(output[r],s->sum[r]);
+        if (used&(1u<<r)) qx_copy_bytes(output[r],s->sum[r],sizeof(s->sum[r]));
     if (ctx->stream_rows) ctx->stream_rows[2]+=(uint64_t)n*3072;
     if (ctx->counters) ctx->counters->kernel[QX_KERNEL_EXPERT].bytes+=(uint64_t)n*bytes;
     *done=n;

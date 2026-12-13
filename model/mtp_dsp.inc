@@ -93,7 +93,7 @@ static void mtp_prefix_commit(qx_dsp_context *ctx,graph *g,unsigned used) {
             for (unsigned j=used>4?used-4:0;j<used;++j) {
                 unsigned slot=(base+j)%4;
                 const float *src=j+4<s->verifying?saved->overwritten[j]:s->saved[l]->conv[slot];
-                memcpy(g->delta[l]->conv[slot],src,sizeof(g->delta[l]->conv[slot]));
+                qx_copy_bytes(g->delta[l]->conv[slot],src,sizeof(g->delta[l]->conv[slot]));
             }
         }
         g->indexed[l]=base+used;
@@ -108,7 +108,7 @@ static void mtp_prefix_commit(qx_dsp_context *ctx,graph *g,unsigned used) {
 #endif
     for (unsigned j=used;j<s->verifying;++j) {
         unsigned p=(base+j)%9;
-        memcpy(g->ple_history[p],s->ple[p],sizeof(s->ple[p]));
+        qx_copy_bytes(g->ple_history[p],s->ple[p],sizeof(s->ple[p]));
     }
     memcpy(g->previous,s->previous,sizeof(g->previous));
     for (unsigned j=0;j<used;++j) advance_previous(g->previous,g->rows[j].token);
@@ -180,10 +180,10 @@ static int mtp_command(qx_dsp_context *ctx,graph *g,unsigned op,const qg_request
                 mtp_swap_gdn(g,l);
                 /* The convolution ring is updated in place, unlike the
                    recurrent matrix which is fully produced by row zero. */
-                memcpy(g->delta[l]->conv,s->saved[l]->conv,sizeof(g->delta[l]->conv));
+                qx_copy_bytes(g->delta[l]->conv,s->saved[l]->conv,sizeof(g->delta[l]->conv));
             }
         }
-        memcpy(s->ple,g->ple_history,sizeof(s->ple));s->verifying=p->rows;return 0;
+        qx_copy_bytes(s->ple,g->ple_history,sizeof(s->ple));s->verifying=p->rows;return 0;
     }
     if (!s->verifying || g->pos!=s->mark_pos+s->verifying) return -1;
     if (s->head_rows && s->head_rows<s->verifying &&
@@ -202,7 +202,7 @@ static int mtp_command(qx_dsp_context *ctx,graph *g,unsigned op,const qg_request
             if (l%4==3) memcpy(g->attn[l].tail,s->tails[l],sizeof(s->tails[l]));
             else mtp_swap_gdn(g,l);
         }
-        memcpy(g->ple_history,s->ple,sizeof(s->ple));
+        qx_copy_bytes(g->ple_history,s->ple,sizeof(s->ple));
     } else if (op!=QG_VERIFY_COMMIT) return -1;
     mtp_release_prefix(g);
     s->verifying=s->resident_verified=0;return 0;

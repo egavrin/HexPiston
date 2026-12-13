@@ -166,7 +166,7 @@ static void slab_load_rows(prefill_slab *s,unsigned offset,unsigned count,token_
         slab_row *r=slab_at(s,offset+i);
         /* The entire hyper prefix is replaced below. */
         memset((uint8_t *)(rows+i)+sizeof(r->hyper),0,sizeof(*rows)-sizeof(r->hyper));
-        graph_copy(rows[i].hyper,r->hyper,sizeof(r->hyper)); rows[i].token=r->token;
+        qx_copy_bytes(rows[i].hyper,r->hyper,sizeof(r->hyper)); rows[i].token=r->token;
     }
 }
 typedef struct { prefill_slab *slab; unsigned offset,count; token_row *rows; } slab_io;
@@ -194,7 +194,7 @@ static void slab_save_job(void *arg,unsigned index,unsigned workers) {
     for (unsigned i=index;i<j->count;i+=workers) {
         slab_row *r=slab_at(j->slab,j->offset+i);
         const token_row *src=j->rows+i;
-        if (!j->slab->direct_rows) graph_copy(r->hyper,src->hyper,sizeof(r->hyper));
+        if (!j->slab->direct_rows) qx_copy_bytes(r->hyper,src->hyper,sizeof(r->hyper));
         qx_half_rows(src->mixed,QG_H,r->input);
         if (!j->slab->partial_rows) memset(r->result,0,sizeof(r->result));
     }
@@ -361,7 +361,7 @@ static void slab_expert_rows(void *arg,unsigned index,unsigned workers) {
     const slab_expert_io *job=arg;
     for (unsigned i=index;i<job->count;i+=workers) {
         const qx_expert_row *r=job->rows+i;
-        if (job->input) graph_copy(job->input+i*QG_H,r->input,QG_H*sizeof(uint16_t));
+        if (job->input) qx_copy_bytes(job->input+i*QG_H,r->input,QG_H*sizeof(uint16_t));
         else hyper_inject(r->result,r->scale,job->output+i*QG_H,QG_H);
     }
 }
