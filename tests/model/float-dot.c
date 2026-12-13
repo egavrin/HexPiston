@@ -13,19 +13,34 @@
 
 /* The host writes raw F32 and BF16 rows, FP16 rows and a double-precision reference from the raw values.
    The v81 simulator runs the float32 kernel on all rows at once. */
-enum { N=48, K=512, INPUTS=INT_INPUTS };
+#ifndef QX_FLOAT_K
+#define QX_FLOAT_K 512
+#endif
+enum { N=49, K=QX_FLOAT_K, INPUTS=INT_INPUTS, STRIDE=N+3 };
 
 typedef struct {
     float f32[N*K];
     uint16_t bf16[N*K];
     uint16_t input[INPUTS*K];
-    float expected[2][INPUTS*N];
+    float expected[2][INPUTS*N],ordered[2][INPUTS*N];
 } fixture;
 
 static fixture f;
 
 #if !defined(__HVX__)
 static float weights[N*K];
+
+/* Match the production 32 independent F32 accumulators, then halve the
+   distance at each step of the horizontal sum. Contracting multiply/add or
+   splitting a long dot in two would change which expert wins a close tie. */
+static void ordered_reference(const float *w,float *out) {
+    for (unsigned j=0;j<INPUTS;++j) for (unsigned r=0;r<N;++r) {
+        float lane[32]={0};
+        for (unsigned i=0;i<K;++i) lane[i%32]+=w[r*K+i]*single(f.input[j*K+i]);
+        for (unsigned d=16;d;d/=2) for (unsigned i=0;i<d;++i) lane[i]+=lane[i+d];
+        out[j*N+r]=lane[0];
+    }
+}
 
 static void generate(void) {
     uint32_t state=31;
@@ -39,11 +54,13 @@ static void generate(void) {
         f.bf16[i]=(uint16_t)(bits>>16);
     }
     int_reference(f.f32,N,K,f.input,f.expected[0]);
+    ordered_reference(f.f32,f.ordered[0]);
     for (unsigned i=0;i<N*K;++i) {
         uint32_t bits=(uint32_t)f.bf16[i]<<16;
         memcpy(weights+i,&bits,sizeof(bits));
     }
     int_reference(weights,N,K,f.input,f.expected[1]);
+    ordered_reference(weights,f.ordered[1]);
 }
 #endif
 
@@ -62,23 +79,48 @@ int main(int argc,char **argv) {
     const uint8_t *raw[2]={(const uint8_t *)f.f32,(const uint8_t *)f.bf16};
     unsigned failures=0;
     float *x=memalign(128,INPUTS*K*sizeof(float));
-    static float actual[INPUTS*N];
-    if (!x) return 1;
+    static float actual[INPUTS*STRIDE];
+    uint8_t *buf=memalign(128,sizeof(f.f32)+128);
+    if (!x || !buf) return 1;
     qx_float_rows(f.input,INPUTS*K,x);
-    for (unsigned t=0;t<2;++t) {
-        memset(actual,0,sizeof(actual));
-        float_dot_matmul(types[t],N,K,raw[t],x,INPUTS,actual,N);
-        for (unsigned n=0;n<INPUTS;++n)
-            failures+=row_failed("float_dot",types[t],n,actual+n*N,f.expected[t]+n*N,N,0.00001);
+    for (unsigned i=0;i<INPUTS*K;++i) if (x[i]!=single(f.input[i])) return 1;
+    const unsigned offsets[]={0,3,64};
+    for (unsigned t=0;t<2;++t) for (unsigned o=0;o<3;++o) {
+        uint8_t *w=buf+offsets[o];
+        memcpy(w,raw[t],t?sizeof(f.bf16):sizeof(f.f32));
+        for (unsigned m=1;m<=INPUTS;++m) {
+            for (unsigned i=0;i<INPUTS*STRIDE;++i) actual[i]=1234567.0f;
+            float_dot_matmul(types[t],N,K,w,x,m,actual,STRIDE);
+            for (unsigned j=0;j<INPUTS;++j) {
+                if (j<m && memcmp(actual+j*STRIDE,f.ordered[t]+j*N,N*sizeof(float))) {
+                    printf("ordered mismatch type=%u k=%u m=%u j=%u offset=%u\\n",types[t],K,m,j,offsets[o]);
+                    ++failures;
+                }
+                for (unsigned r=j<m?N:0;r<STRIDE;++r) failures+=actual[j*STRIDE+r]!=1234567.0f;
+                if (j<m && m==INPUTS && !o)
+                    failures+=row_failed("float_dot",types[t],j,actual+j*STRIDE,f.expected[t]+j*N,N,0.00001);
+            }
+        }
     }
+    uint16_t edge[67];
+    for (unsigned i=0;i<67;++i) edge[i]=(uint16_t)((i&1?0x8000:0)|(i%3?i:0));
+    qx_float_rows(edge,67,x);
+    for (unsigned i=0;i<67;++i) {
+        float want=single(edge[i]);
+        failures+=memcmp(x+i,&want,sizeof(want))!=0;
+    }
+    qx_float_rows(f.input,INPUTS*K,x);
     hexagon_sim_init_timer();
-    for (unsigned t=0;t<2;++t) for (unsigned m=1;m<=INPUTS;++m) {
-        hexagon_sim_clear_timer();
-        hexagon_sim_start_timer();
-        float_dot_matmul(types[t],N,K,raw[t],x,m,actual,N);
-        hexagon_sim_end_timer();
-        printf("float_path type=%u rows=%u weights=%u ",types[t],m,N*K);
-        hexagon_sim_show_timer(stdout);
+    for (unsigned t=0;t<2;++t) {
+        memcpy(buf,raw[t],t?sizeof(f.bf16):sizeof(f.f32));
+        for (unsigned m=1;m<=INPUTS;++m) {
+            hexagon_sim_clear_timer();
+            hexagon_sim_start_timer();
+            float_dot_matmul(types[t],N,K,buf,x,m,actual,N);
+            hexagon_sim_end_timer();
+            printf("float_path type=%u rows=%u k=%u weights=%u ",types[t],m,K,N*K);
+            hexagon_sim_show_timer(stdout);
+        }
     }
     printf("float_dot failures=%u\n",failures);
     return failures!=0;
