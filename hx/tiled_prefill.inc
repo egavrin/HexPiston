@@ -10,6 +10,7 @@ typedef struct {
     size_t panel_bytes;
     int mix;
     HVX_Vector *build;
+    unsigned block_bytes; /* DDR bytes per 256 depths. Staged experts use VTCM. */
 } prefill_job;
 
 /* Pad just one 34-byte Q8 block per channel. For the four injection
@@ -44,7 +45,19 @@ static void expand_prefill_bank(void *arg,unsigned index,unsigned workers) {
         unsigned block=job->mix?p/4+(p%4)*64:p;
         const uint8_t *src=job->src+block*job->panel_bytes;
         uint16_t *dst=job->dst+p*WIDTH*job->k;
-        if (p+1==job->panels && job->last_lanes<WIDTH) {
+        unsigned lanes=p+1==job->panels?job->last_lanes:WIDTH;
+        /* Fetch just this worker's depth range. BF16 spans one slice
+           of each row. Q3_K has a separate array of per-block scales. */
+        if (job->base==30) {
+            Q6_l2fetch_AP((void *)(src+first*512),
+                          Q6_P_combine_RR(2*job->k,Q6_R_combine_RlRl((end-first)*512,lanes)));
+        } else if (job->block_bytes) {
+            unsigned bytes=job->base==8?34*8*lanes:job->block_bytes;
+            unsigned header=job->base==11?64*blocks:0;
+            Q6_l2fetch_AP((void *)(src+header+first*bytes),
+                          Q6_P_combine_RR(bytes,Q6_R_combine_RlRl(bytes,end-first)));
+        }
+        if (lanes<WIDTH) {
             /* Both injection matrices end in four unpadded channels.
                Never read a plane or row beyond the mapped weights. */
             if (job->base==30) qx_prefill_bf16(src,job->last_lanes,job->k,(HVX_Vector *)dst,first,end);
@@ -395,6 +408,7 @@ static int project_tiled(qx_dsp_context *ctx,unsigned type,unsigned m,unsigned n
     QX_PROFILE_END(ctx,pack,QX_DSP_ACTIVATION_PACK);
 
     size_t panel_bytes=(size_t)WIDTH*qx_dsp_row_bytes(type,k);
+    unsigned block_bytes=stage!=PREFILL_LINEAR?0:base==11?QX_Q3_K_TILE_BYTES:panel_bytes/(k/256);
     qx_compact_workers *workers=qx_workers_for_dense(ctx);
     /* On a wide grant, both down banks (including their output tiles)
        fit in the gate banks. End gate/up in bank 1 so workers can fill
@@ -436,7 +450,7 @@ static int project_tiled(qx_dsp_context *ctx,unsigned type,unsigned m,unsigned n
             if (count>batch) count=batch;
             unsigned lanes=span(n-(first+count-1)*WIDTH);
             jobs[bank]=(prefill_job){weights+(norm?first/4:first)*panel_bytes,banks+bank*batch*stripe_words,
-                                     base,k,count,lanes,panel_bytes,norm!=NULL,first?NULL:table};
+                                     base,k,count,lanes,panel_bytes,norm!=NULL,first?NULL:table,block_bytes};
             work.expand=jobs+bank;
             /* Pack into the independent activation bank during the first
                expansion. No HMX store can run before this job joins. */
