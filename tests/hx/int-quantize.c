@@ -1,6 +1,6 @@
 /* qx_int_quantize (HVX) against qx_int_quantize_scalar, bit for bit, on random, edge and non-finite rows.
    qx_rows_same against memcmp with one changed byte at each position.
-   Also prints the simulator packets of both for k=512 and k=2048. */
+   Also prints the simulator packets of both for k=512, k=2048 and the draft FFN width. */
 #include <assert.h>
 #include <stdio.h>
 #include <string.h>
@@ -46,7 +46,7 @@ static uint16_t finite_bits(void) {
 }
 
 int main(void) {
-    static const unsigned ks[] = {32, 64, 96, 512, 992, 1024, 1056, 2048, 3072, 4096, 8192};
+    static const unsigned ks[] = {32, 64, 96, 512, 992, 1024, 1056, 2048, 3072, 4096, 8192, 6144};
     unsigned rows = 0;
     for (unsigned t = 0; t < sizeof(ks)/sizeof(ks[0]); ++t) {
         unsigned k = ks[t];
@@ -91,8 +91,14 @@ int main(void) {
             check(input, 4096, "non-finite");
         }
     }
-    for (unsigned t = 0; t < 2; ++t) {
-        unsigned k = t ? 2048 : 512;
+    // Collapse, saturation and a zero block in the draft down projection.
+    for (unsigned i=0; i<6144; ++i)
+        input[i]=i<256 ? 0 : i<512 ? 0x8000 : (i&1) ? 1 : 0x7bff;
+    check(input, 6144, "draft");
+    input[6143]=0x7c00;
+    check(input, 6144, "draft non-finite");
+    for (unsigned t = 0; t < 3; ++t) {
+        unsigned k = t==0 ? 512 : t==1 ? 2048 : 6144;
         for (unsigned i = 0; i < k; ++i) input[i] = (finite_bits() & 0x83ff) | 0x3400;
         uint64_t s0 = packets();
         qx_int_quantize_scalar(input, k, &expected);
