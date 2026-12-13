@@ -48,6 +48,10 @@ std::map<int, qx_hmx_bank *> banks;
 std::map<int, Extent> extents;
 int nextfd = 1;
 unsigned head_calls, head_windows;
+struct {
+    unsigned projections[5], pairs;
+    uint64_t bytes, paired_bytes;
+} prefill;
 struct Matrix {
     unsigned n, k, type, version;
     uint64_t generation;
@@ -76,6 +80,7 @@ void *allocate(size_t len) {
 } // namespace
 int qx_hmx_open(qx_hmx **s) {
     head_calls = head_windows = 0;
+    prefill = {};
     std::fputs("Linux CPU loopback. No FastRPC, HVX or HMX. Do not use timings for throughput.\n", stderr);
     *s = new qx_hmx;
     return 0;
@@ -99,6 +104,9 @@ int qx_hmx_close(qx_hmx **s) {
     if (rc) return rc;
     assert(banks.empty() && extents.empty());
     std::fprintf(stderr, "loopback_q5 windows=%u dispatches=%u\n", head_windows, head_calls);
+    std::fprintf(stderr, "loopback_dense widths64_128_192_256=%u,%u,%u,%u bytes=%llu paired_calls=%u paired_bytes=%llu\n",
+                 prefill.projections[1], prefill.projections[2], prefill.projections[3], prefill.projections[4],
+                 (unsigned long long)prefill.bytes, prefill.pairs, (unsigned long long)prefill.paired_bytes);
     delete *s;
     *s = nullptr;
     return 0;
@@ -231,7 +239,7 @@ unsigned qx_dsp_workspace_bytes(const qx_dsp_context *) {
     return 0;
 }
 int qx_dsp_dense64_workspace(qx_dsp_context *, unsigned, int *enabled) {
-    *enabled = 0;
+    *enabled = 1;
     return 0;
 }
 int qx_dsp_prepare_dense_panel(qx_dsp_context *, unsigned m, unsigned k, const uint16_t *a,
@@ -386,6 +394,19 @@ int gemm(unsigned t, unsigned v, unsigned m, unsigned n, unsigned k, const uint1
     return 0;
 }
 } // namespace
+int qx_dsp_tiled_prefill(qx_dsp_context *, unsigned type, unsigned m, unsigned n, unsigned k,
+                         const uint16_t *input, const uint8_t *raw, float *out) {
+    assert(m >= 64 && m <= 256 && m % 64 == 0);
+    unsigned bytes = n * qx_dsp_row_bytes(type, k);
+    ++prefill.projections[m / 64];
+    prefill.bytes += bytes;
+    prefill.pairs += m / 64;
+    prefill.paired_bytes += uint64_t(m / 64) * bytes;
+    // Dense Q8 has a partial final panel for the 260-row injection.
+    int rc = type == QX_TYPE_Q8_0_TILED ? gemm(8, QX_DENSE_V1, m, n, k, input, raw, out)
+                                        : gemm(type, 0, m, n, k, input, raw, out);
+    return rc ? rc : 1;
+}
 int qx_dsp_compact_matmul(qx_dsp_context *, unsigned t, unsigned m, unsigned n, unsigned k, const uint16_t *in,
                           const void *src, float *out) {
     return gemm(t, 0, m, n, k, in, src, out);

@@ -11,7 +11,7 @@ binary=$(realpath -m "$2")
 cd "$(dirname "$0")/../../.."
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
-flags=(-O3 -Iinclude -Ihx -Imodel -Iweights -march=native -ffp-contract=off -pthread)
+flags=(-O3 -DQG_SLAB_GROUPS=1 -Iinclude -Ihx -Imodel -Iweights -march=native -ffp-contract=off -pthread)
 git rev-parse HEAD
 sha256sum "$tokenizer"
 set -x

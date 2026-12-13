@@ -70,28 +70,30 @@ static void exercise(unsigned q4) {
     assert(g->df && g->df->state.q4==q4 && g->mtp && !g->attn[40].kv && !g->mtp->anchor_pages);
     g->epoch=37; g->pos=30;g->active=1;g->count=QG_CHUNK;
     g->slab=calloc(1,sizeof(*g->slab));assert(g->slab);
-    g->slab->pair_rows=calloc(QG_CHUNK,sizeof(token_row));assert(g->slab->pair_rows);
-    g->slab->pair=SLAB_PAIR_PREFIX;g->running=QG_SLAB_START;
+    g->slab->extra_rows=calloc(7*QG_CHUNK,sizeof(token_row));assert(g->slab->extra_rows);
+    g->slab->group_panels=8;
+    g->slab->phase=SLAB_PREFIX;g->running=QG_SLAB_START;
     memset(g->rows,0,QG_CHUNK*sizeof(token_row));
     for (unsigned t=0;t<5;++t) {
-        for (unsigned j=0;j<QG_CHUNK;++j) {
-            g->rows[j].norm[0]=8*(1+t*64+j);
-            g->slab->pair_rows[j].norm[0]=8*(33+t*64+j);
+        for (unsigned i=0;i<8;++i) {
+            token_row *rows=i?g->slab->extra_rows+(i-1)*QG_CHUNK:g->rows;
+            for (unsigned j=0;j<QG_CHUNK;++j)
+                rows[j].norm[0]=8*(1+t*256+i*QG_CHUNK+j);
+            qg_request p={.flag=t+1,.layer=20+4*t};
+            g->slab->panel=i;
+            assert(!slab_instruction(NULL,g,QG_HC_MIX,&p,rows));
         }
-        qg_request p={.flag=t+1,.layer=20+4*t};
-        assert(!slab_instruction(NULL,g,QG_HC_MIX,&p,g->rows));
-        assert(!slab_instruction(NULL,g,QG_HC_MIX,&p,g->slab->pair_rows));
-        for (unsigned j=0;j<64;++j) {
+        for (unsigned j=0;j<256;++j) {
             unsigned pos=30+j;
-            assert(g->df->tap[t][pos/32][pos%32*QG_H]==qx_half_bits(1+t*64+j));
+            assert(g->df->tap[t][pos/32][pos%32*QG_H]==qx_half_bits(1+t*256+j));
         }
     }
-    g->active=g->running=0;free_slab(g->slab);g->slab=NULL;g->pos=94;
-    qg_request p={.layer=g->epoch,.rows=94};
+    g->active=g->running=0;free_slab(g->slab);g->slab=NULL;g->pos=286;
+    qg_request p={.layer=g->epoch,.rows=286};
     /* No tap at positions 0..29. */
     assert(request(&state,QG_DF_PROJECT,p,NULL,0)==-1);
     assert(!g->df->state.projected);
-    g->df->state.projected=30;p.start=30;p.rows=64;
+    g->df->state.projected=30;p.start=30;p.rows=256;
     /* First matrix backend rejects. Never move past the unprojected page. */
     assert(request(&state,QG_DF_PROJECT,p,NULL,0)==-7);
     assert(g->df->state.projected==30);
