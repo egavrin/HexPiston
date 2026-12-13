@@ -203,30 +203,35 @@ static void slab_save_job(void *arg,unsigned index,unsigned workers) {
 /* The down projection already rounds to FP16. Visit the nine rows
    in expert order, then apply the FP32 sum to all four residuals. */
 static void inject_partials(slab_row *r,const uint16_t *values) {
-    const HVX_Vector *in=(const HVX_Vector *)values;
-    HVX_Vector *out=(HVX_Vector *)r->hyper;
+    /* Only the sum uses ID order. Keep the router's score order intact. */
+    unsigned order[QG_TOP];
+    for (unsigned i=0;i<QG_TOP;++i) {
+        unsigned j=i;
+        while (j && r->expert[order[j-1]]>r->expert[i]) { order[j]=order[j-1]; --j; }
+        order[j]=i;
+    }
+    const HVX_Vector *in[QG_TOP+1];
     HVX_Vector scales[QG_TOP+1],gates[4];
-    for (unsigned i=0;i<QG_TOP;++i) scales[i]=qx_hvx_float(r->route[i]);
-    scales[QG_TOP]=qx_hvx_float(r->shared);
+    for (unsigned i=0;i<=QG_TOP;++i) {
+        unsigned k=i==QG_TOP?QG_TOP:order[i];
+        in[i]=(const HVX_Vector *)(values+k*QG_H);
+        scales[i]=qx_hvx_float(k==QG_TOP?r->shared:r->route[k]);
+    }
     for (unsigned i=0;i<4;++i) gates[i]=qx_hvx_float(r->inject[i]);
-    for (unsigned c=0;c<QG_H/64;c+=4) {
-        HVX_Vector lo[4],hi[4];
-        for (unsigned j=0;j<4;++j) lo[j]=hi[j]=Q6_V_vzero();
+    HVX_Vector *out=(HVX_Vector *)r->hyper;
+    for (unsigned c=0;c<QG_H/64;++c) {
+        HVX_Vector lo=Q6_V_vzero(),hi=lo;
+        #pragma unroll
         for (unsigned k=0;k<=QG_TOP;++k) {
-            HVX_Vector w=scales[k];
-            for (unsigned j=0;j<4;++j) {
-                HVX_VectorPair x=Q6_Wsf_vcvt_Vhf(in[QG_H/64*k+c+j]);
-                lo[j]=Q6_Vsf_vadd_VsfVsf(lo[j],Q6_Vsf_vmpy_VsfVsf(w,Q6_V_lo_W(x)));
-                hi[j]=Q6_Vsf_vadd_VsfVsf(hi[j],Q6_Vsf_vmpy_VsfVsf(w,Q6_V_hi_W(x)));
-            }
+            HVX_VectorPair x=Q6_Wsf_vcvt_Vhf(in[k][c]);
+            lo=Q6_Vsf_vadd_VsfVsf(lo,Q6_Vsf_vmpy_VsfVsf(scales[k],Q6_V_lo_W(x)));
+            hi=Q6_Vsf_vadd_VsfVsf(hi,Q6_Vsf_vmpy_VsfVsf(scales[k],Q6_V_hi_W(x)));
         }
-        for (unsigned j=0;j<4;++j) {
-            HVX_VectorPair v=Q6_W_vshuff_VVR(hi[j],lo[j],-4);
-            for (unsigned i=0;i<4;++i) {
-                unsigned t=QG_H/32*i+2*(c+j);
-                out[t]=Q6_Vsf_vadd_VsfVsf(out[t],Q6_Vsf_vmpy_VsfVsf(gates[i],Q6_V_lo_W(v)));
-                out[t+1]=Q6_Vsf_vadd_VsfVsf(out[t+1],Q6_Vsf_vmpy_VsfVsf(gates[i],Q6_V_hi_W(v)));
-            }
+        HVX_VectorPair v=Q6_W_vshuff_VVR(hi,lo,-4);
+        for (unsigned i=0;i<4;++i) {
+            unsigned t=QG_H/32*i+2*c;
+            out[t]=Q6_Vsf_vadd_VsfVsf(out[t],Q6_Vsf_vmpy_VsfVsf(gates[i],Q6_V_lo_W(v)));
+            out[t+1]=Q6_Vsf_vadd_VsfVsf(out[t+1],Q6_Vsf_vmpy_VsfVsf(gates[i],Q6_V_hi_W(v)));
         }
     }
 }
@@ -307,16 +312,6 @@ static int slab_groups(prefill_slab *s,void *output) {
         }
         slab_row *r=slab_at(s,row);
         uint16_t *out=slab_partials(s,row);
-        /* The router gives score order. The original FP32 scatter
-           visits routed IDs in ascending order and the shared row last. */
-        if (out) for (unsigned k=1;k<QG_TOP;++k) {
-            unsigned id=r->expert[k],j=k;
-            float scale=r->route[k];
-            while (j && r->expert[j-1]>id) {
-                r->expert[j]=r->expert[j-1];r->route[j]=r->route[j-1];--j;
-            }
-            r->expert[j]=id;r->route[j]=scale;
-        }
         /* Capture each row while its metadata is hot. The consumer now
            walks consecutive descriptors for both routed and shared work. */
         for (unsigned k=0;k<QG_TOP;++k) {

@@ -90,8 +90,9 @@ int qx_dsp_hyper_down(qx_dsp_context *ctx,unsigned type,unsigned m,const qx_hype
    Normalized inputs, outputs and weights must be disjoint. */
 int qx_dsp_tiled_mix(qx_dsp_context *ctx,unsigned type,unsigned m,const float *const *down,
                      const uint8_t *weights,const float *const *norm,float *const *mixed);
-/* One to QX_GRAPH_MAX_ROWS disjoint 2048-element accumulators. A return
-   of zero leaves all results untouched for a smaller batch or fallback. */
+/* Supply disjoint 2048-element accumulators. If every partial is
+   128-byte aligned and non-null, store the unscaled HMX output there
+   instead. A zero return leaves all destinations untouched for retry. */
 typedef struct {
     const uint16_t *input;
     float *result;
