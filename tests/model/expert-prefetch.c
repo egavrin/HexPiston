@@ -37,6 +37,32 @@ static pthread_cond_t changed=PTHREAD_COND_INITIALIZER;
 /* reads counts the first range of each expert read, ranges counts all ranges. A miss reads four ranges. */
 static unsigned reads[LAYERS][256],ranges,gate_layer=UINT32_MAX,gated;
 static int gate_open,fail_layer=-1;
+static qx_model *current;
+static int hold_suffix,overlap_demand,fail_first;
+static void release_suffix(void) {
+    pthread_mutex_lock(&lock);
+    hold_suffix=0;
+    pthread_cond_broadcast(&changed);
+    pthread_mutex_unlock(&lock);
+}
+/* Make one range of the primary wait the straggler. Both following
+   records must finish on idle readers before this range can finish. */
+static void wait_for_suffix(void) {
+    routed_pool *pool=current->readers;
+    struct timespec limit;
+    assert(!clock_gettime(CLOCK_REALTIME,&limit));
+    limit.tv_sec+=5;
+    pthread_mutex_lock(&pool->lock);
+    for (;;) {
+        unsigned done=0;
+        for (unsigned i=0;i<AHEAD_LIMIT;++i) done+=pool->ahead[i].state==AHEAD_DONE;
+        if (done==2) break;
+        assert(!pthread_cond_timedwait(&pool->changed,&pool->lock,&limit) &&
+               "idle readers never completed the exact suffix during demand");
+    }
+    assert(pool->pending);
+    pthread_mutex_unlock(&pool->lock);
+}
 int qx_pack_read_range(const qx_pack *pack,unsigned layer,unsigned expert,uint64_t offset,void *out,size_t bytes) {
     (void)pack;
     assert(layer<LAYERS && expert<256 && offset%ROUTED_SLOT_ALIGN==0 && offset+bytes<=RECORD);
@@ -44,14 +70,17 @@ int qx_pack_read_range(const qx_pack *pack,unsigned layer,unsigned expert,uint64
     pthread_mutex_lock(&lock);
     if (!offset) ++reads[layer][expert];
     ++ranges;
+    while (hold_suffix && expert>=12) pthread_cond_wait(&changed,&lock);
     if (layer==gate_layer) {
         ++gated;
         pthread_cond_broadcast(&changed);
         while (!gate_open) pthread_cond_wait(&changed,&lock);
     }
     pthread_mutex_unlock(&lock);
+    if (overlap_demand && expert==10 && !offset) wait_for_suffix();
     memset(out,expert,bytes);
     /* One failed range is enough to fail the record. */
+    if (fail_first && expert==12 && !offset) return -5;
     return (int)layer==fail_layer && expert>=12 && offset==ROUTED_SLOT_ALIGN?-5:0;
 }
 static void *open_gate(void *arg) {
@@ -88,7 +117,6 @@ static void wait_reads_ahead(qx_model *m) {
             pthread_cond_wait(&pool->changed,&pool->lock);
     pthread_mutex_unlock(&pool->lock);
 }
-static qx_model *current;
 static void expert_wait(qg_reply *r) {
     *r=(qg_reply){.kind=QG_NEED_EXPERTS,.ticket=++ticket,.count=MISSES,.pc=layer};
     for (unsigned i=0;i<MISSES;++i) r->value[i]=qg_expert_key(layer,10+i);
@@ -230,13 +258,16 @@ int main(void) {
     qg_reply wait;
     expert_wait(&wait);wait.value[QG_REPLY_READY]=0;wait.value[QG_REPLY_SAME_LAYER]=1;
     unsigned bytes=0;
+    hold_suffix=1;
     assert(!refill_layer(m,&wait,0,(qg_request){0},NULL,NULL,&bytes));
     assert(bytes==MISSES*sizeof(qg_expert_ref) && m->pin_count==MISSES);
+    release_suffix();
     queue_ahead(m,&wait);wait_reads_ahead(m);
     check_refs(payload(m));
     assert(!release_pins(m));
     assert(reads[layer][12]==1 && reads[layer][13]==1);
     for (unsigned k=0;k<MISSES;++k) wait.value[k]=qg_expert_key(layer,12+k);
+    wait.value[QG_REPLY_PREDICT]=0;
     settle_ahead(m,&wait);
     assert(!refill_layer(m,&wait,0,(qg_request){0},NULL,NULL,&bytes));
     assert(m->stats.prefetch_used==MISSES && !m->stats.prefetch_wasted);
@@ -258,8 +289,10 @@ int main(void) {
         routed_slot *s=routed_cache_slot(&m->cache,layer,suffix[i],RECORD,&hit);
         assert(s && !hit);s->valid=1;memset(routed_cache_data(s),suffix[i],RECORD);
     }
+    hold_suffix=1;
     assert(!refill_layer(m,&wait,0,(qg_request){0},NULL,NULL,&bytes));
     assert(bytes==5*sizeof(qg_expert_ref) && m->pin_count==5);
+    release_suffix();
     queue_ahead(m,&wait);wait_reads_ahead(m);
     assert(m->stats.prefetch_reads==2 && reads[layer][15]==1 && reads[layer][21]==1);
     for (unsigned i=0;i<5;++i) {
@@ -284,6 +317,41 @@ int main(void) {
     assert(bytes==14*sizeof(qg_expert_ref) && m->pin_count==14 && ranges==16);
     assert(!release_pins(m));
     close_model(m);
+    /* On a cold layer a slow demand range need not stall the following
+       reads. Fold completed records into the very first resume. If the
+       first suffix read failed, keep the later hit behind the gap. */
+    for (int failed=0;failed<2;++failed) {
+        m=open_model();layer=LAYERS-1;
+        set_prediction((const uint8_t[]){12,13},2);
+        expert_wait(&wait);wait.value[QG_REPLY_READY]=0;wait.value[QG_REPLY_SAME_LAYER]=1;
+        overlap_demand=1;fail_first=failed;
+        assert(!refill_layer(m,&wait,0,(qg_request){0},NULL,NULL,&bytes));
+        overlap_demand=fail_first=0;
+        unsigned count=failed?2:4;
+        assert(bytes==count*sizeof(qg_expert_ref) && m->pin_count==count);
+        assert(m->stats.prefetch_reads==2 && ranges==16);
+        assert(m->stats.prefetch_used==(failed?0:2));
+        for (unsigned i=0;i<count;++i) {
+            const qg_expert_ref *r=(const qg_expert_ref *)payload(m)+i;
+            assert(r->spec.key==qg_expert_key(layer,10+i) && m->pins[i].slot->pins==1);
+            for (unsigned b=0;b<RECORD;++b) assert(m->cache.arena[layer][r->offset+b]==10+i);
+        }
+        assert(!release_pins(m));
+        if (failed) {
+            assert(!routed_cache_find(&m->cache,layer,12));
+            wait.value[0]=qg_expert_key(layer,12);wait.count=1;
+            wait.value[QG_REPLY_PREDICT]=1;
+            *(uint8_t *)(wait.value+QG_REPLY_PREDICT+1)=13;
+            settle_ahead(m,&wait);
+            assert(!refill_layer(m,&wait,0,(qg_request){0},NULL,NULL,&bytes));
+            assert(bytes==2*sizeof(qg_expert_ref) && m->pin_count==2);
+            assert(m->stats.prefetch_used==1 && reads[layer][12]==2 && reads[layer][13]==1);
+            assert(!release_pins(m));
+        }
+        assert(m->cache.read_bytes==4*RECORD);
+        close_model(m);
+    }
+    puts("PASS idle readers finish two cold suffix records during demand, failed gap retries once");
     puts("PASS contiguous hot suffix, cold gap, late hits, all-hot and 14 pins");
     puts("PASS exact same-layer prefetch preserves pins and reads each record once");
     puts("PASS prefetch reads ahead, joins running reads, drops queued reads, and a wrong or failed guess is harmless");
