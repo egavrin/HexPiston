@@ -975,6 +975,8 @@ static int wait_record(qx_dsp_context *ctx,qx_dma *dma) {
     return rc;
 }
 
+#include "expert_union.inc"
+
 /* One descriptor serves the group. While the workers read one record
    the owner thread has already submitted the next into the other slot.
    Keep both slots out of all scratch and panel DMA allocations, including

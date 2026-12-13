@@ -87,6 +87,16 @@ extern "C" {
 typedef int (*qx_record_consumer)(void *owner,unsigned index,const uint8_t *data);
 int qx_dsp_record_stream(qx_dsp_context *ctx,const uint64_t *sources,unsigned n,unsigned bytes,
                          qx_record_consumer consume,void *owner,int *handled);
+/* Strictly increasing token indices and their matching router weights.
+   A successful call can consume a prefix. Resume at the first unused ID. */
+enum { QX_EXPERT_INPUTS=6 };
+typedef struct {
+    unsigned count;
+    uint8_t pick[QX_EXPERT_INPUTS];
+    float scale[QX_EXPERT_INPUTS];
+} qx_expert_route;
+int qx_dsp_expert_union(qx_dsp_context *ctx,const uint64_t *sources,unsigned n,unsigned bytes,
+                        const qx_expert_route *routes,const void *prepared,float *const *output,unsigned *done);
 /* Each decoder requires 32 lanes and a 128-byte aligned VTCM destination. */
 void qx_dsp_q8_narrow_tile(const uint8_t *block,uint16_t *out);
 void qx_dsp_dense_iq4_block(const uint8_t *block,uint16_t *out);

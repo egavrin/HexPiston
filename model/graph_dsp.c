@@ -1554,6 +1554,16 @@ static const qx_int_row *prepared_gate(qx_dsp_context *ctx,routed_batch *b,unsig
 }
 #endif
 
+static uint16_t *prepare_expert_inputs(graph *g) {
+    routed_batch *b=g->batch;
+    uint16_t *rows=g->count==1?b->input:b->converted;
+    if (!b->prepared) {
+        for (unsigned j=0;j<g->count;++j) qx_half_rows(g->rows[j].mixed,QG_H,rows+j*QG_H);
+        b->prepared=1;
+    }
+    return rows;
+}
+
 /* With a nonzero source, the record is extended: length bytes at that DSP address, and w is unused. */
 static int expert(qx_dsp_context *ctx,graph *g,unsigned id,const uint8_t *w,const uint32_t *types,
                   uint64_t source,uint32_t length) {
@@ -1570,12 +1580,8 @@ static int expert(qx_dsp_context *ctx,graph *g,unsigned id,const uint8_t *w,cons
         (g->running==QG_DECODE_START || g->running==QG_VERIFY_START || g->running==QG_REPLAY_START);
     uint16_t *a;float *y;
     if (resident) {
-        uint16_t *rows=g->count==1?b->input:b->converted;
+        uint16_t *rows=prepare_expert_inputs(g);
         y=g->count==1?b->single:b->output;
-        if (!b->prepared) {
-            for (unsigned j=0;j<g->count;++j) qx_half_rows(g->rows[j].mixed,QG_H,rows+j*QG_H);
-            b->prepared=1;
-        }
         /* The picks are strictly increasing. Single-row and contiguous
            runs (including the shared expert) need no gather or copy. */
         if (picked[m-1]-picked[0]+1==m) a=rows+picked[0]*QG_H;

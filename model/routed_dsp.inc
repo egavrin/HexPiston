@@ -323,6 +323,47 @@ static int consume_record(void *owner,unsigned i,const uint8_t *data) {
     ++g->resident_experts;
     return 0;
 }
+/* Build the ordered expert-to-token map once. Reuse all prepared gate
+   inputs, including ones shared by nonadjacent subsets of the batch. */
+static int run_expert_union(staged_run *run,const uint64_t *sources,unsigned n,int *handled) {
+    graph *g=run->g;
+    qx_dsp_context *ctx=run->ctx;
+    if (!g->count || g->count>QG_MTP_RESIDENT_ROWS || !g->batch->gate_rows ||
+        (g->running!=QG_DECODE_START && g->running!=QG_VERIFY_START && g->running!=QG_REPLAY_START)) return 0;
+    _Static_assert(QG_MTP_RESIDENT_ROWS<=QX_EXPERT_INPUTS,"expert union input width");
+    unsigned index[QG_MTP_RESIDENT_ROWS];
+    float *output[QG_MTP_RESIDENT_ROWS];
+    for (unsigned j=0;j<g->count;++j) { index[j]=j;output[j]=g->rows[j].result; }
+    qx_expert_route routes[QG_RESUME_REFS];
+    for (unsigned i=0;i<n;++i) {
+        qx_expert_route *r=routes+i;
+        r->count=0;
+        for (unsigned j=0;j<g->count;++j) {
+            const token_row *row=g->rows+j;
+            for (unsigned k=0;k<QG_TOP;++k) if (row->experts[k]==run->id[i]) {
+                r->pick[r->count]=j;
+                r->scale[r->count++]=row->route[k];
+                break;
+            }
+        }
+        if (!r->count) return 0;
+    }
+    uint64_t start=qx_dsp_ticks();
+    prepare_expert_inputs(g);
+    const qx_int_row *rows=prepared_gate(ctx,g->batch,g->count,index,g->count);
+    unsigned done=0;
+    int rc=qx_dsp_expert_union(ctx,sources,n,run->record[0]->length,routes,rows,output,&done);
+    qx_dsp_count_total(ctx,QX_KERNEL_EXPERT,start);
+    if (rc || done) *handled=1;
+    if (rc) return rc;
+    for (unsigned i=0;i<done;++i) {
+        if ((rc=stage_consumed(ctx,g,run->record[i]))) return rc;
+        g->expert_cursor=run->id[i];
+        ++g->resident_experts;
+    }
+    if (done && qx_dsp_workspace_bytes(ctx)>g->peak_vtcm) g->peak_vtcm=qx_dsp_workspace_bytes(ctx);
+    return 0;
+}
 /* A group can arrive in router order, including records after an expert
    already held in a bank. Only take the next uninterrupted run in the
    plan's numerical order. Never skip a READY merge or a resident entry. */
@@ -340,6 +381,10 @@ static int stream_stage(qx_dsp_context *ctx,graph *g,routed_stage_record *first,
             r->spec.type[0]!=QX_TYPE_Q2_K_TILED || r->spec.type[1]!=QX_TYPE_Q2_K_TILED ||
             r->spec.type[2]!=QX_TYPE_Q3_K_TILED) break;
         run.record[n]=r;run.id[n]=(uint8_t)e;sources[n++]=r->source;
+    }
+    if (!s && n>=4) {
+        int rc=run_expert_union(&run,sources,n,handled);
+        if (rc || *handled) return rc;
     }
     return qx_dsp_record_stream(ctx,sources,n,first->length,consume_record,&run,handled);
 }
