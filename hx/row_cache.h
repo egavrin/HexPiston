@@ -17,6 +17,7 @@ typedef struct {
 } qx_row_entry;
 typedef struct {
     qx_row_entry entry[QX_ROW_CACHE_ENTRIES];
+    struct expert_activations *expert;
     uint64_t clock, hits, misses;
 } qx_row_cache;
 
@@ -48,6 +49,8 @@ static inline void qx_row_entry_clear(qx_row_entry *e) {
 
 static inline void qx_row_cache_free(qx_row_cache *cache) {
     for (unsigned i = 0; i < QX_ROW_CACHE_ENTRIES; ++i) qx_row_entry_clear(cache->entry + i);
+    free(cache->expert);
+    cache->expert = NULL;
     cache->clock = cache->hits = cache->misses = 0;
 }
 

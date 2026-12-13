@@ -8,8 +8,7 @@ enum {
 _Static_assert(QX_EXPERT_INPUTS==QX_INT_MAX_ROWS,"expert route capacity");
 
 typedef struct {
-    qx_int_row gather[QX_EXPERT_INPUTS];
-    qx_int_row middle[2][QX_EXPERT_INPUTS];
+    expert_activations fallback;
     float gate[2][QX_EXPERT_INPUTS*1024];
     float sum[QX_EXPERT_INPUTS][2048];
 } union_scratch;
@@ -53,12 +52,12 @@ static void union_matrices(void *arg,unsigned index,unsigned workers) {
 
 /* Middle rows use the parity opposite to both worker projections.
    The gate of the previous step is complete before the owner reads it. */
-static int union_activate(union_scratch *s,unsigned bank,unsigned count) {
+static int union_activate(const float *pairs,qx_int_row *rows,unsigned count) {
     uint16_t middle[512] __attribute__((aligned(128)));
     for (unsigned r=0;r<count;++r) {
-        const float *gate=s->gate[bank]+r*1024;
+        const float *gate=pairs+r*1024;
         qx_swiglu_half(gate,gate+512,512,middle);
-        if (qx_int_quantize(middle,512,s->middle[bank]+r)) return 0;
+        if (qx_int_quantize(middle,512,rows+r)) return 0;
     }
     return 1;
 }
@@ -87,6 +86,8 @@ int qx_dsp_expert_union(qx_dsp_context *ctx,const uint64_t *sources,unsigned n,u
     unsigned slots=grant>=reserved+UNION_SLOTS*UNION_BYTES?UNION_SLOTS:3;
     unsigned off=(grant-slots*UNION_BYTES)&~127u;
     union_scratch *s=(union_scratch *)(ctx->vtcm+3*TILE);
+    expert_activations *rows=expert_rows(ctx);
+    if (!rows) rows=&s->fallback;
     uint8_t *ring=ctx->vtcm+off;
     qx_compact_workers *workers=qx_workers_for_dense(ctx);
     ctx->expert_heap_peak=0;
@@ -115,13 +116,13 @@ int qx_dsp_expert_union(qx_dsp_context *ctx,const uint64_t *sources,unsigned n,u
         expert_union_job j={.sum=s->sum,.kernel=int_panels_matmul};
         if (gate<n) {
             j.gate=ring+(i%UNION_SLOTS)*bytes;
-            j.input=union_input(prepared,routes+gate,s->gather);
+            j.input=union_input(prepared,routes+gate,rows->gather);
             j.count=routes[gate].count;
             j.pair=s->gate[i&1];
         }
         if (down<n) {
             j.down=ring+((i-2)%UNION_SLOTS)*bytes+UNION_GATE_BYTES;
-            j.middle=s->middle[i&1];
+            j.middle=rows->middle[i&1];
             j.route=routes+down;
         }
         uint64_t start=qx_dsp_ticks();
@@ -130,7 +131,8 @@ int qx_dsp_expert_union(qx_dsp_context *ctx,const uint64_t *sources,unsigned n,u
             if (workers) qx_workers_start_job(workers,union_matrices,&j);
             else qx_workers_run(ctx,union_matrices,&j);
         }
-        int valid=activate==n || union_activate(s,(i-1)&1,routes[activate].count);
+        unsigned bank=(i-1)&1;
+        int valid=activate==n || union_activate(s->gate[bank],rows->middle[bank],routes[activate].count);
         if (project && workers) qx_workers_join_job(workers);
         down=activate;activate=gate;gate=next;
         if (ctx->counters) {

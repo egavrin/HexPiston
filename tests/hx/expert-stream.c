@@ -73,11 +73,13 @@ static void check(unsigned m,unsigned grant,unsigned gap) {
     }
     assert(!qx_dsp_release(&ctx));
     setup(m,gap);
+    qx_row_cache cache={0};
     /* The pointer path above exercises an unavailable cache. Poison
        both the optional rows and non-contiguous gather scratch here. */
     memset(gate,0x9a,sizeof(gate));
     batch.gate_rows=gate;
     ctx=(qx_dsp_context){.expert_dma=&bulk,.stream_dma=stream,.stream_rows=counts};
+    if (grant==VTCM_BYTES) ctx.row_cache=&cache;
     available=grant;
     int enabled=0;
     assert(!qx_dsp_gdn_workspace(&ctx,&enabled) && enabled && ctx.vtcm_bytes==grant);
@@ -106,6 +108,9 @@ static void check(unsigned m,unsigned grant,unsigned gap) {
     if (grant>=(4u<<20) && n==3) assert(sim_worker_runs<=5+(m>1));
     if (grant>=4u<<20) assert(sim_transfers==n && sim_overlap>=n-1);
     else assert(sim_transfers>n && !sim_overlap);
+    if (ctx.row_cache) assert(cache.expert && !((uintptr_t)cache.expert&127));
+    qx_row_cache_free(&cache);
+    assert(!cache.expert);
     assert(!qx_dsp_release(&ctx));
 }
 /* A union larger than the VTCM ring. Three experts share some
@@ -142,6 +147,8 @@ static void check_union(unsigned grant,unsigned records,unsigned fail_after,int 
     int enabled=0;
     assert(!qx_dsp_gdn_workspace(&ctx,&enabled) && enabled && ctx.vtcm_bytes==grant);
     sim_transfers=sim_read=sim_overlap=sim_worker_runs=0;
+    qx_row_cache cache={0};
+    if (grant==VTCM_BYTES) ctx.row_cache=&cache;
     sim_async_jobs=0;
     sim_poison_dma=grant==(4u<<20);
     sim_fail_after=fail_after;sim_start_fail=fail_after && !timeout;sim_wait_fail=timeout;
@@ -177,6 +184,9 @@ static void check_union(unsigned grant,unsigned records,unsigned fail_after,int 
                M,records,sim_worker_runs,sim_overlap,grant);
     }
     sim_poison_dma=0;
+    if (ctx.row_cache) assert(cache.expert);
+    qx_row_cache_free(&cache);
+    assert(!cache.expert);
     assert(!pending && ctx.vtcm_bytes==grant && !ctx.expert_gate_rows);
     assert(ctx.expert_dma==&bulk && ctx.stream_dma==stream);
     assert(!qx_dsp_release(&ctx));

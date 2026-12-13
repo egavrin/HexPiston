@@ -873,6 +873,20 @@ int qx_dsp_matmul(qx_dsp_context *ctx,uint32_t m,uint32_t n,uint32_t k,const uin
     return 0;
 }
 
+/* The integer dots load scalar activation words repeatedly. Keep these
+   in cacheable memory, leaving the vector weight reads in VTCM. Single
+   experts and the verification pipeline never run at the same time. */
+typedef struct expert_activations {
+    qx_int_row gather[QX_EXPERT_INPUTS];
+    qx_int_row middle[2][QX_EXPERT_INPUTS];
+} expert_activations;
+static expert_activations *expert_rows(qx_dsp_context *ctx) {
+    qx_row_cache *cache=ctx->row_cache;
+    if (!cache) return NULL;
+    if (!cache->expert) cache->expert=memalign(128,sizeof(*cache->expert));
+    return cache->expert;
+}
+
 static int expert_impl(qx_dsp_context *ctx, uint32_t m, uint32_t h, uint32_t f,
                   const uint16_t *x, const uint16_t *gate, const uint16_t *up,
                   const uint16_t *down, float *y,const uint32_t *types) {
@@ -898,13 +912,12 @@ static int expert_impl(qx_dsp_context *ctx, uint32_t m, uint32_t h, uint32_t f,
         if (panel_bytes+scratch_bytes<=ctx->vtcm_bytes) {
             scratch=ctx->vtcm+panel_bytes;
             unsigned offset=(panel_bytes+scratch_bytes+TILE-1)&~(TILE-1);
-            /* Integer workers stream weights above HMX_WORKSPACE. The
-               hidden activation is unique to this expert, so use the free
-               VTCM after its gate/up scratch instead of caching that row. */
+            /* An uncached session can still use the gap below the weight ring. */
             unsigned below=ctx->vtcm_bytes<HMX_WORKSPACE?ctx->vtcm_bytes:HMX_WORKSPACE;
-            if (tiled_int && offset+m*sizeof(qx_int_row)<=below)
-                down_rows=ctx->vtcm+offset;
-            else if (offset+2*QX_WORKER_PANEL*h*sizeof(uint16_t)<=ctx->vtcm_bytes)
+            if (tiled_int && offset+m*sizeof(qx_int_row)<=below) {
+                expert_activations *rows=expert_rows(ctx);
+                down_rows=rows?(void *)rows->middle[0]:ctx->vtcm+offset;
+            } else if (offset+2*QX_WORKER_PANEL*h*sizeof(uint16_t)<=ctx->vtcm_bytes)
                 ctx->expert_banks=(uint16_t *)(ctx->vtcm+offset);
         }
     }
