@@ -350,6 +350,11 @@ static void check_reduction(int interrupt) {
             r->shared=0.41f;
         }
         assert(!slab_groups(s,NULL));
+        /* Profiling captures the router's score order after grouping. */
+        for (unsigned i=0;i<M;++i) for (unsigned k=0;k<QG_TOP;++k) {
+            assert(slab_at(s,i)->expert[k]==(i*5+k*3)%11);
+            assert(slab_at(s,i)->route[k]==0.019f*(k+1));
+        }
         while (s->expert<=QG_EXPERTS) {
             unsigned e=s->expert;
             int split=interrupt && e==5,tail=split && s->expert_offset;
