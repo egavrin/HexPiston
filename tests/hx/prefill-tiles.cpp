@@ -35,9 +35,15 @@ static void golden(unsigned type,unsigned k) {
             uint16_t d=qz_f2h((r%3?-1.0f:1.0f)*(1+r+3*b)*0.00013f);
             if (r==0) d=b%2?1:0;
             if (r==3) d=0x8001;
+            // Multiplying the integer codes first must preserve signed
+            // zero and the normal/subnormal boundary. Give affine types
+            // equal or neighboring scales to test near cancellation.
+            static constexpr uint16_t edge[]={0x8000,0x03ff,0x0400,0x5355,0x3555,0xa7ff,0x7bff};
+            if (type!=8 && r>=4 && r<=10) d=edge[r-4];
             memcpy(p+offset,&d,2);
             if (type==10 || type==12) {
                 uint16_t dm=qz_f2h((b%2?-1.0f:1.0f)*(r+b)*0.00038f);
+                if (r>=5 && r<=10) dm=d-(b%2);
                 memcpy(p+offset+2,&dm,2);
             }
         }
