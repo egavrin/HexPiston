@@ -57,7 +57,43 @@ int qx_hmx_command(qx_hmx *hmx,uint32_t op,const void *in,size_t ni,void *out,si
     return rpc_status;
 }
 
+// Two slots force a distinction between chronological and frequency rank.
+// Verify pins and generation survive, misses cannot create phantom hits,
+// and ordinary decode immediately restores the usual recency policy.
+static void keep_hot(void) {
+    routed_cache c={.budget=40*16384,.batch=13};
+    c.arena[4]=aligned_alloc(4096,16384);
+    assert(c.arena[4]);
+    uint64_t floor=c.batch;
+    unsigned extent=11*11;
+    c.batch+=extent;
+    int hit;
+    routed_slot *hot=routed_cache_slot(&c,4,2,128,&hit);
+    assert(hot && !hit);
+    routed_slot *cold=routed_cache_slot(&c,4,3,128,&hit);
+    assert(cold && !hit);
+    hot->valid=cold->valid=1;
+    hot->pins=1;
+    uint32_t generation=hot->generation;
+    qg_slab_reply r={.step={.kind=QG_NEED_EXPERTS,.count=3,
+                            .value={qg_expert_key(4,2),qg_expert_key(4,3),qg_expert_key(4,77)}},
+                      .layer=4,.priority={111,21,12}};
+    slab_rank_slots(&c,&r,floor,extent);
+    assert(hot->batch==floor+111 && cold->batch==floor+21);
+    assert(!routed_cache_unpin(hot,generation) && !hot->pins && !routed_cache_find(&c,4,77));
+    r.priority[0]=UINT32_MAX;r.priority[1]=0;
+    slab_rank_slots(&c,&r,floor,extent);
+    assert(hot->batch==floor+111 && cold->batch==floor+21);
+    ++c.batch;
+    assert(routed_cache_slot(&c,4,45,128,&hit)==cold && !hit);
+    cold->valid=1;
+    ++c.batch;
+    assert(routed_cache_slot(&c,4,45,128,&hit)==cold && hit);
+    assert(routed_cache_slot(&c,4,8,128,&hit)==hot && !hit);
+    free(c.arena[4]);
+}
 int main(void) {
+    keep_hot();
     uint8_t packet[sizeof(qg_request)];
     qx_model *m=calloc(1,sizeof(*m));
     assert(m);

@@ -337,6 +337,7 @@ static void check_next_group_and_order(void) {
         s->counts[routed[k]]=1;
     }
     assert(slab_groups(s,NULL)==0 && s->expert==3);
+    assert(slab_rank(s,3)==3 && slab_rank(s,30)==3);
     const uint8_t weights[]={1,2,3};
     unsigned slot=QG_FIXED_SLOTS;
     g->bank[slot]=(compact_bank){.spec={.key=qg_expert_key(0,7)},.data=malloc(1),.bytes=1};
@@ -423,6 +424,12 @@ static void check_full_slab(void) {
     assert(!slab_groups(s,NULL));
     assert(s->counts[QG_EXPERTS]==QG_CONTEXT && s->counts[0]==QG_CONTEXT);
     assert(s->members[QG_CONTEXT*QG_TOP-1]==QG_CONTEXT*QG_TOP-1);
+    // Packing the rank must preserve frequency, even at the largest slab
+    // and last expert selection. The latest matching row breaks ties.
+    assert(slab_rank(s,7)==(QG_CONTEXT+1u)*(QG_CONTEXT+1u)-1u);
+    s->counts[7]--;
+    assert(slab_rank(s,7)==(QG_CONTEXT-1u)*(QG_CONTEXT+1u)+QG_CONTEXT-1u);
+    assert(slab_rank(s,7)<slab_rank(s,6));
     assert(!qx_dsp_graph_close(g));
     puts("PASS full context, final route and allocation retry boundary");
 }
