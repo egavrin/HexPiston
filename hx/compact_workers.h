@@ -44,9 +44,11 @@ int qx_dsp_int_rows(qx_dsp_context *,unsigned type,unsigned n,unsigned k,const u
 int qx_dsp_int_tiles(qx_dsp_context *,unsigned type,unsigned n,unsigned k,const uint8_t *tiles,size_t row_bytes,
                      const void *rows,unsigned m,float *y);
 /* Project m FP16 rows (1 to QX_INT_MAX_ROWS) on the integer or float HVX path. Returns nonzero when it wrote y or set *rc.
-   Returns zero for a type without that path, a non-finite row, or a failed allocation. */
+   Returns zero for a type without that path, a non-finite row, or a failed allocation.
+   For a tiled matrix, temporary may supply m aligned qx_int_row slots for
+   a one-use input. NULL uses the session's prepared-row cache. */
 int qx_dsp_int_matmul(qx_dsp_context *,unsigned type,unsigned m,unsigned n,unsigned k,const uint16_t *input,
-                      const uint8_t *raw,unsigned stride,float *y,int *rc);
+                      const uint8_t *raw,unsigned stride,float *y,int *rc,void *temporary);
 #ifdef __cplusplus
 }
 #endif

@@ -824,14 +824,15 @@ static int expert_impl(qx_dsp_context *ctx, uint32_t m, uint32_t h, uint32_t f,
         (uint64_t)m*f > QX_HMX_SLOT_BYTES/bytes_per_value) return AEE_EBADPARM;
     size_t count=(size_t)m*f;
     size_t scratch_bytes=count*bytes_per_value;
-    void *scratch=NULL,*heap=NULL;
+    void *scratch=NULL,*heap=NULL,*down_rows=NULL;
     int rc=0;
     int compact_shape=types && h==2048 && f==512 && m<=WIDTH;
     /* Gate and up of this shape no longer use the FP16 pair path: qx_dsp_compact_panel_matmul takes
        one to three IQ2_XXS or IQ2_S rows on the integer path. The VTCM banks still serve the down projection. */
     int pair_shape=compact_shape && (m==1 || m==3) && types[0]==16 && types[1]==16 && types[2]==21;
+    int tiled_int=compact_shape && m<=QX_INT_MAX_ROWS && qx_k_tile_base(types[0]) && qx_k_tile_base(types[2]);
     int use_pipeline=ctx->expert_pipeline_mode==QX_EXPERT_FORCE ||
-                     (ctx->expert_pipeline_mode==QX_EXPERT_AUTO && (m==1 || pair_shape));
+                     (ctx->expert_pipeline_mode==QX_EXPERT_AUTO && (m==1 || pair_shape || tiled_int));
     if (use_pipeline && compact_shape) {
         unsigned panel_bytes=(3+h/WIDTH)*TILE;
         rc=acquire(ctx,h/WIDTH,HMX_WORKSPACE);
@@ -839,7 +840,13 @@ static int expert_impl(qx_dsp_context *ctx, uint32_t m, uint32_t h, uint32_t f,
         if (panel_bytes+scratch_bytes<=ctx->vtcm_bytes) {
             scratch=ctx->vtcm+panel_bytes;
             unsigned offset=(panel_bytes+scratch_bytes+TILE-1)&~(TILE-1);
-            if (offset+2*QX_WORKER_PANEL*h*sizeof(uint16_t)<=ctx->vtcm_bytes)
+            /* Integer workers stream weights above HMX_WORKSPACE. The
+               hidden activation is unique to this expert, so use the free
+               VTCM after its gate/up scratch instead of caching that row. */
+            unsigned below=ctx->vtcm_bytes<HMX_WORKSPACE?ctx->vtcm_bytes:HMX_WORKSPACE;
+            if (tiled_int && offset+m*sizeof(qx_int_row)<=below)
+                down_rows=ctx->vtcm+offset;
+            else if (offset+2*QX_WORKER_PANEL*h*sizeof(uint16_t)<=ctx->vtcm_bytes)
                 ctx->expert_banks=(uint16_t *)(ctx->vtcm+offset);
         }
     }
@@ -857,7 +864,7 @@ static int expert_impl(qx_dsp_context *ctx, uint32_t m, uint32_t h, uint32_t f,
     int fused=0;
     ctx->stream_expert=1;
     if (!rc && types && types[0]==types[1] && stride && (const uint8_t *)up==(const uint8_t *)gate+(size_t)f*stride)
-        fused=qx_dsp_int_matmul(ctx,types[0],m,2*f,h,x,(const uint8_t *)gate,stride,g,&rc);
+        fused=qx_dsp_int_matmul(ctx,types[0],m,2*f,h,x,(const uint8_t *)gate,stride,g,&rc,NULL);
     /* Only the integer path reads tiled weights. The caller converts them back to GGUF rows for the other paths. */
     int tiled=types && qx_k_tile_base(types[0]);
     if (!rc && !fused && tiled) rc=QX_TILE_FALLBACK;
@@ -878,7 +885,7 @@ static int expert_impl(qx_dsp_context *ctx, uint32_t m, uint32_t h, uint32_t f,
             qx_swiglu_half(gate_row,fused ? gate_row+f : u+(size_t)r*f,f,middle+(size_t)r*f);
         }
         if (tiled) {
-            if (!qx_dsp_int_matmul(ctx,types[2],m,h,f,middle,(const uint8_t *)down,qx_dsp_row_bytes(types[2],f),y,&rc))
+            if (!qx_dsp_int_matmul(ctx,types[2],m,h,f,middle,(const uint8_t *)down,qx_dsp_row_bytes(types[2],f),y,&rc,down_rows))
                 rc=QX_TILE_FALLBACK;
         } else rc=types ? qx_dsp_compact_matmul(ctx,types[2],m,h,f,middle,down,y) : qx_dsp_matmul(ctx,m,h,f,middle,down,y);
     }
