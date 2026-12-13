@@ -170,6 +170,9 @@ int main(void) {
     assert(m->stats.prefetch_wasted==LAYERS-1 && !m->stats.prefetch_joined);
     for (unsigned l=0;l<LAYERS;++l) assert(reads[l][10]==1 && reads[l][11]==1 && reads[l][12]==(l>0));
     assert(ranges==4*(MISSES+(LAYERS-1)*3));
+    /* Count every fetched record, including unused predictions. */
+    uint64_t source=(uint64_t)RECORD*(MISSES+(LAYERS-1)*3);
+    assert(m->cache.read_bytes==source && qx_model_get_stats(m).compact_read_bytes==source);
     /* The next token hits the cache everywhere and reads nothing. Cached predictions are not read again. */
     uint64_t misses=m->cache.misses,prefetched=m->stats.prefetch_reads;
     token(m);
@@ -186,6 +189,7 @@ int main(void) {
     assert(m->cache.misses==LAYERS*MISSES && !m->stats.prefetch_used);
     assert(ready_calls==LAYERS);
     assert(m->stats.prefetch_reads==(LAYERS-1)*3 && m->stats.prefetch_wasted==(LAYERS-1)*3);
+    assert(qx_model_get_stats(m).compact_read_bytes==(uint64_t)RECORD*(LAYERS*MISSES+(LAYERS-1)*3));
     close_model(m);
 
     /* A failed prefetch read leaves no record, and its slot is free again. Good reads of the same layer stay. */
@@ -236,6 +240,7 @@ int main(void) {
     assert(!refill_layer(m,&wait,0,(qg_request){0},NULL,NULL,&bytes));
     assert(m->stats.prefetch_used==MISSES && !m->stats.prefetch_wasted);
     assert(reads[layer][12]==1 && reads[layer][13]==1 && ranges==16);
+    assert(qx_model_get_stats(m).compact_read_bytes==4*RECORD);
     assert(!release_pins(m));
     close_model(m);
     puts("PASS exact same-layer prefetch preserves pins and reads each record once");
