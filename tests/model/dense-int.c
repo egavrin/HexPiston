@@ -153,7 +153,32 @@ int main(int argc,char **argv) {
                 for (unsigned j=0;j<m;++j) same&=!memcmp(part+j*n_out,six+j*n_out,N*sizeof(float));
             }
         }
-        printf("dense_int type=%u rows_1_to_6_aligned_and_skewed_equal_six=%u hash=%08x\n",types[t],same,hash);
+        printf("dense_int type=%u rows_1_to_6_aligned_and_skewed_equal_six=%u hash=%08x\n",types[t],same,(unsigned)hash);
+        failures+=!same;
+    }
+    /* Compact Q8 also permits a final block of fewer than eight groups.
+       Keep the activations unchanged. A missing group must contribute
+       exactly as much as a zero weight group and the next panel must
+       start at the shorter pitch. Poison any unintended trailing loads. */
+    if (K==512) {
+        static uint8_t short_panel[Q8_BYTES],padded[Q8_BYTES];
+        static float reference[INPUTS*N];
+        unsigned same=1;
+        for (unsigned group=1;group<K/32;++group) {
+            unsigned depth=group*32;
+            memset(short_panel,0xff,sizeof(short_panel));
+            memset(padded,0,sizeof(padded));
+            for (unsigned i=0;i<N/32;++i) {
+                memcpy(short_panel+i*depth*34,f.q8+i*K*34,depth*34);
+                memcpy(padded+i*K*34,f.q8+i*K*34,depth*34);
+            }
+            dense_int_matmul(8,N,K,padded,rows,INPUTS,reference,N);
+            for (unsigned m=1;m<=INPUTS;++m) {
+                dense_int_matmul(8,N,depth,short_panel,rows,m,actual,N);
+                same&=!memcmp(actual,reference,m*N*sizeof(float));
+            }
+        }
+        printf("dense_int q8 partial_groups_equal_zero_padding=%u\n",same);
         failures+=!same;
     }
     /* Counts cover one weight pass for m rows. */
