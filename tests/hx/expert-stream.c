@@ -227,7 +227,7 @@ static void check_pages(void) {
     free_slab(g.slab);g.slab=NULL;
     puts("PASS full and short slab pages with vector-aligned activations and accumulators");
 }
-static void check_slab(unsigned grant,int wide,unsigned m) {
+static void check_slab(unsigned grant,int wide,unsigned m,unsigned records) {
     enum { MAX_ROWS=515 };
     const unsigned lengths[N]={33,71,137,m};
     static prefill_slab slab;
@@ -236,6 +236,7 @@ static void check_slab(unsigned grant,int wide,unsigned m) {
     available=grant;
     qx_dsp_context ctx={0};
     setup(1,0);
+    batch.stage_remaining=records;
     g.running=QG_SLAB_START;
     g.slab=&slab;
     memset(&slab,0,sizeof(slab));
@@ -248,21 +249,21 @@ static void check_slab(unsigned grant,int wide,unsigned m) {
             tokens[j].input[k]=qx_half_bits(((int)((j*31+k)*451%317)-158)*0.002f);
     }
     unsigned at=0;
-    for (unsigned i=0;i<N;++i) {
+    for (unsigned i=N-records;i<N;++i) {
         slab.starts[ids[i]]=at;slab.counts[ids[i]]=lengths[i];
         for (unsigned j=0;j<lengths[i];++j) {
             tokens[j].route[i]=0.11f*(i+1);
             slab.members[at++]=(qx_expert_row){tokens[j].input,tokens[j].result,tokens[j].route[i]};
         }
     }
-    slab.counts[QG_EXPERTS]=m;slab.expert=ids[0];
+    slab.counts[QG_EXPERTS]=m;slab.expert=ids[N-records];
     /* Build a golden with materialized inputs/outputs, independently of
        the direct route. Preserve the integer tails at 33, 257 and 515. */
     uint16_t *x=memalign(128,m*QG_H*2);
     float *out=memalign(128,m*QG_H*4);
     assert(x && out);
     for (unsigned j=0;j<m;++j) memcpy(x+j*QG_H,tokens[j].input,QG_H*2);
-    for (unsigned i=0;i<N;++i) {
+    for (unsigned i=N-records;i<N;++i) {
         unsigned offset=0;
         while (offset<lengths[i]) {
             unsigned n=slab_expert_width(lengths[i]-offset,ids[i],types);
@@ -283,7 +284,7 @@ static void check_slab(unsigned grant,int wide,unsigned m) {
         assert(isfinite(golden[j][0]) && golden[j][0]!=0);
         memset(tokens[j].result,0,sizeof(tokens[j].result));
     }
-    slab.expert=ids[0];slab.expert_offset=0;
+    slab.expert=ids[N-records];slab.expert_offset=0;
     ctx.expert_dma=&bulk;ctx.stream_dma=stream;
     qg_slab_reply reply={0};
     HVX_Vector *top=(HVX_Vector *)(vtcm+grant-QX_GATE_TABLE_BYTES);
@@ -294,7 +295,7 @@ static void check_slab(unsigned grant,int wide,unsigned m) {
     assert(!slab_step(&ctx,&g,&reply));
     uint64_t cycles=hexagon_sim_read_pcycles()-start;
     assert(reply.step.kind==QG_NEED_BANK && reply.step.value[0]==qg_expert_key(LAYER,QG_EXPERTS));
-    assert(!batch.stage_remaining && g.resident_experts==N && slab.expert==QG_EXPERTS && !slab.expert_offset);
+    assert(!batch.stage_remaining && g.resident_experts==records && slab.expert==QG_EXPERTS && !slab.expert_offset);
     for (unsigned j=0;j<m;++j) assert(!memcmp(golden[j],tokens[j].result,sizeof(golden[j])));
     if (wide) for (unsigned j=0;j<QX_PREFILL_MAX_ROWS*QG_H*6;++j)
         assert(((const uint8_t *)slab.wide)[j]==0x6d);
@@ -308,10 +309,10 @@ static void check_slab(unsigned grant,int wide,unsigned m) {
     } else assert(!ctx.vtcm_page);
     assert(!qx_dsp_release(&ctx));
     printf("slab_stream wide=%u grant=%u records=%u transfers=%u bytes=%u overlap=%u cycles=%llu rows=%u\n",
-           wide,grant,N,sim_transfers,(unsigned)sim_read,sim_overlap,cycles,m);
+           wide,grant,records,sim_transfers,(unsigned)sim_read,sim_overlap,cycles,m);
     printf("slab workers total=%llu longest=%llu\n",(unsigned long long)(worker_cycles-callbacks),
            (unsigned long long)(async_longest-longest));
-    assert(sim_read==N*BYTES && sim_transfers==N && sim_overlap>=N-1);
+    assert(sim_read==records*BYTES && sim_transfers==records && sim_overlap>=records-1);
     free(slab.wide);
 }
 int main(void) {
@@ -327,6 +328,8 @@ int main(void) {
         }
     }
     sim_expert=weights[0];sim_bytes=sizeof(weights);
+    /* The last staged record alone serves 256 HMX rows and an integer tail. */
+    check_slab(VTCM_BYTES,1,257,1);
     check(1,VTCM_BYTES,0);
     check(6,4u<<20,0);
     worker_count=8;
@@ -367,13 +370,13 @@ int main(void) {
     check(1,4u<<20,2);
     worker_count=4;
     failures();
-    check_slab(VTCM_BYTES,1,257);
-    check_slab(4u<<20,0,257);
+    check_slab(VTCM_BYTES,1,257,N);
+    check_slab(4u<<20,0,257,N);
     /* Same FP32 result when the staged DMA slots leave insufficient
        space for a single sixteen-panel expert and force a smaller retry. */
     worker_count=8;
-    check_slab(VTCM_BYTES,1,515);
-    check_slab(4u<<20,1,515);
+    check_slab(VTCM_BYTES,1,515,N);
+    check_slab(4u<<20,1,515,N);
     puts("PASS record overlap, mixed routing, ordered accumulation, small grant, gap and failure ownership");
     return 0;
 }
