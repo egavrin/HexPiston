@@ -471,6 +471,7 @@ static void check_dense_head(void) {
         if (t) assert(rc==-1 && !g->bank[0].data);
         else assert(!rc && accepted==1 && g->bank[0].data==weights &&
                     g->bank[0].dense_version==QX_DENSE_V1 && !g->bank[0].head.version);
+        assert(!qx_dsp_graph_close(g));
     }
 }
 
