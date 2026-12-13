@@ -158,7 +158,7 @@ typedef struct {
 /* In an expert wait only, this otherwise unused word permits FD references
    immediately after the zero generation in a slab resume. No bit means use
    the original publication protocol. */
-enum { QG_SLAB_CAN_REF=15 };
+enum { QG_SLAB_CAN_REF=15, QG_SLAB_AHEAD=2*QG_TOP };
 /* QG_SLAB_OPEN returns the allocated bytes. A zero on success requests a
    retry with QG_SLAB_FALLBACK rows and leaves the graph untouched.
    Start supplies the plan epoch, slab base, extent, and a head flag.

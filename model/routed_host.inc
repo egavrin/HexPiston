@@ -97,6 +97,7 @@ typedef struct {
     unsigned layer,expert,bytes,state,issued,left;
     int rc;
 } routed_ahead;
+typedef struct { double seconds; uint64_t bytes,ranges; } ahead_stats;
 struct routed_pool {
     pthread_mutex_t lock;
     pthread_cond_t changed;
@@ -108,6 +109,9 @@ struct routed_pool {
     qx_model *model;
     struct slab_ple_batch *ple;
     routed_ahead ahead[AHEAD_LIMIT];
+    unsigned active;
+    double active_since;
+    ahead_stats activity;
     uint8_t *bounce[ROUTED_READERS];
     size_t bounce_bytes[ROUTED_READERS];
 };
@@ -115,11 +119,13 @@ static routed_pool *open_routed_pool(qx_model *m);
 #include "ple_host.inc"
 /* The next range of a read ahead, oldest entry first. */
 static routed_ahead *next_ahead(routed_pool *pool) {
+    routed_ahead *oldest=NULL;
     for (unsigned i=0;i<AHEAD_LIMIT;++i) {
         routed_ahead *a=pool->ahead+i;
-        if ((a->state==AHEAD_QUEUED || a->state==AHEAD_RUNNING) && a->issued<a->bytes) return a;
+        if ((a->state==AHEAD_QUEUED || a->state==AHEAD_RUNNING) && a->issued<a->bytes &&
+            (!oldest || a->slot->batch<oldest->slot->batch)) oldest=a;
     }
-    return NULL;
+    return oldest;
 }
 
 static void *read_worker(void *arg) {
@@ -150,11 +156,14 @@ static void *read_worker(void *arg) {
             while (!pthread_equal(pthread_self(),pool->threads[self])) ++self;
             unsigned offset=a->issued,chunk=miss_chunk(a->bytes),bytes=a->bytes-offset<chunk?a->bytes-offset:chunk;
             a->issued+=bytes;++a->left;a->state=AHEAD_RUNNING;
+            if (!pool->active++) pool->active_since=now();
             pthread_mutex_unlock(&pool->lock);
             int rc=read_slot(pool->model->pack,a->layer,a->expert,offset,routed_cache_data(a->slot),bytes,
                              pool->bounce+self,pool->bounce_bytes+self);
             pthread_mutex_lock(&pool->lock);
+            if (!--pool->active) pool->activity.seconds+=now()-pool->active_since;
             if (rc) a->rc=rc;
+            else { ++pool->activity.ranges; pool->activity.bytes+=bytes; }
             if (!--a->left && a->issued==a->bytes) a->state=AHEAD_DONE;
             pthread_cond_broadcast(&pool->changed);
             continue;
@@ -297,7 +306,7 @@ static int read_layer(qx_model *m,const qg_reply *reply,routed_read jobs[QG_TOP]
     /* Reserve current hits before the first miss can evict one of them.
        Include future hits only when the arena can hold the whole window. */
     unsigned n=exact_suffix(reply);
-    if (n && !usage && m->layer<40 && m->cache.record_bytes[m->layer]) {
+    if (n && m->layer<40 && m->cache.record_bytes[m->layer]) {
         const uint8_t *ids=(const uint8_t *)(reply->value+QG_REPLY_PREDICT+1);
         size_t stride; unsigned slots;
         routed_cache_layer(&m->cache,m->layer,m->cache.record_bytes[m->layer],&stride,&slots);
@@ -333,7 +342,7 @@ static int read_layer(qx_model *m,const qg_reply *reply,routed_read jobs[QG_TOP]
     }
     /* The host pins cache hits in place. Without a read or a stage
        copy, READY would just move work from RESUME to an extra RPC. */
-    int early=!usage && !jobs[0].data && exact_suffix(reply);
+    int early=!jobs[0].data && exact_suffix(reply);
     if (!work) {
         /* A hot leading pair may be the first request after prefill.
            Start the exact reads before handing the pins to the DSP. */

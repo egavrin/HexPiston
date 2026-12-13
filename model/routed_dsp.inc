@@ -81,20 +81,28 @@ static unsigned predict_next_layer(qx_dsp_context *ctx,const graph *g,uint8_t id
     return 0;
 #endif
 }
+_Static_assert(QG_SLAB_AHEAD<=4*(QG_SLAB_CAN_REF-QG_REPLY_PREDICT-1),"slab hints overlap reference bit");
 static int suspend_expert_group(graph *g,unsigned layer,qg_reply *reply) {
     uint32_t keys[QG_TOP];
     unsigned n=expert_group(g,layer,g->expert_cursor,keys,&g->batch->group_end);
     g->batch->filled=0;
     int rc=suspend_decode(g,QG_NEED_EXPERTS,keys,n,reply);
-    if (rc || (g->running!=QG_VERIFY_START && g->running!=QG_REPLAY_START)) return rc;
+    int slab=g->running==QG_SLAB_START;
+    if (rc || (!slab && g->running!=QG_VERIFY_START && g->running!=QG_REPLAY_START)) return rc;
     /* Announce the exact suffix in execution order. The host can supply
        consecutive hits in this RESUME and read ahead over the cold gap.
        Retain the same IDs on the DSP to validate any extra references. */
     uint8_t *ids=(uint8_t *)(reply->value+QG_REPLY_PREDICT+1);
-    unsigned next=0;
-    for (unsigned e=g->batch->group_end+1;e<QG_EXPERTS && next<QG_PREDICT_MAX;++e)
+    unsigned next=0,limit=slab?QG_SLAB_AHEAD:QG_PREDICT_MAX;
+    for (unsigned e=g->batch->group_end+1;e<QG_EXPERTS && next<limit;++e)
         if (resident_expert_selected(g,e) && resident_slot(g,qg_expert_key(layer,e),QG_BANKS)==QG_BANKS)
             ids[next++]=(uint8_t)e;
+    if (slab) {
+        /* Only the original wait can be supplied in a slab resume. */
+        reply->value[QG_REPLY_PREDICT]=next;
+        reply->value[QG_REPLY_SAME_LAYER]=next!=0;
+        return 0;
+    }
     /* Start the first DMA pair while the host reads later records.
        Move only as many keys as still fit in the exact suffix so the
        maximum hot window stays intact. At a second wait the host has

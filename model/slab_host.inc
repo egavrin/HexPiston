@@ -29,8 +29,36 @@ static int slab_read_rpc(qx_model *m,unsigned op,qg_request p,unsigned bytes,qg_
 #endif
     return rc;
 }
+/* Reader spans can cross an arbitrary number of graph calls. Count their
+   union, including a range that is still running at either boundary. */
+static ahead_stats slab_activity(routed_pool *pool) {
+    if (!pool) return (ahead_stats){0};
+    pthread_mutex_lock(&pool->lock);
+    ahead_stats x=pool->activity;
+    if (pool->active) x.seconds+=now()-pool->active_since;
+    pthread_mutex_unlock(&pool->lock);
+    return x;
+}
+
+/* Long prompts visit most experts in ascending order. During the next
+   layer's dense work the readers can already fetch its first records. */
+static void queue_slab_head(qx_model *m,unsigned count) {
+    if (count<1024 || m->layer>=39) return;
+    qg_reply hint={0};
+    hint.value[QG_REPLY_PREDICT]=QG_PREDICT_MAX;
+    uint8_t *ids=(uint8_t *)(hint.value+QG_REPLY_PREDICT+1);
+    for (unsigned i=0;i<QG_PREDICT_MAX;++i) ids[i]=i;
+    queue_ahead(m,&hint);
+}
+
 static int slab_rpc(qx_model *m,unsigned op,qg_request p,unsigned bytes,qg_slab_reply *reply,
                     const uint32_t *keys,unsigned count,routed_io *usage) {
+    if (!count && m->pin_count && m->readers) {
+        double start=slab_activity(m->readers).seconds;
+        int rc=rpc(m,op,p,bytes,reply,sizeof(*reply));
+        m->stats.routed_overlap_us+=(uint64_t)((slab_activity(m->readers).seconds-start)*1e6);
+        return rc;
+    }
     if (!count || (!m->route_stage_pending && !m->pin_count))
         return rpc(m,op,p,bytes,reply,sizeof(*reply));
     routed_pool *pool=open_routed_pool(m);
@@ -119,6 +147,7 @@ static int slab_run(qx_model *m,const uint32_t *ids,unsigned count,unsigned pane
     qg_request p={.layer=m->epoch,.start=m->position,.rows=count,.flag=next!=NULL};
     unsigned op=QG_SLAB_START,bytes=0,ticket=0,layer=0,cursor=0,pc=0;
     uint64_t generation=0,overlap_before=m->stats.routed_overlap_us;
+    ahead_stats initial=slab_activity(m->readers);
     uint32_t prefetch[QG_TOP];
     unsigned prefetch_count=0;
     unsigned panels=40*((count+panel-1)/panel);
@@ -128,6 +157,7 @@ static int slab_run(qx_model *m,const uint32_t *ids,unsigned count,unsigned pane
     routed_io *demand_io=NULL,*prefetch_io=NULL;
 #ifdef QX_PREFILL_PROFILE
     routed_io demand={0},ahead={0},target_demand={0};
+    uint64_t joined=m->stats.prefetch_join_us;
     if (m->profile) { demand_io=&demand;prefetch_io=&ahead; }
 #else
     (void)replay;
@@ -166,6 +196,10 @@ static int slab_run(qx_model *m,const uint32_t *ids,unsigned count,unsigned pane
         generation=reply.generation;
         m->route_stage_pending=generation!=0;
         if (step->kind==QG_DONE) {
+            ahead_stats final=slab_activity(m->readers);
+            double elapsed=final.seconds-initial.seconds;
+            m->stats.compact_read_seconds+=elapsed;
+            m->stats.routed_read_wall_us+=(uint64_t)(elapsed*1e6);
             unsigned experts=step->value[2],gdn_chunks=step->value[QG_SLAB_GDN_CHUNKS];
             unsigned dma_panels=step->value[QG_SLAB_DMA_PANELS],dma_handoffs=step->value[QG_SLAB_DMA_HANDOFFS];
             if (reply.layer!=40 || reply.cursor!=count || step->count!=(unsigned)(next!=NULL) ||
@@ -189,6 +223,14 @@ static int slab_run(qx_model *m,const uint32_t *ids,unsigned count,unsigned pane
                     m->position,count,panel,panels,experts,count*40*QG_TOP,(unsigned long long)allocated,gdn_chunks,
                     (unsigned long long)(m->stats.routed_overlap_us-overlap_before),dma_panels,dma_handoffs);
 #ifdef QX_PREFILL_PROFILE
+            if (m->profile) {
+                ahead.pack_bytes+=final.bytes-initial.bytes;
+                ahead.pack_ranges+=final.ranges-initial.ranges;
+                double wait=(m->stats.prefetch_join_us-joined)*1e-6;
+                ahead.wait_s+=wait;
+                m->profile->reader_wait_s+=wait;
+                m->profile->reader_wall_us+=(uint64_t)(elapsed*1e6);
+            }
             demand.logical_bytes+=target_demand.logical_bytes;
             demand.pack_bytes+=target_demand.pack_bytes;
             demand.pack_ranges+=target_demand.pack_ranges;
@@ -251,6 +293,11 @@ static int slab_run(qx_model *m,const uint32_t *ids,unsigned count,unsigned pane
                 qg_request publish={.layer=m->epoch,.start=m->position,.id=ticket,.dst=layer,.cols=cursor};
                 unsigned ref_bytes=0;
                 unsigned *refs=step->value[QG_SLAB_CAN_REF]==1 ? &ref_bytes : NULL;
+                if (step->value[QG_REPLY_PREDICT]>QG_SLAB_AHEAD) return -1;
+                /* Reference resumes use the same pool as verification.
+                   Leave replay and mapped-stage publication synchronous. */
+                if (!refs || replay) reply.step.value[QG_REPLY_SAME_LAYER]=0;
+                if (!replay) settle_ahead(m,step);
 #ifdef QX_PREFILL_PROFILE
                 if (replay && layer==replay->layer) {
                     double start=now();
@@ -261,8 +308,12 @@ static int slab_run(qx_model *m,const uint32_t *ids,unsigned count,unsigned pane
                     TRY(refill_layer(m,step,0,publish,&generation,demand_io,refs));
                 slab_rank_slots(&m->cache,&reply,floor,extent);
                 bytes+=ref_bytes;
-                prefetch_count=reply.prefetch_count;
-                memcpy(prefetch,reply.prefetch,prefetch_count*sizeof(*prefetch));
+                if (m->pin_count && !replay) {
+                    if (!reply.prefetch_count) queue_slab_head(m,count);
+                } else {
+                    prefetch_count=reply.prefetch_count;
+                    memcpy(prefetch,reply.prefetch,prefetch_count*sizeof(*prefetch));
+                }
             } else if (step->kind==QG_NEED_BANK) {
                 unsigned key=step->value[0];
                 if (step->count!=1 || find_bank(m,key)!=QG_BANKS) return -1;
@@ -324,6 +375,7 @@ int qx_model_prefill_slab(qx_model *m,const uint32_t *ids,unsigned count,unsigne
     slab_ple_start(m,ids,count);
     int rc=prefill_slab_parts(m,ids,count,panel,next);
     slab_ple_finish(m);
+    if (rc) close_routed_pool(m);
     int cleanup=end_fixed(m);
     if (cleanup) m->failed=1;
     return rc?rc:cleanup;
