@@ -313,6 +313,59 @@ static void check_slab(unsigned grant,int wide,unsigned m,unsigned records) {
     assert(sim_read==records*BYTES && sim_transfers==records && sim_overlap>=records-1);
     free(slab.wide);
 }
+/* Compare an allocated slab to the same pages without projection
+   scratch. Midway through expert 5 switch to the untiled fallback. */
+static void check_reduction(int interrupt) {
+    enum { M=65 };
+    static prefill_slab control;
+    static float golden[M][QG_X];
+    static uint8_t raw[BYTES] __attribute__((aligned(128)));
+    const uint32_t plain[]={10,10,11};
+    qx_k_tile_rows(10,1024,2048,weights[1],raw,0);
+    qx_k_tile_rows(11,2048,512,weights[1]+GATE_UP,raw+GATE_UP,0);
+    memset(&g,0,sizeof(g));g.limit=QG_CONTEXT;g.last=39;
+    uint64_t bytes;
+    assert(!slab_open(&g,&(qg_request){.rows=M},&bytes));
+    prefill_slab *allocated=g.slab;
+    memset(&control,0,sizeof(control));
+    memcpy(control.pages,allocated->pages,sizeof(control.pages));
+    for (unsigned run=0;run<2;++run) {
+        qx_dsp_context ctx={0};
+        prefill_slab *s=g.slab=run?allocated:&control;
+        s->count=s->cursor=M;s->stage=SLAB_PANELS;
+        for (unsigned i=0;i<M;++i) {
+            slab_row *r=slab_at(s,i);
+            memset(r,0,sizeof(*r));
+            for (unsigned j=0;j<QG_H;++j) r->input[j]=qx_half_bits(((int)((i+31*j)%271)-133)*0.001f);
+            for (unsigned j=0;j<QG_X;++j) r->hyper[j]=0.001f*(int)(j%11);
+            for (unsigned j=0;j<4;++j) r->inject[j]=0.31f*(j+1);
+            for (unsigned k=0;k<QG_TOP;++k) {
+                r->expert[k]=(i*5+k*3)%11;
+                r->route[k]=0.019f*(k+1);
+                ++s->counts[r->expert[k]];
+            }
+            r->shared=0.41f;
+        }
+        assert(!slab_groups(s,NULL));
+        while (s->expert<=QG_EXPERTS) {
+            unsigned e=s->expert;
+            int split=interrupt && e==5,tail=split && s->expert_offset;
+            if (tail) assert(s->expert_offset==13);
+            assert(!slab_apply_expert(&ctx,&g,e,tail?raw:weights[e%N],tail?plain:types,
+                                      split && !tail?13:QG_SLAB_MAX,NULL));
+        }
+        if (run && !interrupt) for (unsigned i=0;i<M;++i) for (unsigned j=0;j<QG_H;++j)
+            assert(slab_at(s,i)->result[j]==0 && "expert scatter touched the FP32 accumulator");
+        graph_rows_run(&ctx,M,slab_advance_job,s);
+        for (unsigned i=0;i<M;++i) {
+            if (!run) memcpy(golden[i],slab_at(s,i)->hyper,sizeof(golden[i]));
+            else assert(!memcmp(golden[i],slab_at(s,i)->hyper,sizeof(golden[i])));
+        }
+        assert(!pending && !qx_dsp_release(&ctx));
+    }
+    free_slab(allocated);g.slab=NULL;
+    printf("PASS ordered expert reduction, 65 rows and four residuals, untiled tail=%d\n",interrupt);
+}
 int main(void) {
     sim_enable_hmx();worker_count=4;
     check_pages();
@@ -326,6 +379,7 @@ int main(void) {
         }
     }
     sim_expert=weights[0];sim_bytes=sizeof(weights);
+    check_reduction(0);check_reduction(1);
     /* The last staged record alone serves 256 HMX rows and an integer tail. */
     check_slab(VTCM_BYTES,1,257,1);
     check(1,VTCM_BYTES,0);
