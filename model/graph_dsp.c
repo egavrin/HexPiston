@@ -634,8 +634,8 @@ static int begin(graph *g,const qg_request *p,const uint8_t *data,size_t bytes) 
     return 0;
 }
 
-/* Each job writes disjoint rows and joins before the graph advances.
-   A one-row decode stays on the queue thread. */
+/* Each job writes disjoint rows or channels and joins before the graph advances.
+   Fewer than four work items stay on the queue thread. */
 static inline void graph_rows_run(qx_dsp_context *ctx,unsigned count,qx_worker_job job,void *args) {
 #if defined(__hexagon__) || defined(QG_ROW_WORKERS)
     if (ctx && count>=4) { qx_workers_run(ctx,job,args); return; }
@@ -959,18 +959,17 @@ static int matrix(qx_dsp_context *ctx,graph *g,const qg_request *p,const void *w
 static void inject(float *hyper,const float *scales,const float *result) {
     for (unsigned h=0;h<4;++h) hyper_inject(hyper+h*QG_H,scales[h],result,QG_H);
 }
-static void inject_norm(graph *g,const float *w) {
-    for (unsigned j=0;j<g->count;++j) {
-        token_row *r=g->rows+j;
-        for (unsigned h=0;h<4;++h) {
-            unsigned offset=h*QG_H;
-            float sum=hyper_inject(r->hyper+offset,r->down[256+h],r->result,QG_H);
-            hyper_rms_finish(r->hyper+offset,r->norm+offset,w+offset,QG_H,sum);
-        }
+typedef struct { token_row *rows; unsigned count,op; const float *w; slab_row *page; } hyper_job;
+/* Each of the four residual channels owns a separate normalization sum. */
+static void inject_norm(void *arg,unsigned index,unsigned workers) {
+    const hyper_job *job=arg;
+    for (unsigned i=index;i<4*job->count;i+=workers) {
+        token_row *r=job->rows+i/4;
+        unsigned h=i%4,offset=h*QG_H;
+        float sum=hyper_inject(r->hyper+offset,r->down[256+h],r->result,QG_H);
+        hyper_rms_finish(r->hyper+offset,r->norm+offset,job->w+offset,QG_H,sum);
     }
 }
-
-typedef struct { token_row *rows; unsigned count,op; const float *w; slab_row *page; } hyper_job;
 static void hyper_rows(void *arg,unsigned index,unsigned workers) {
     const hyper_job *job=arg;
     unsigned op=job->op;

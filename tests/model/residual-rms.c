@@ -51,7 +51,11 @@ int qx_dsp_tiled_rows(qx_dsp_context *c,unsigned type,unsigned m,unsigned n,unsi
 int qx_dsp_gdn_workspace(qx_dsp_context *c,int *enabled) { abort(); }
 void qx_dsp_gdn_matmul(qx_dsp_context *c,unsigned m,unsigned n,unsigned k,const float *a,const float *w,float *o) { abort(); }
 void qx_dsp_gdn_matmul_pair(qx_dsp_context *c,unsigned m,unsigned n,unsigned k,const float *a,const float *b,const float *w,float *o,float *p) { abort(); }
-void qx_workers_run(qx_dsp_context *c,qx_worker_job job,void *arg) { abort(); }
+static unsigned launches;
+void qx_workers_run(qx_dsp_context *c,qx_worker_job job,void *arg) {
+    ++launches;
+    for (unsigned i=8;i;--i) job(arg,i-1,8);
+}
 #endif
 int qx_dsp_q5_head_matmul(qx_dsp_context *c,const qx_q5_head_window *w,unsigned m,const uint16_t *a,const void *b,size_t bytes,float *out,size_t count,qx_activation_panel *p,qx_q5_head_pick *pick) { abort(); }
 int qx_dsp_expert(qx_dsp_context *c,uint32_t m,uint32_t h,uint32_t n,const uint16_t *a,const uint16_t *g,const uint16_t *u,const uint16_t *d,float *out) { abort(); }
@@ -132,7 +136,13 @@ static int command(graph *g,unsigned op,qg_request p) {
 
 static int run_plan(qg_reply *reply) {
     qsa_input input={0};
-    int rc=step_plan(NULL,&resident,reply,&input);
+    qx_dsp_context *ctx=NULL;
+#ifdef __hexagon__
+    qx_dsp_context parallel={0};
+    if (resident.count<=QX_DF_VERIFY) ctx=&parallel;
+    launches=0;
+#endif
+    int rc=step_plan(ctx,&resident,reply,&input);
     free(input.input);
     return rc;
 }
@@ -185,6 +195,9 @@ static void check(unsigned count,enum bank_case mode,int adjacent) {
     } else {
         assert(run_plan(&reply)==(mode==HIT?0:-1));
     }
+#ifdef __hexagon__
+    if (adjacent && mode==HIT && count<=QX_DF_VERIFY) assert(launches);
+#endif
     assert(command(&control,QG_COMPACT_PARAM,norm)==(mode<=MISS?0:-1));
     if (mode>MISS) {
         assert(resident.pc==1 && resident.active);
@@ -262,7 +275,7 @@ int main(int argc,char **argv) {
         return 0;
     }
     assert(argc==1);
-    static const unsigned counts[]={1,2,3,32};
+    static const unsigned counts[]={1,2,3,4,5,6,32};
     for (unsigned i=0;i<sizeof(counts)/sizeof(*counts);++i) check(counts[i],HIT,1);
     check(1,HIT,0);
     check(1,MISS,1);

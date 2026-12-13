@@ -50,7 +50,7 @@ static unsigned resident_slot(const graph *g,unsigned key,unsigned hint) {
     for (unsigned i=first;i<end;++i) if (g->bank[i].data && g->bank[i].spec.key==key) return i;
     return QG_BANKS;
 }
-static int resident_inject_norm(graph *g,unsigned end_pc) {
+static int resident_inject_norm(qx_dsp_context *ctx,graph *g,unsigned end_pc) {
     if (!g->active || g->pc+1==end_pc) return 0;
     qg_instruction *next=g->plan+g->pc+1;
     if (next->op!=QG_COMPACT_PARAM || next->p.src!=QG_HC_NORM) return 0;
@@ -61,7 +61,8 @@ static int resident_inject_norm(graph *g,unsigned end_pc) {
     if (b->spec.kind!=QG_BANK_PARAM || b->spec.type[0]!=QG_HC_NORM || b->bytes!=QG_X*sizeof(float)) return 0;
     next->p.id=slot;
     b->used=++g->bank_clock;
-    inject_norm(g,(const float *)b->data);
+    hyper_job job={.rows=g->rows,.count=g->count,.w=(const float *)b->data};
+    graph_rows_run(ctx,4*g->count,inject_norm,&job);
     g->expert_cursor=0; g->pc+=2;
     return 1;
 }
@@ -156,7 +157,7 @@ static int step_plan(qx_dsp_context *ctx,graph *g,qg_reply *reply,qsa_input *qsa
         qg_instruction *ins=g->plan+g->pc;
         qg_request p=ins->p;
         unsigned op=ins->op; uint32_t key=0;
-        if (op==QG_INJECT && resident_inject_norm(g,end_pc)) continue;
+        if (op==QG_INJECT && resident_inject_norm(ctx,g,end_pc)) continue;
         int with_bank=0,rc=0;
         if (op==QG_PLE_ROWS) {
             if (!g->count || g->count>QG_MTP_RESIDENT_ROWS) return -1;
