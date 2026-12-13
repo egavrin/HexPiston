@@ -101,7 +101,7 @@ static void drop_slab_replay(const slab_replay *replay) {
 
 static int slab_run(qx_model *m,const uint32_t *ids,unsigned count,unsigned panel,uint32_t *next,
                     slab_replay *replay,int *split) {
-    TRY(prepare_fixed(m));
+    TRY(prepare_fixed(m,next!=NULL));
     TRY(publish_plan(m));
     uint64_t allocated=0;
     TRY(rpc(m,QG_SLAB_OPEN,(qg_request){.rows=count,.start=m->position},0,&allocated,sizeof(allocated)));
@@ -266,12 +266,18 @@ static int slab_run(qx_model *m,const uint32_t *ids,unsigned count,unsigned pane
             } else if (step->kind==QG_NEED_BANK) {
                 unsigned key=step->value[0];
                 if (step->count!=1 || find_bank(m,key)!=QG_BANKS) return -1;
-                if (ins->op==QG_COMPACT_EXPERT) {
-                    if (ins->p.layer!=layer || key!=qg_expert_key(layer,QG_EXPERTS)) return -1;
-                    m->layer=layer;
-                    unsigned slot;
-                    TRY(ensure_expert(m,QG_EXPERTS,&slot));
-                } else TRY(refill_fixed(m,ins,key));
+                if (m->loading && m->loading->count) {
+                    TRY(finish_window(m,m->loading,ticket,key));
+                    TRY(start_window(m,m->loading));
+                }
+                if (find_bank(m,key)==QG_BANKS) {
+                    if (ins->op==QG_COMPACT_EXPERT) {
+                        if (ins->p.layer!=layer || key!=qg_expert_key(layer,QG_EXPERTS)) return -1;
+                        m->layer=layer;
+                        unsigned slot;
+                        TRY(ensure_expert(m,QG_EXPERTS,&slot));
+                    } else TRY(refill_fixed(m,ins,key));
+                }
             } else return -1;
         }
         memcpy(payload(m),&generation,sizeof(generation));
@@ -318,5 +324,7 @@ int qx_model_prefill_slab(qx_model *m,const uint32_t *ids,unsigned count,unsigne
     slab_ple_start(m,ids,count);
     int rc=prefill_slab_parts(m,ids,count,panel,next);
     slab_ple_finish(m);
-    return rc;
+    int cleanup=end_fixed(m);
+    if (cleanup) m->failed=1;
+    return rc?rc:cleanup;
 }

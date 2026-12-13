@@ -28,9 +28,13 @@ static int larger_record(const void *av,const void *bv) {
 }
 static unsigned pack_windows(fixed_catalog *c,unsigned used[QG_WINDOWS],int reserve_stage) {
     unsigned windows=0;
-    unsigned first=reserve_stage?c->target_count:c->count;
-    qsort(c->records,first,sizeof(c->records[0]),larger_record);
-    qsort(c->records+first,c->count-first,sizeof(c->records[0]),larger_record);
+    /* Keep first use in plan order for streaming. MTP must fit the target
+       before giving spare capacity to the optional draft. */
+    if (reserve_stage) {
+        unsigned first=c->target_count;
+        qsort(c->records,first,sizeof(c->records[0]),larger_record);
+        qsort(c->records+first,c->count-first,sizeof(c->records[0]),larger_record);
+    }
     for (unsigned i=0;i<c->count;++i) {
         fixed_record *r=c->records+i;r->window=QG_WINDOWS;
         for (unsigned w=0;w<QG_WINDOWS-(unsigned)reserve_stage;++w) {
@@ -108,9 +112,24 @@ static void *read_fixed_lane(void *arg) {
     return NULL;
 }
 
-static int publish_fixed(qx_model *m,const fixed_catalog *c,unsigned w,unsigned capacity,const fixed_scratch scratch[2]) {
+/* One window can be in flight. Readers never touch the shared RPC packet. */
+typedef struct fixed_load {
+    fixed_catalog catalog;
+    unsigned used[QG_WINDOWS],windows,count;
     const fixed_record *records[QG_FIXED_SLOTS];
-    unsigned first=m->stats.fixed_records,n=0;
+    qg_fixed_entry entry[QG_FIXED_SLOTS];
+    fixed_scratch scratch[2];
+    fixed_reader lanes[2];
+    pthread_t thread[2];
+    int live[2];
+} fixed_load;
+
+static int start_window(qx_model *m,fixed_load *load) {
+    unsigned w=m->stats.fixed_windows,n=0;
+    if (w==load->windows || m->stats.fixed_window_stops) return 0;
+    const fixed_catalog *c=&load->catalog;
+    const fixed_record **records=load->records;
+    unsigned capacity=load->used[w];
     for (unsigned i=0;i<c->count;++i)
         if (c->records[i].window==w) records[n++]=c->records+i;
     if (!n || records[n-1]->offset+records[n-1]->bytes!=capacity) return -1;
@@ -119,23 +138,29 @@ static int publish_fixed(qx_model *m,const fixed_catalog *c,unsigned w,unsigned 
     if (qx_hmx_bank_open(m->hmx,capacity+QG_WINDOW_TAIL,bank)) return fixed_window_stop(m,w);
     void *base=NULL;
     if (qx_hmx_bank_begin(*bank,&base)) return fixed_window_stop(m,w);
-    uint8_t *cmd=payload(m); qg_fixed_entry *entry=(qg_fixed_entry *)(cmd+sizeof(qx_bank_span));
-    fixed_reader lanes[2]={{.model=m,.records=records,.entry=entry,.base=base,
-                            .count=n,.stride=1,.scratch=scratch[0]}};
-    pthread_t thread;
-    if (n>1 && (!scratch[0].head || scratch[1].head) && (!scratch[0].dense || scratch[1].dense)) {
-        lanes[1]=lanes[0];
-        lanes[1].first=1;
-        lanes[1].stride=2;
-        lanes[1].scratch=scratch[1];
-        if (!pthread_create(&thread,NULL,read_fixed_lane,lanes+1)) lanes[0].stride=2;
+    fixed_scratch *scratch=load->scratch;
+    unsigned stride=n>1 && (!scratch[0].head || scratch[1].head) &&
+                           (!scratch[0].dense || scratch[1].dense) ? 2 : 1;
+    load->count=n;
+    for (unsigned i=0;i<stride;++i) {
+        load->lanes[i]=(fixed_reader){.model=m,.records=records,.entry=load->entry,.base=base,
+            .count=n,.first=i,.stride=stride,.scratch=scratch[i]};
+        load->live[i]=!pthread_create(load->thread+i,NULL,read_fixed_lane,load->lanes+i);
+        if (!load->live[i]) read_fixed_lane(load->lanes+i);
     }
-    read_fixed_lane(lanes);
-    unsigned lane_count=lanes[0].stride;
-    /* Finish all writes before publication or cancellation of the mapped bank. */
-    if (lane_count==2) pthread_join(thread,NULL);
+    return 0;
+}
+
+static int finish_window(qx_model *m,fixed_load *load,unsigned ticket,unsigned key) {
+    unsigned w=m->stats.fixed_windows,first=m->stats.fixed_records,n=load->count;
+    unsigned capacity=load->used[w];
+    qx_hmx_bank **bank=m->windows+w;
+    fixed_reader *lanes=load->lanes;
+    qg_fixed_entry *entry=load->entry;
+    load->count=0;
     int rc=0;
-    for (unsigned i=0;i<lane_count;++i) {
+    for (unsigned i=0;i<lanes[0].stride;++i) {
+        if (load->live[i]) pthread_join(load->thread[i],NULL);
         m->stats.compact_read_seconds+=lanes[i].stats.compact_read_seconds;
 #ifdef QX_PREFILL_PROFILE
         if (m->profile) m->profile->storage_s+=lanes[i].stats.compact_read_seconds;
@@ -148,13 +173,20 @@ static int publish_fixed(qx_model *m,const fixed_catalog *c,unsigned w,unsigned 
         int cleanup=qx_hmx_bank_close(bank);
         return cleanup?cleanup:rc;
     }
+    if (ticket) {
+        unsigned i=0;
+        while (i<n && entry[i].spec.key!=key) ++i;
+        if (i==n || m->bank_bytes[1]) return fixed_window_stop(m,w);
+    }
     unsigned used=entry[n-1].offset+entry[n-1].bytes;
     if (qx_hmx_bank_publish(*bank,used)) return fixed_window_stop(m,w);
     qx_bank_span span;
     if (qx_hmx_bank_slice(*bank,0,used,&span)) return fixed_window_stop(m,w);
+    uint8_t *cmd=payload(m);
     memcpy(cmd,&span,sizeof(span));
+    memcpy(cmd+sizeof(span),entry,n*sizeof(*entry));
     uint32_t accepted=0;
-    TRY(rpc(m,QG_FIXED_WINDOW,(qg_request){.id=w,.start=first,.rows=n},sizeof(span)+n*sizeof(*entry),&accepted,sizeof(accepted)));
+    TRY(rpc(m,QG_FIXED_WINDOW,(qg_request){.id=w,.start=first,.rows=n,.src=ticket},sizeof(span)+n*sizeof(*entry),&accepted,sizeof(accepted)));
     if (!accepted) return fixed_window_stop(m,w);
     if (accepted!=1) return -1;
     for (unsigned i=0;i<n;++i) {
@@ -171,27 +203,16 @@ static int publish_fixed(qx_model *m,const fixed_catalog *c,unsigned w,unsigned 
     if (++m->stats.weight_maps_live>m->stats.weight_maps_peak) m->stats.weight_maps_peak=m->stats.weight_maps_live;
     return 0;
 }
-static int prepare_fixed(qx_model *m) {
-    if (m->fixed_prepared) return 0;
-    fixed_catalog *c=calloc(1,sizeof(*c));if (!c) return -2;
-    m->plan=calloc(QG_PLAN_LIMIT,sizeof(*m->plan));
-    if (!m->plan) { free(c); return -2; }
-    unsigned count=m->count,layer=m->layer;qx_model_stats saved=m->stats;
-    m->catalog=c;
-    m->recording=1;
-    int rc=enumerate_fixed(m);
-    m->stats=saved;m->catalog=NULL;m->recording=0;
-    m->mtp_map_staging=m->mtp!=0;
-    unsigned used[QG_WINDOWS]={0},windows=rc?0:pack_windows(c,used,m->mtp_map_staging);
-    size_t head_bytes=QX_Q5_HEAD_WINDOW*QX_Q5_HEAD_ROW_BYTES;
-    size_t dense_bytes=qx_dense_bytes(QX_DENSE_V1,8,QX_DENSE_PANEL,8192);
-    fixed_scratch scratch[2]={{0}};
-    for (unsigned i=0;i<2;++i) if (windows) {
-        scratch[i].head=malloc(head_bytes);
-        scratch[i].dense=malloc(dense_bytes);
+static int end_fixed(qx_model *m) {
+    fixed_load *load=m->loading;
+    if (!load) return 0;
+    int rc=0;
+    if (load->count) {
+        for (unsigned i=0;i<load->lanes[0].stride;++i)
+            if (load->live[i]) pthread_join(load->thread[i],NULL);
+        rc=qx_hmx_bank_close(&m->windows[m->stats.fixed_windows]);
     }
-    for (unsigned w=0;!rc && w<windows && !m->stats.fixed_window_stops;++w)
-        rc=publish_fixed(m,c,w,used[w],scratch);
+    const fixed_catalog *c=&load->catalog;
     if (m->mtp_map_staging) {
         uint64_t displaced[2]={0};
         for (unsigned i=0;i<c->count;++i)
@@ -200,14 +221,41 @@ static int prepare_fixed(qx_model *m) {
                 (unsigned long long)displaced[0],(unsigned long long)displaced[1]);
     }
     for (unsigned i=0;i<2;++i) {
-        free(scratch[i].dense);
-        free(scratch[i].head);
+        free(load->scratch[i].dense);
+        free(load->scratch[i].head);
     }
     fprintf(stderr,"fixed_windows=%llu catalog_records=%u resident_records=%llu raw_bytes=%llu registered_bytes=%llu head_bytes=%llu fallback=%u\n",
             (unsigned long long)m->stats.fixed_windows,c->count,(unsigned long long)m->stats.fixed_records,
             (unsigned long long)m->stats.fixed_window_bytes,(unsigned long long)m->stats.fixed_window_extent,
             (unsigned long long)m->stats.fixed_head_bytes,c->count-(unsigned)m->stats.fixed_records);
-    m->count=count;m->layer=layer;free(c);
+    free(load);m->loading=NULL;
+    return rc;
+}
+
+static int prepare_fixed(qx_model *m,int stream) {
+    if (m->fixed_prepared) return 0;
+    fixed_load *load=calloc(1,sizeof(*load));if (!load) return -2;
+    m->plan=calloc(QG_PLAN_LIMIT,sizeof(*m->plan));
+    if (!m->plan) { free(load);return -2; }
+    unsigned count=m->count,layer=m->layer;qx_model_stats saved=m->stats;
+    m->loading=load;m->catalog=&load->catalog;m->recording=1;
+    int rc=enumerate_fixed(m);
+    m->stats=saved;m->catalog=NULL;m->recording=0;m->count=count;m->layer=layer;
+    m->mtp_map_staging=m->mtp!=0;
+    if (!rc) load->windows=pack_windows(&load->catalog,load->used,m->mtp_map_staging);
+    for (unsigned i=0;i<2 && load->windows;++i) {
+        load->scratch[i].head=malloc(QX_Q5_HEAD_WINDOW*QX_Q5_HEAD_ROW_BYTES);
+        load->scratch[i].dense=malloc(qx_dense_bytes(QX_DENSE_V1,8,QX_DENSE_PANEL,8192));
+    }
+    while (!rc) {
+        rc=start_window(m,load);
+        if (rc || !load->count || (stream && !m->mtp)) break;
+        rc=finish_window(m,load,0,0);
+    }
+    if (rc || !load->count) {
+        int cleanup=end_fixed(m);
+        if (!rc) rc=cleanup;
+    }
     if (!rc) m->fixed_prepared=1;
     return rc;
 }

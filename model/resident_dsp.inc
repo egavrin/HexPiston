@@ -387,7 +387,7 @@ static int graph_command(qx_dsp_context *ctx,void **state,uint32_t op,const void
         return !g || no!=sizeof(qg_reply)?-1:decode_command(ctx,g,op,p,data,bytes,output);
     if (g && g->running && op!=QG_MEMORY) {
         if (g->poisoned || g->wait.kind!=QG_NEED_BANK) return -1;
-        if (op!=QG_COMPACT_DROP) {
+        if (op!=QG_COMPACT_DROP && op!=QG_FIXED_WINDOW) {
             if (op!=QG_COMPACT_UPLOAD || bytes<sizeof(qg_bank_spec)) return -1;
             qg_bank_spec spec; memcpy(&spec,data,sizeof(spec));
             if (spec.key!=g->wait.value[0]) return -1;

@@ -43,6 +43,7 @@ struct qx_model {
     unsigned df_pos,df_disabled,df_fixed,df_full_head,df_target_logits;
     unsigned fixed_prepared;
     fixed_catalog *catalog;
+    struct fixed_load *loading;
     qx_hmx_bank *windows[QG_WINDOWS], *route_stage;
     int stage_disabled,mtp_map_staging,route_stage_pending;
     routed_pool *readers;
@@ -754,7 +755,7 @@ static int compact_embeddings(qx_model *m,const uint32_t *ids,unsigned count) {
     return 0;
 }
 static int forward(qx_model *m,const uint32_t *ids) {
-    TRY(prepare_fixed(m));
+    TRY(prepare_fixed(m,0));
     unsigned count=m->count;
     TRY(compact_embeddings(m,ids,count));
     TRY(rpc(m,QG_BEGIN,(qg_request){.rows=count,.flag=2},count*(4+QG_EMBED_BYTES),NULL,0));
