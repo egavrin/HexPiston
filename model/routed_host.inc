@@ -98,7 +98,16 @@ typedef struct {
     int rc;
 } routed_ahead;
 typedef struct { double seconds; uint64_t bytes,ranges; } ahead_stats;
+/* The first QG_PREDICT_MAX rows go straight to cache slots. During a
+   long slab, idle readers can also fill one layer of aligned bounce
+   storage. Only exact requests promote those rows to the DMA cache. */
+typedef struct {
+    uint8_t *data,ready[QG_EXPERTS];
+    unsigned layer,next,stride,users;
+    uint64_t unused;
+} slab_tail;
 struct routed_pool {
+    slab_tail tail;
     pthread_mutex_t lock;
     pthread_cond_t changed;
     pthread_t threads[ROUTED_READERS];
@@ -155,20 +164,55 @@ static void *read_worker(void *arg) {
             unsigned self=0;
             while (!pthread_equal(pthread_self(),pool->threads[self])) ++self;
             unsigned offset=a->issued,chunk=miss_chunk(a->bytes),bytes=a->bytes-offset<chunk?a->bytes-offset:chunk;
+            slab_tail *t=&pool->tail;
+            uint8_t *src=NULL;
+            if (!offset && a->layer==t->layer && a->bytes==t->stride && t->ready[a->expert]) {
+                src=t->data+(a->expert-QG_PREDICT_MAX)*t->stride;
+                t->ready[a->expert]=0;
+                ++t->users;
+                bytes=a->bytes;
+                t->unused-=bytes; /* publish_ahead will count this record. */
+            }
             a->issued+=bytes;++a->left;a->state=AHEAD_RUNNING;
             if (!pool->active++) pool->active_since=now();
             pthread_mutex_unlock(&pool->lock);
-            int rc=read_slot(pool->model->pack,a->layer,a->expert,offset,routed_cache_data(a->slot),bytes,
-                             pool->bounce+self,pool->bounce_bytes+self);
+            int rc=0;
+            uint8_t *dst=routed_cache_data(a->slot);
+            if (src) {
+                memcpy(dst,src,bytes);
+                clean_slot(dst,bytes);
+            } else rc=read_slot(pool->model->pack,a->layer,a->expert,offset,dst,bytes,
+                               pool->bounce+self,pool->bounce_bytes+self);
             pthread_mutex_lock(&pool->lock);
             if (!--pool->active) pool->activity.seconds+=now()-pool->active_since;
-            if (rc) a->rc=rc;
+            if (src) --t->users;
+            else if (rc) a->rc=rc;
             else { ++pool->activity.ranges; pool->activity.bytes+=bytes; }
             if (!--a->left && a->issued==a->bytes) a->state=AHEAD_DONE;
             pthread_cond_broadcast(&pool->changed);
             continue;
         }
         if (slab_ple_work(pool)) continue;
+        slab_tail *t=&pool->tail;
+        if (t->data && t->next<QG_EXPERTS) {
+            unsigned e=t->next++;
+            uint8_t *dst=t->data+(e-QG_PREDICT_MAX)*t->stride;
+            ++t->users;
+            if (!pool->active++) pool->active_since=now();
+            pthread_mutex_unlock(&pool->lock);
+            int rc=qx_pack_read_range(pool->model->pack,t->layer,e,0,dst,t->stride);
+            pthread_mutex_lock(&pool->lock);
+            if (!--pool->active) pool->activity.seconds+=now()-pool->active_since;
+            --t->users;
+            if (!rc) {
+                t->ready[e]=1;
+                t->unused+=t->stride;
+                pool->activity.bytes+=t->stride;
+                ++pool->activity.ranges;
+            }
+            pthread_cond_broadcast(&pool->changed);
+            continue;
+        }
         pthread_cond_wait(&pool->changed,&pool->lock);
     }
     pthread_mutex_unlock(&pool->lock);
@@ -206,7 +250,7 @@ static void close_routed_pool(qx_model *m) {
     pthread_cond_destroy(&pool->changed);
     pthread_mutex_destroy(&pool->lock);
     for (unsigned i=0;i<ROUTED_READERS;++i) free(pool->bounce[i]);
-    free(pool);m->readers=NULL;
+    free(pool->tail.data);free(pool);m->readers=NULL;
 }
 
 static double overlap(double a,double b,double c,double d) {

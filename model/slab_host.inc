@@ -45,8 +45,13 @@ static void drain_slab_reads(qx_model *m) {
     routed_pool *pool=m->readers;
     if (!pool) return;
     pthread_mutex_lock(&pool->lock);
+    pool->tail.next=QG_EXPERTS;
     while (pool->active || next_ahead(pool)) pthread_cond_wait(&pool->changed,&pool->lock);
     for (unsigned i=0;i<AHEAD_LIMIT;++i) publish_ahead(m,pool->ahead+i);
+    m->cache.read_bytes+=pool->tail.unused;
+    m->stats.compact_read_bytes+=pool->tail.unused;
+    free(pool->tail.data);
+    pool->tail=(slab_tail){0};
     pthread_mutex_unlock(&pool->lock);
 }
 
@@ -59,6 +64,26 @@ static void queue_slab_head(qx_model *m,unsigned count) {
     uint8_t *ids=(uint8_t *)(hint.value+QG_REPLY_PREDICT+1);
     for (unsigned i=0;i<QG_PREDICT_MAX;++i) ids[i]=i;
     queue_ahead(m,&hint);
+    routed_pool *pool=m->readers;
+    unsigned stride=m->cache.record_bytes[m->layer+1];
+    if (!pool || !stride || stride%ROUTED_SLOT_ALIGN) return;
+    pthread_mutex_lock(&pool->lock);
+    slab_tail *t=&pool->tail;
+    t->next=QG_EXPERTS;
+    /* Never block a layer transition on an optional read or recycle
+       its source while another thread is copying it. */
+    if (!t->users && (!t->data || t->stride==stride)) {
+        size_t bytes=(size_t)(QG_EXPERTS-QG_PREDICT_MAX)*stride;
+        if (!t->data && posix_memalign((void **)&t->data,ROUTED_SLOT_ALIGN,bytes)) t->data=NULL;
+        if (t->data) {
+            t->layer=m->layer+1;
+            t->stride=stride;
+            t->next=QG_PREDICT_MAX;
+            memset(t->ready,0,sizeof(t->ready));
+            pthread_cond_broadcast(&pool->changed);
+        }
+    }
+    pthread_mutex_unlock(&pool->lock);
 }
 
 static int slab_rpc(qx_model *m,unsigned op,qg_request p,unsigned bytes,qg_slab_reply *reply,
