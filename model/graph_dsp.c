@@ -1129,6 +1129,13 @@ static void gdn_update_job(void *arg,unsigned index,unsigned workers) {
 #endif
         gdn_prepare_group(job->cache,job->w,job->pos+start,block,gdn_row(job,start),g);
         for (unsigned h=g;h<32;h+=16) for (unsigned j=start;j<end;++j) {
+#ifdef QG_GDN_HVX
+            /* While finishing the second head, fetch next block's Q, K,
+               both values and both gates. Panels can be discontiguous. */
+            if (h>=16 && j+block<job->count)
+                Q6_l2fetch_AP(gdn_row(job,j+block)->qkv+128*g,
+                              Q6_P_combine_RR(8192,Q6_R_combine_RlRl(512,6)));
+#endif
             token_row *r=gdn_row(job,j);
             float *q=r->qkv+g*128, *k=q+2048, *v=r->qkv+4096+h*128;
             float *z=v+4096, *out=r->core+h*128;
