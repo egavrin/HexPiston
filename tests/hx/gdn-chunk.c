@@ -112,12 +112,12 @@ int main(void) {
     memcpy(resident_rows,serial,sizeof(serial));
     unsigned actual=ctx.vtcm_bytes;
     ctx.vtcm_bytes=QX_GDN_HMX_WORKSPACE;
-    assert(!gdn_vtcm_chunk(&ctx,&resident_state,w,123,resident_rows,resident_rows+32));
+    assert(!gdn_try_vtcm(&ctx,(gdn_job){&resident_state,w,123,64,resident_rows,.extra=resident_rows+32}));
     assert(!memcmp(&seed_state,&resident_state,sizeof(seed_state)));
     assert(!memcmp(resident_rows,serial,sizeof(serial)));
     ctx.vtcm_bytes=actual;
     unsigned long long v0=hexagon_sim_read_pcycles();
-    assert(gdn_vtcm_chunk(&ctx,&resident_state,w,123,resident_rows,resident_rows+32));
+    assert(gdn_try_vtcm(&ctx,(gdn_job){&resident_state,w,123,64,resident_rows,.extra=resident_rows+32}));
     printf("vtcm rows=64 heads=32 pcycles=%llu\n",hexagon_sim_read_pcycles()-v0);
     unsigned long long t0=hexagon_sim_read_pcycles();
     gdn_update_chunk(&final_state,w,123,chunk,chunk+32,&scratch,&ctx);
@@ -149,7 +149,7 @@ int main(void) {
     memcpy(chunk,serial,sizeof(chunk));
     memcpy(resident_rows,serial,sizeof(serial));
     worker_count=4;
-    assert(gdn_vtcm_chunk(&ctx,&resident_state,w,187,resident_rows,resident_rows+32));
+    assert(gdn_try_vtcm(&ctx,(gdn_job){&resident_state,w,187,64,resident_rows,.extra=resident_rows+32}));
     worker_count=8;
     gdn_update_chunk(&final_state,w,187,chunk,chunk+32,&scratch,&ctx);
     gdn_update(NULL,&seed_state,w,187,32,serial);
