@@ -331,7 +331,11 @@ static int project_tiled(qx_dsp_context *ctx,unsigned type,unsigned m,unsigned n
     unsigned batch=(ctx->vtcm_bytes-offset-panels*stripe_bytes-reserve)/(2*(stripe_bytes+extra));
     if (norm) batch&=~3u;
     if (!batch) return 0;
-    if (batch>PREFILL_STRIPES) batch=PREFILL_STRIPES;
+    prefill_job *down=expert?rows->down:NULL;
+    /* A prewarmed down stripe has already been sized to the two banks
+       left by gate/up. Preserve that exact stride when consuming it. */
+    unsigned cap=stage==PREFILL_DOWN && down && down->dst?down->panels:PREFILL_STRIPES;
+    if (batch>cap) batch=cap;
     if (batch>columns) batch=columns;
     uint16_t *a=(uint16_t *)(ctx->vtcm+offset);
     uint16_t *banks=a+panels*stripe_words+reserve/sizeof(uint16_t);
@@ -354,11 +358,15 @@ static int project_tiled(qx_dsp_context *ctx,unsigned type,unsigned m,unsigned n
        fit in the gate banks. End gate/up in bank 1 so workers can fill
        down bank 0 during that final HMX pass. Nothing below banks is
        overwritten until SwiGLU has consumed all the pairs. */
-    prefill_job *down=expert?rows->down:NULL;
     unsigned first=0,bank=0;
     prefill_job jobs[2];
     if (stage==PREFILL_GATE_UP && down && workers &&
         batch*stripe_bytes>=PREFILL_STRIPES*(WIDTH*EXPERT_F*2+panels*TILE)) {
+        /* With room for two half-projections each worker can finish
+           1024 contiguous values per row per visit. Include both the
+           expanded weights and the unconsumed HMX results in each bank. */
+        unsigned half=EXPERT_H/(2*WIDTH);
+        if (batch*stripe_bytes>=half*(WIDTH*EXPERT_F*2+panels*TILE)) down->panels=half;
         down->dst=banks;
         bank=((columns+batch-1)/batch)&1;
     } else if (stage==PREFILL_DOWN && down && down->dst) {
