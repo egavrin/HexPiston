@@ -183,7 +183,7 @@ extern "C" int qx_dsp_int_matmul(qx_dsp_context *ctx,unsigned type,unsigned m,un
         qx_float_rows(input,m*k,(float *)rows);
         done=m;
     }
-    while (tiled && rows && done<m && !qx_int_quantize(input+done*k,k,(qx_int_row *)rows+done)) ++done;
+    if (tiled && rows && !ready && !qx_dsp_prepare_int_rows(ctx,input,m,k,rows)) done=m;
     if (done<m && !tiled) row=(qx_int_row *)memalign(128,sizeof(qx_int_row));
     for (;row && rows && done<m && !qx_int_quantize(input+done*k,k,row);++done) {
         if (iq2) qx_iq2_int_prepare(row,k,(qx_iq2_int_row *)rows+done);

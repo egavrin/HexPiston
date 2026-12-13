@@ -506,9 +506,44 @@ int qx_dsp_int_tiles(qx_dsp_context *ctx,unsigned type,unsigned n,unsigned k,con
     return run_int_panels(ctx,&job);
 }
 
+typedef struct {
+    const uint16_t *input;
+    qx_int_row *rows;
+    unsigned m,k;
+    int failed[QX_WORKER_MAX];
+} int_prepare;
+
+/* Each transpose produces 32 complete groups with independent scales.
+   Give a long single row the same parallelism as several short ones.
+   Workers share only the result row, never the transpose scratch. */
+static void prepare_int_blocks(void *arg,unsigned index,unsigned workers) {
+    int_prepare *j=arg;
+    float scratch[sizeof(j->rows->work)/sizeof(float)] __attribute__((aligned(128)));
+    unsigned blocks=(j->k+1023)/1024;
+    for (unsigned i=index;i<j->m*blocks;i+=workers) {
+        unsigned r=i/blocks,first=(i%blocks)*32;
+        if (qx_int_quantize_range(j->input+r*j->k,j->k,j->rows+r,first,first+32,scratch)) {
+            j->failed[index]=1;
+            return;
+        }
+    }
+}
+
+int qx_dsp_prepare_int_rows(qx_dsp_context *ctx,const uint16_t *input,unsigned m,unsigned k,void *rows) {
+    if (m*k<4096) {
+        for (unsigned i=0;i<m;++i)
+            if (qx_int_quantize(input+i*k,k,(qx_int_row *)rows+i)) return 1;
+        return 0;
+    }
+    int_prepare job={input,rows,m,k,{0}};
+    qx_workers_run(ctx,prepare_int_blocks,&job);
+    for (unsigned i=0;i<QX_WORKER_MAX;++i) if (job.failed[i]) return 1;
+    return 0;
+}
+
 /* One to QX_INT_MAX_ROWS rows take the integer HVX path. Its output is not bit-equal to the HMX path.
    Returns nonzero when it wrote the output or set *rc. A non-finite row leaves all rows to the HMX path.
-   shortcut: each matrix converts its rows again, hold them for each source register if a profile shows it. */
+   Cache hits skip both conversion and worker dispatch. */
 static int dense_int_route(qx_dsp_context *ctx,unsigned type,unsigned m,unsigned n,unsigned k,
                            const uint16_t *input,const void *encoded,float *out,int *rc) {
     /* A Q8_0 matrix with a partial final panel (the 260-row hyperconnection projections) runs its whole panels
@@ -518,17 +553,16 @@ static int dense_int_route(qx_dsp_context *ctx,unsigned type,unsigned m,unsigned
     uint64_t start=qx_dsp_ticks();
     int ready;
     qx_int_row *rows=qx_rows_acquire(ctx->row_cache,QX_ROWS_INT,m,k,input,m*sizeof(*rows),&ready);
-    unsigned done=ready?m:0;
-    while (rows && done<m && !qx_int_quantize(input+done*k,k,rows+done)) ++done;
-    if (done==m) {
+    int prepared=rows && (ready || !qx_dsp_prepare_int_rows(ctx,input,m,k,rows));
+    if (prepared) {
         int_panels job={type,n-tail,k,encoded,qx_dense_bytes(QX_DENSE_V1,type,WIDTH,k),rows,m,out,n,.dma=NULL,
                         .unit_rows=WIDTH,.kernel=int_panels_matmul,.kind=QX_KERNEL_DENSE};
         *rc=run_int_panels(ctx,&job);
         if (tail) dense_int_tail(tail,k,(const uint8_t *)encoded+(size_t)(n-tail)/WIDTH*job.unit_bytes,input,m,out+n-tail,n);
     }
-    qx_rows_release(ctx->row_cache,rows,done==m);
-    if (done==m) qx_dsp_count_total(ctx,QX_KERNEL_DENSE,start);
-    return done==m;
+    qx_rows_release(ctx->row_cache,rows,prepared);
+    if (prepared) qx_dsp_count_total(ctx,QX_KERNEL_DENSE,start);
+    return prepared;
 }
 
 int qx_dsp_dense_panel_matmul(qx_dsp_context *ctx,const qx_activation_panel *panel,
@@ -777,21 +811,19 @@ int qx_dsp_q5_head_matmul(qx_dsp_context *ctx, const qx_q5_head_window *window,
     float *window_logits=integer && pick?(ctx->head_logits?ctx->head_logits:scratch):logits;
     qx_int_row *rows=integer && window_logits?qx_rows_acquire(ctx->row_cache,QX_ROWS_INT,m,QX_Q5_HEAD_K,input,
                                                               m*sizeof(qx_int_row),&ready):NULL;
-    unsigned done=ready?m:0;
-    while (rows && done<m && !qx_int_quantize(input+done*QX_Q5_HEAD_K,QX_Q5_HEAD_K,rows+done)) ++done;
-    if (!rows) done=m+1;
+    int prepared=rows && (ready || !qx_dsp_prepare_int_rows(ctx,input,m,QX_Q5_HEAD_K,rows));
     int rc=0;
-    if (done==m) {
+    if (prepared) {
         int_panels job={13,window->rows,QX_Q5_HEAD_K,encoded,WIDTH*QX_Q5_HEAD_ROW_BYTES,rows,m,
                         window_logits,window->rows,.dma=NULL,.unit_rows=WIDTH,.kernel=int_panels_matmul,
                         .kind=QX_KERNEL_HEAD};
         rc=run_int_panels(ctx,&job);
     }
-    if (done==m && pick && !rc) rc=pick_window(window_logits,window->rows,window->first_row,pick);
-    if (rows) qx_rows_release(ctx->row_cache,rows,done==m);
+    if (prepared && pick && !rc) rc=pick_window(window_logits,window->rows,window->first_row,pick);
+    if (rows) qx_rows_release(ctx->row_cache,rows,prepared);
     free(scratch);
     /* A non-finite input row or a failed allocation uses the HMX path for all rows. */
-    if (done==m) {
+    if (prepared) {
         qx_dsp_count_total(ctx,QX_KERNEL_HEAD,start);
         return rc;
     }

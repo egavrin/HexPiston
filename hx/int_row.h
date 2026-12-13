@@ -274,13 +274,14 @@ static inline void qx_int_pairs(int32_t (*out)[2],HVX_Vector unit,HVX_Vector sum
 /* qx_int_quantize_scalar for 32 groups (four blocks) at a time, bit
    for bit. All arrays in qx_int_row have room for the final padded
    group. Only the active input groups are read. */
-static inline int qx_int_quantize(const uint16_t *input, unsigned k, qx_int_row *row) {
+static inline int qx_int_quantize_range(const uint16_t *input,unsigned k,qx_int_row *row,
+                                        unsigned first,unsigned end,float *work) {
     const HVX_Vector zero = Q6_V_vzero(), magnitude = Q6_V_vsplat_R(0x7fffffff), byte = Q6_V_vsplat_R(255);
     const HVX_Vector exponent = Q6_Vh_vsplat_R(0x7c00), most = Q6_V_vsplat_R(127), least = Q6_V_vsplat_R(-127);
     const HVX_Vector up = qx_int_splat(0.5f), down = qx_int_splat(-0.5f);
-    HVX_Vector *x = (HVX_Vector *)row->work, *words = x + 32;
-    float *inverses = row->work + 1280;
-    for (unsigned g0 = 0; g0 < k/32; g0 += 32) {
+    HVX_Vector *x = (HVX_Vector *)work, *words = x + 32;
+    float *inverses = work + 1280;
+    for (unsigned g0 = first; g0 < end; g0 += 32) {
         unsigned groups = k/32 - g0 < 32 ? k/32 - g0 : 32;
         HVX_Vector bad = zero;
         for (unsigned v = 0; v < 16; ++v) {
@@ -318,7 +319,7 @@ static inline int qx_int_quantize(const uint16_t *input, unsigned k, qx_int_row 
                 squares=Q6_Vsf_vadd_VsfVsf(squares,Q6_Vsf_vmpy_VsfVsf(q,q));
             }
             // Final codes have not been packed yet. Reuse two scratch vectors.
-            float *p=row->work+1024;
+            float *p=work+1024;
             memcpy(p,&products,128);
             memcpy(p+32,&squares,128);
             qx_int_pairs(row->usum+g0,unit,zero);
@@ -354,6 +355,9 @@ static inline int qx_int_quantize(const uint16_t *input, unsigned k, qx_int_row 
         qx_int_pairs(row->bias+g0,unit,bias);
     }
     return 0;
+}
+static inline int qx_int_quantize(const uint16_t *input,unsigned k,qx_int_row *row) {
+    return qx_int_quantize_range(input,k,row,0,k/32,row->work);
 }
 #else
 static inline int qx_int_quantize(const uint16_t *input, unsigned k, qx_int_row *row) {

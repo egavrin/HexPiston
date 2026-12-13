@@ -33,6 +33,9 @@ typedef void (*qx_worker_job)(void *arg,unsigned index,unsigned count);
 void qx_workers_start_job(qx_compact_workers *,qx_worker_job,void *);
 void qx_workers_join_job(qx_compact_workers *);
 void qx_workers_run(qx_dsp_context *,qx_worker_job,void *arg);
+/* Convert m half rows to qx_int_row storage. Nonzero declines the
+   entire batch, including rows completed before a non-finite input. */
+int qx_dsp_prepare_int_rows(qx_dsp_context *,const uint16_t *input,unsigned m,unsigned k,void *rows);
 /* Project m prepared rows (1 to QX_INT_MAX_ROWS) through n raw GGUF rows of an integer or float type with an HVX row kernel.
    Row j writes out[j*stride] to out[j*stride+n-1]. */
 void qx_int_rows_matmul(unsigned type,unsigned n,unsigned k,const uint8_t *raw,const void *rows,unsigned m,
