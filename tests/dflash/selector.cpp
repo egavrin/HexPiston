@@ -46,6 +46,24 @@ int main(int argc,char **argv) {
         assert(width==(cut?cut+1:2));
         for (unsigned j=0;j<7;++j) assert(path[j]==(j<cut));
     }
+    // One certain position, then p=1/3, 2/5, or 1/2, followed by
+    // p=1/2. Width depends on cumulative survival. The 2/5 tie stays.
+    for (unsigned trial=0;trial<3;++trial) {
+        for (unsigned j=0;j<3;++j) {
+            rows[j]={};
+            for (unsigned i=0;i<QX_DF_TOP;++i) {
+                rows[j].ids[i]=i;
+                rows[j].logits[i]=i==0?0.0f:-1000.0f;
+            }
+        }
+        rows[1].logits[1]=rows[2].logits[1]=0;
+        if (trial<2) rows[1].logits[2]=trial?-std::log(2.0f):0.0f;
+        assert(!qx_df_select(file,0,rows,3,path,&width));
+        assert(width==(trial?3u:2u));
+        assert(path[0]==0 && path[1]==0 && path[2]==0);
+        assert(!qx_df_select(file,0,rows,3,path,nullptr));
+        assert(path[0]==0 && path[1]==0 && path[2]==0);
+    }
     rows[0].logits[0]=1e30f;
     rows[6].logits[14]=NAN;
     assert(qx_df_select(file,0,rows,7,path,&width));
@@ -59,5 +77,5 @@ int main(int argc,char **argv) {
     rows[0].logits[1]=0; rows[0].feature[4]=INFINITY;
     assert(qx_df_select(file,0,rows,1,path,&width));
     qx_df_close(file);
-    std::puts("PASS selector 21 paths and widths, 8 flat suffixes, digest and invalid inputs");
+    std::puts("PASS selector 21 paths and widths, 8 flat suffixes, cumulative threshold, digest and invalid inputs");
 }

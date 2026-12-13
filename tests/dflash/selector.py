@@ -51,7 +51,7 @@ with tempfile.TemporaryDirectory() as work:
                     logits = scores + 0.75 * transition
                     token = int(ids[np.argmax(logits)])
                     survival /= float(np.exp(logits - logits.max()).sum())
-                    if survival >= 0.25:
+                    if survival >= 0.40:
                         width = i + 2
                     path.append(token)
                 f.write(np.array(path + [width], "<u4").tobytes())
