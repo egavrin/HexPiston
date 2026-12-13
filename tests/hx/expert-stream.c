@@ -102,7 +102,7 @@ static void check(unsigned m,unsigned grant,unsigned gap) {
     printf("expert union launches=%u records=%u rows=%u\n",sim_worker_runs,n,m);
     printf("union callbacks=%llu\n",(unsigned long long)(worker_cycles-callbacks));
     if (grant==VTCM_BYTES && n==4) assert(sim_worker_runs<=6+(m>1));
-    if (grant==(4u<<20) && n==4) assert(sim_worker_runs<=7+(m>1));
+    if (grant==(4u<<20) && n==4) assert(sim_worker_runs<=6+(m>1));
     if (grant>=(4u<<20) && n==3) assert(sim_worker_runs<=5+(m>1));
     if (grant>=4u<<20) assert(sim_transfers==n && sim_overlap>=n-1);
     else assert(sim_transfers>n && !sim_overlap);
@@ -166,8 +166,11 @@ static void check_union(unsigned grant,unsigned records,unsigned fail_after,int 
         /* On a short grant every third down matrix must retire before
            the same slot can receive another full DMA record. */
         unsigned gaps=grant==(4u<<20)?(records-1)/3:0;
-        assert(sim_worker_runs<=records+3+gaps && sim_overlap>=records-1);
-        assert(!worker_count || sim_async_jobs==records+2+gaps);
+        /* If only one record follows the last gap, its activation has
+           no projection to overlap. Do not submit an empty worker job. */
+        unsigned matrices=records+2+gaps-(gaps && records%3==1);
+        assert(sim_worker_runs<=matrices+1 && sim_overlap>=records-1);
+        assert(!worker_count || sim_async_jobs==matrices);
         for (unsigned j=0;j<M;++j) assert(!memcmp(rows[j].result,expected[j],sizeof(expected[j])));
         verify_gate(M);
         printf("PASS ordered union rows=%u records=%u launches=%u overlap=%u grant=%u\n",
