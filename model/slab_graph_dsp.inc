@@ -253,6 +253,7 @@ static int slab_step(qx_dsp_context *ctx,graph *g,qg_slab_reply *reply) {
                     }
                     if (!rc && (param==QG_GDN || param==QG_QSA)) s->phase=SLAB_SUFFIX;
                 }
+                if (ins->op==QG_HC_MIX) s->mix_done=0;
                 if (!rc) ++g->pc;
             }
         }

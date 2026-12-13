@@ -75,6 +75,11 @@ int qx_dsp_tiled_prefill(qx_dsp_context *ctx,unsigned type,unsigned m,unsigned n
    All inputs are packed before the first result, so in-place use is safe. */
 int qx_dsp_tiled_rows(qx_dsp_context *ctx,unsigned type,unsigned m,unsigned n,unsigned k,
                       const float *const *input,const uint8_t *weights,float *const *output);
+/* Complete 256-to-8192 hyperconnection expansion. Consume the four
+   2048-channel streams in order and write only the final mixed rows.
+   Normalized inputs, outputs and weights must be disjoint. */
+int qx_dsp_tiled_mix(qx_dsp_context *ctx,unsigned type,unsigned m,const float *const *down,
+                     const uint8_t *weights,const float *const *norm,float *const *mixed);
 /* Each input and accumulator covers 2048 elements. Result rows must be
    disjoint. A return of zero leaves them untouched for the fallback. */
 typedef struct { const uint16_t *input; float *result; float scale; } qx_expert_row;

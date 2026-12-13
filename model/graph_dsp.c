@@ -87,7 +87,7 @@ typedef struct {
     /* Dense projections share weight expansions and QSA shares packed KV.
        Each cache append and routed reduction still follows token order. */
     unsigned phase,group_capacity,group_panels,panel,ple_panel,route_pc,gdn_hmx_chunks;
-    int group_done,direct_rows;
+    int group_done,direct_rows,mix_done;
 #ifdef QX_PREFILL_PROFILE
     unsigned dense_staged,wide_expert_tiles;
 #endif
@@ -664,6 +664,28 @@ static void matrix_output(qx_dsp_context *ctx,token_row *rows,const qg_request *
 }
 
 #ifdef QG_WIDE_PREFILL
+#ifdef __HVX__
+/* Only fold the immediately following mixer. Preserve MIX_UP if a later
+   read could observe it before the next full projection or layer end. */
+static int slab_mix_only(const graph *g,const qg_request *p) {
+    if (!g->slab->direct_rows || p->src!=DOWN || p->dst!=MIX_UP || p->start ||
+        p->cols!=256 || p->rows!=QG_X || g->pc+1>=g->plan_count ||
+        g->plan[g->pc+1].op!=QG_HC_MIX) return 0;
+    for (unsigned pc=g->pc+2;pc<g->plan_count;++pc) {
+        const qg_instruction *ins=g->plan+pc;
+        const qg_request *q=&ins->p;
+        if (ins->op==QG_COMPACT_MATRIX) {
+            if (q->src==MIX_UP) return 0;
+            if (q->dst==MIX_UP && !q->start && q->rows==QG_X) return 1;
+        } else if (ins->op==QG_HC_MIX) return 0;
+        else if (ins->op==QG_COMPACT_PARAM) {
+            if (q->src==QG_ROUTER) return 1;
+            if (q->src==QG_PLE) return 0;
+        }
+    }
+    return 0;
+}
+#endif
 static int matrix_dense_group(qx_dsp_context *ctx,graph *g,const qg_request *p,const void *weights,
                               size_t bytes,unsigned type,unsigned dense_version) {
     prefill_slab *s=g->slab;
@@ -684,7 +706,21 @@ static int matrix_dense_group(qx_dsp_context *ctx,graph *g,const qg_request *p,c
             }
         }
         unsigned layout=dense_version?QX_TYPE_Q8_0_TILED:type;
-        int handled=qx_dsp_tiled_rows(ctx,layout,m,n,k,input,weights,output);
+        int handled=0;
+        if (slab_mix_only(g,p)) {
+            const float *norm[QX_PREFILL_MAX_ROWS];
+            float *mixed[QX_PREFILL_MAX_ROWS];
+            for (unsigned i=0;i<s->group_panels;++i) {
+                token_row *rows=slab_group_rows(g,i);
+                for (unsigned j=0;j<QG_CHUNK;++j) {
+                    norm[i*QG_CHUNK+j]=rows[j].norm;
+                    mixed[i*QG_CHUNK+j]=rows[j].mixed;
+                }
+            }
+            handled=qx_dsp_tiled_mix(ctx,layout,m,input,weights,norm,mixed);
+            if (handled>0) s->mix_done=1;
+        }
+        if (!handled) handled=qx_dsp_tiled_rows(ctx,layout,m,n,k,input,weights,output);
         if (handled<0) return handled;
         if (handled) {
 #ifdef QX_PREFILL_PROFILE
@@ -1810,7 +1846,9 @@ static int command_impl(qx_dsp_context *ctx,void **state,uint32_t op,const void 
         if (no || bytes!=(op==QG_HC_NORM ? QG_X*4 : 0)) return -1;
         QX_PROFILE_START(ctx,start);
         hyper_job job={g->rows,g->count,op,w,active_residuals(g)};
-        graph_rows_run(ctx,g->count,hyper_rows,&job);
+        /* The plan still visits every tap at the original absolute position. */
+        if (op!=QG_HC_MIX || !g->slab || !g->slab->mix_done)
+            graph_rows_run(ctx,g->count,hyper_rows,&job);
         QX_PROFILE_END(ctx,start,QX_DSP_HYPER);
         if (op==QG_HC_MIX && p.flag) return df_capture(g,p.layer,p.flag-1);
         return 0;
