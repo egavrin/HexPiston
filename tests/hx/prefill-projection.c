@@ -55,8 +55,21 @@ static void projection(qx_dsp_context *ctx,unsigned base,unsigned m,unsigned n,u
 
     unsigned type=base==30?30:qx_k_tile_type(base);
     if (base==30 && m%32==0) {
-        // Use the public production path once per 32-row activation panel.
-        // All outputs must still match the independent unpacked oracle.
+        // The prepared panel API retains the original compact path. Time
+        // both paths in this binary, with the same data and simulator.
+        hexagon_sim_clear_timer();
+        hexagon_sim_start_timer();
+        for (unsigned j=0;j<m;j+=32) {
+            qx_activation_panel panel;
+            assert(!qx_dsp_prepare_panel(ctx,32,k,x+j*k,&panel));
+            assert(!qx_dsp_compact_panel_matmul(ctx,&panel,type,n,tiles+skew,actual+j*n));
+        }
+        hexagon_sim_end_timer();
+        printf("prepared 32-row panels ");
+        hexagon_sim_show_timer(stdout);
+        assert(!memcmp(expected,actual,4*m*n));
+        memset(actual,0xa5,4*(m*n+32));
+        // Also check dispatch from the ordinary single panel entry point.
         hexagon_sim_clear_timer();
         hexagon_sim_start_timer();
         for (unsigned j=0;j<m;j+=32)
