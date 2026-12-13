@@ -49,6 +49,43 @@ def capture(log, count):
                 decode_s=seconds, decode_tps=(count - 1) / seconds if seconds else None, **metrics)
 
 
+def draft_stats(log, result, fixed, full_head):
+    """Account for every verification and the optional single-token tail."""
+    total = result["decode_tokens"]
+    if "dflash_unavailable" in log:
+        raise ValueError("draft was requested but unavailable")
+    rows = verified = accepted = emitted = vocabulary = rounds = 0
+    for line in log.splitlines():
+        if not line.startswith("dflash_round "):
+            continue
+        fields = {k: int(v) for k, v in re.findall(r"(\w+)=(\d+)(?= |$)", line)}
+        try:
+            base, proposed, n, used, chosen, prefix, replay, size, vocab = (
+                fields[k] for k in ("base", "proposed", "verified", "emitted", "accepted_draft",
+                                    "prefix_commit", "replay_rows", "draft_rows", "draft_vocab"))
+        except KeyError as e:
+            raise ValueError(f"incomplete verification record: {line}") from e
+        if (base != result["prompt_tokens"] + emitted or size != min(6, total - emitted)
+                or not 2 <= n <= size or proposed != n - 1 or not 1 <= used <= n
+                or chosen != used - 1 or (fixed and n != size)
+                or not 68096 <= vocab <= 248320 or (vocab - 2560) % 8192
+                or (full_head and vocab != 248320)):
+            raise ValueError(f"invalid verification record: {line}")
+        if (prefix, replay) not in ([(0, 0)] if used == n else [(1, 0), (0, used)]):
+            raise ValueError(f"invalid prefix commit: {line}")
+        rows += size
+        verified += n
+        accepted += chosen
+        emitted += used
+        vocabulary += vocab
+        rounds += 1
+    if total - emitted not in (0, 1):
+        raise ValueError(f"draft rounds accounted for {emitted} of {total} decode steps")
+    return dict(draft_rounds=rounds, draft_rows=rows, draft_proposals=verified-rounds,
+                verified_rows=verified, draft_accepted=accepted, draft_vocab_rows=vocabulary,
+                single_tail=total-emitted)
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("--adb", default=os.environ.get("ADB", "adb"))
@@ -65,6 +102,8 @@ def main():
     ap.add_argument("--revision", help="git revision of the deployed pair, defaults to HEAD")
     ap.add_argument("--golden", type=Path, help="compare all prompt and generated IDs to an earlier result.json")
     args = ap.parse_args()
+    if not 1 <= args.count <= 4095:
+        ap.error("--count must be between 1 and 4095")
     if (args.fixed_draft or args.full_draft_head) and not args.draft:
         ap.error("--fixed-draft and --full-draft-head need --draft")
     if args.cache_mib is not None and (not 720 <= args.cache_mib <= 5760 or args.cache_mib % 40):
@@ -111,16 +150,10 @@ def main():
         if args.cache_mib and "cache_mib" not in result:
             sys.exit("deployed runtime did not report the selected cache budget")
         if args.draft:
-            rounds = re.findall(r"^dflash_round .*?proposed=(\d+) verified=(\d+) accepted_draft=(\d+) emitted=(\d+)", log, re.M)
-            result["draft_rounds"] = len(rounds)
-            result["draft_proposals"] = sum(int(a) for a, _, _, _ in rounds)
-            result["verified_rows"] = sum(int(b) for _, b, _, _ in rounds)
-            result["draft_rows"] = sum(map(int, re.findall(r"^dflash_round .*? draft_rows=(\d+)", log, re.M)))
-            result["draft_vocab_rows"] = sum(map(int, re.findall(r"^dflash_round .*? draft_vocab=(\d+)", log, re.M)))
-            result["draft_accepted"] = sum(int(c) for _, _, c, _ in rounds)
-            result["draft_declined"] = "dflash_unavailable" in log
-            if args.count > 2 and (not rounds or result["draft_declined"]):
-                sys.exit("draft was requested but unavailable")
+            result.update(draft_stats(log, result, args.fixed_draft, args.full_draft_head))
+        result["meets_prefill_target"] = result["prefill_tps"] >= 500
+        result["meets_decode_target"] = (result["decode_tps"] >= 30
+                                          if result["decode_tokens"] else None)
         if args.golden:
             expected = json.loads(args.golden.read_text())
             result["matches_golden"] = all(result[k] == expected[k] for k in ("prompt_ids", "output_ids"))
