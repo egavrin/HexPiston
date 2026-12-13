@@ -167,7 +167,7 @@ int qx_hmx_command(qx_hmx *hmx,uint32_t op,const void *in,size_t ni,void *out,si
     return 0;
 }
 
-static qx_model *open_model(void) {
+static qx_model *open_slots(unsigned slots) {
     qx_model *m=calloc(1,sizeof(*m));
     assert(m);
     m->packet=malloc(QX_HMX_SLOT_BYTES);
@@ -177,7 +177,7 @@ static qx_model *open_model(void) {
     m->plan_count=LAYERS;
     m->epoch=1;
     m->stats.fixed_windows=1;
-    m->cache.budget=(size_t)LAYERS*SLOTS*(ROUTED_SLOT_ALIGN+4*ROUTED_SLOT_ALIGN);
+    m->cache.budget=(size_t)LAYERS*slots*(ROUTED_SLOT_ALIGN+4*ROUTED_SLOT_ALIGN);
     uint8_t *block=aligned_alloc(ROUTED_SLOT_ALIGN,m->cache.budget);
     assert(block);
     for (unsigned l=0;l<40;++l) m->cache.arena[l]=block+l*routed_cache_share(&m->cache);
@@ -185,6 +185,7 @@ static qx_model *open_model(void) {
     current=m;
     return m;
 }
+static qx_model *open_model(void) { return open_slots(SLOTS); }
 static void close_model(qx_model *m) {
     close_routed_pool(m);
     if (m->route_stage) qx_hmx_bank_close(&m->route_stage);
@@ -407,6 +408,33 @@ int main(void) {
         assert(m->cache.read_bytes==4*RECORD);
         close_model(m);
     }
+    /* The final hint occupies byte 75 of the existing 80-byte reply
+       payload. Do not overwrite READY or leave a pin at the next wait. */
+    assert(sizeof(qg_reply)==96 && QG_RESUME_REFS==44 && QG_PREDICT_MAX==36);
+    m=open_slots(44);layer=LAYERS-1;
+    wait=(qg_reply){.kind=QG_NEED_EXPERTS,.ticket=++ticket,.count=8,.pc=layer};
+    wait.value[QG_REPLY_PREDICT]=36;
+    wait.value[QG_REPLY_SAME_LAYER]=1;
+    ++m->cache.batch;
+    for (unsigned i=0;i<44;++i) {
+        int hit=0;
+        routed_slot *s=routed_cache_slot(&m->cache,layer,10+i,RECORD,&hit);
+        assert(s && !hit);
+        s->valid=1;
+        memset(routed_cache_data(s),10+i,RECORD);
+        if (i<8) wait.value[i]=qg_expert_key(layer,10+i);
+        else ((uint8_t *)(wait.value+QG_REPLY_PREDICT+1))[i-8]=10+i;
+    }
+    assert(!refill_layer(m,&wait,0,(qg_request){0},NULL,NULL,&bytes));
+    assert(m->pin_count==44 && bytes==44*sizeof(qg_expert_ref) && !ranges);
+    for (unsigned i=0;i<44;++i) {
+        const qg_expert_ref *r=(const qg_expert_ref *)payload(m)+i;
+        assert(r->spec.key==qg_expert_key(layer,10+i) && m->pins[i].slot->pins==1);
+        assert(m->cache.arena[layer][r->offset]==10+i);
+    }
+    assert(!release_pins(m) && !m->pin_count);
+    close_model(m);
+    puts("PASS 44 ordered hot pins in one fixed-size expert reply");
     puts("PASS idle readers finish two cold suffix records during demand, failed gap retries once");
     puts("PASS contiguous hot suffix, cold gap, late hits, all-hot and 14 pins");
     puts("PASS exact same-layer prefetch preserves pins and reads each record once");

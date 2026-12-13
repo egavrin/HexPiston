@@ -161,10 +161,10 @@ static void finish_token(graph *g,const qg_reply *reply,float *result) {
     memcpy(result,g->rows->result,sizeof(g->rows->result));
 }
 
-/* Replay two or five distinct rows. Compare every output after waiting
+/* Replay two, five or six distinct rows. Compare every output after waiting
    for the minimum, a partial extension or the full advertised window.
    An invalid suffix must leave the original wait usable. */
-static void replay_groups(unsigned rows,unsigned extra,float expected[5][QG_H]) {
+static void replay_groups(unsigned rows,unsigned extra,float expected[6][QG_H]) {
     graph *g=open_graph();
     g->running=QG_REPLAY_START;g->trunk_count=1;
     assert(!prepare_rows(g,rows));
@@ -191,9 +191,9 @@ static void replay_groups(unsigned rows,unsigned extra,float expected[5][QG_H]) 
     while (next.kind==QG_NEED_EXPERTS) {
         wait=next;
         unsigned n=wait.count,hints=wait.value[QG_REPLY_PREDICT];
-        /* All 32 advertised IDs can be hot while seven unadvertised
+        /* All 44 advertised IDs can be hot while three unadvertised
            IDs still need a read. In this case overlap the second wait. */
-        int full_window=calls==1 && rows==5 && extra==QG_PREDICT_MAX;
+        int full_window=calls==1 && rows==6 && extra==QG_PREDICT_MAX;
         assert(wait.value[QG_REPLY_READY]==(!calls || full_window));
         if (full_window) assert(!shared_calls);
         if (full_window || (!calls && extra && extra!=QG_PREDICT_MAX)) {
@@ -211,7 +211,8 @@ static void replay_groups(unsigned rows,unsigned extra,float expected[5][QG_H]) 
         }
         if (!calls) {
             if (rows==2) assert(n==2 && hints==14);
-            else assert(n==8 && hints==QG_PREDICT_MAX);
+            else if (rows==5) assert(n==3 && hints==36);
+            else assert(n==8 && hints==36);
         } else if (rows==2) assert(n==(16-e<QG_TOP?16-e:QG_TOP));
         assert(n && n<=QG_TOP && hints<=QG_PREDICT_MAX);
         const uint8_t *ids=(const uint8_t *)(wait.value+QG_REPLY_PREDICT+1);
@@ -242,15 +243,15 @@ static void replay_groups(unsigned rows,unsigned extra,float expected[5][QG_H]) 
         assert(!command(g,QG_REPLAY_RESUME,resume(&wait),refs,total*sizeof(*refs),&next,sizeof(next)));
         ++calls;
     }
-    assert(next.kind==QG_DONE && !g->running && extended_calls==(rows==2?16:39) && e==rows*QG_TOP && !g->batch->stage_remaining);
+    assert(next.kind==QG_DONE && !g->running && extended_calls==rows*QG_TOP-(rows>2) && e==rows*QG_TOP && !g->batch->stage_remaining);
     for (unsigned j=0;j<rows;++j) {
         if (!extra) memcpy(expected[j],g->rows[j].result,sizeof(expected[j]));
         else assert(!memcmp(expected[j],g->rows[j].result,sizeof(expected[j])));
     }
     assert(shared_calls==1);
     shared_bank=NULL;
-    if (!extra) assert(calls==(rows==2?3:5));
-    if (extra==QG_PREDICT_MAX) assert(calls==(rows==2?1:2));
+    if (!extra) assert(calls==(rows==2?3:6));
+    if (extra==QG_PREDICT_MAX) assert(calls==(rows==6?2:1));
     printf("replay rows=%u suffix=%u resumes=%u records=%u\n",rows,extra,calls,extended_calls);
     close_graph(g);
 }
@@ -500,12 +501,15 @@ int main(void) {
     close_graph(g);
 
     check_expert_work();
-    static float expected[5][QG_H];
+    static float expected[6][QG_H];
     for (unsigned extra=0;extra<=14;++extra) replay_groups(2,extra,expected);
     replay_groups(2,QG_PREDICT_MAX,expected);
     replay_groups(5,0,expected);
     replay_groups(5,3,expected);
     replay_groups(5,QG_PREDICT_MAX,expected);
+    replay_groups(6,0,expected);
+    replay_groups(6,24,expected);
+    replay_groups(6,QG_PREDICT_MAX,expected);
 
     /* A yield returns the workspace. */
     g=open_graph();
