@@ -193,6 +193,16 @@ static int step_plan(qx_dsp_context *ctx,graph *g,qg_reply *reply,qsa_input *qsa
         } else if (op==QG_COMPACT_MATRIX || op==QG_COMPACT_PARAM) {
             key=op==QG_COMPACT_MATRIX?p.layer:p.start; with_bank=1;
         }
+        if (op==QG_COMPACT_EXPERT && p.src==QG_EXPERTS && g->batch && g->batch->shared_ready) {
+            uint64_t t0=QG_CLOCK_US();
+            for (unsigned j=0;j<g->count;++j)
+                hyper_inject(g->rows[j].result,g->rows[j].shared,g->batch->shared_output+j*QG_H,QG_H);
+            g->service_us[QG_TIME_MOE]+=QG_CLOCK_US()-t0;
+            ++g->resident_experts;
+            g->batch->shared_ready=g->batch->checked=g->expert_cursor=0;
+            ++g->pc;
+            continue;
+        }
         int ready=op==QG_COMPACT_EXPERT && g->running==QG_DECODE_START && g->batch && g->batch->ready_mask;
         uint64_t merge_start=ready?QG_CLOCK_US():0;
         if (ready && merge_ready(g,p.src)) {
@@ -305,6 +315,13 @@ static int decode_command(qx_dsp_context *ctx,graph *g,unsigned op,qg_request p,
             /* A resume with references publishes the whole wait. Without bytes, inline publishes did it. */
             if (bytes && resume_refs(g,data,bytes)) return -1;
             if (g->batch->filled!=w->count) return -1;
+            /* A hot first pair skipped READY. When the host is fetching
+               a missing suffix, use this same RPC to cover that gap. */
+            if (bytes && w->value[QG_REPLY_SAME_LAYER] && w->value[QG_REPLY_READY] &&
+                !g->batch->shared_ready && g->batch->stage_remaining<w->count+w->value[QG_REPLY_PREDICT]) {
+                int rc=prepare_shared(ctx,g,g->plan[g->pc].p.layer);
+                if (rc) { g->poisoned=1; return rc; }
+            }
         } else if (w->kind==QG_YIELD) {
             if (bytes || w->pc!=g->pc) return -1;
         } else return -1;

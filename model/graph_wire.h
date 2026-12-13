@@ -106,7 +106,9 @@ enum { QG_TIME_HEAD,QG_TIME_DENSE,QG_TIME_MOE,QG_TIME_GDN,QG_TIME_QSA,QG_TIME_CO
    Slab waits still carry their explicit flat list of PLE IDs. */
 enum { QG_DONE, QG_NEED_TOKEN, QG_NEED_PLE, QG_NEED_BANK, QG_YIELD, QG_NEED_EXPERTS, QG_NEED_PLE_PANEL };
 /* A reply PC carries the held bit while the DSP holds the routed stage lease.
-   It carries the refused bit when a resume could not map its shared span. */
+   It carries the refused bit when a resume could not map its shared span.
+   READY counts resident experts available for overlap. Verify and replay
+   can offer just the shared expert, once per layer. */
 enum { QG_REPLY_READY=QG_TOP, QG_REPLY_STAGE_REFUSED=1u<<14, QG_REPLY_STAGE_HELD=1u<<15 };
 enum { QG_PUBLISH_INLINE=0, QG_PUBLISH_SHARED=2 };
 /* An expert wait carries optional read-ahead IDs, one byte each after

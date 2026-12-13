@@ -157,7 +157,7 @@ typedef struct {
     uint32_t length;
 } routed_stage_record;
 typedef struct {
-    /* READY runs only on ordinary decode. Verification instead needs a
+    /* Ordinary READY holds one output per expert. Verification uses a
        gather area for rows that selected the same expert. Both layouts
        retain the converted input until the next router resets prepared. */
     union {
@@ -171,7 +171,10 @@ typedef struct {
         };
     };
     unsigned prepared,checked,ready_called,ready_mask,filled,group_end,head_next_pc;
-    unsigned indexed;
+    /* The shared projection can finish while the host reads the first
+       routed records. It must survive every gather until the final add. */
+    float shared_output[QG_MTP_RESIDENT_ROWS*QG_H];
+    unsigned shared_ready,indexed;
 #ifdef __hexagon__
     qx_int_row *gate_rows;
     int gate_state;
@@ -1556,7 +1559,7 @@ static void route_scores(qx_dsp_context *ctx,float *scores,const float *x,const 
    owns only its partition of the output and reads the same six rows. */
 static __attribute__((noinline)) void route(qx_dsp_context *ctx,graph *g,const void *w,int bf16,uint32_t *ids) {
     if (g->batch) {
-        g->batch->indexed=g->batch->prepared=0;
+        g->batch->indexed=g->batch->prepared=g->batch->shared_ready=0;
 #ifdef __hexagon__
         g->batch->gate_state=0;
 #endif

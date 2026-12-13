@@ -363,6 +363,10 @@ static int read_layer(qx_model *m,const qg_reply *reply,routed_read jobs[QG_TOP]
         r->end=now();
         free(bounce);
     }
+    /* A verifier offers only its shared expert. Keep the existing
+       ordinary-decode hit counters separate and never spend a round
+       trip after a synchronous read, a slab refill or a hot prefix. */
+    if (pool && !usage && !jobs[0].data && reply->value[QG_REPLY_READY]==1) run_ready=1;
     double ready_start=now();int rc=0;uint32_t ready=0;
     if (run_ready && reply->value[QG_REPLY_READY]) {
         qg_request p={.layer=m->epoch,.start=m->position,.id=reply->ticket};

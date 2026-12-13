@@ -109,12 +109,17 @@ static int suspend_expert_group(graph *g,unsigned layer,qg_reply *reply) {
         g->batch->group_end=keys[n-1]-base;
         reply->count=n;
     }
+    /* The shared bank is immutable throughout this expert instruction.
+       Offer it on the first wait only, even when the batch spans several
+       host reads and partial resumes. */
+    if (!g->batch->checked && resident_slot(g,qg_expert_key(layer,QG_EXPERTS),QG_BANKS)!=QG_BANKS)
+        reply->value[QG_REPLY_READY]=1;
     g->batch->checked=1;
     if (next) {
         reply->value[QG_REPLY_PREDICT]=next;
         reply->value[QG_REPLY_SAME_LAYER]=1;
-        g->wait=*reply;
     }
+    g->wait=*reply;
     return 0;
 }
 static unsigned layer_misses(qx_dsp_context *ctx,graph *g,unsigned layer,qg_reply *reply) {
@@ -133,6 +138,26 @@ static unsigned layer_misses(qx_dsp_context *ctx,graph *g,unsigned layer,qg_repl
         reply->value[QG_REPLY_PREDICT]=predict_next_layer(ctx,g,(uint8_t *)(reply->value+QG_REPLY_PREDICT+1));
     }
     return n;
+}
+/* Project all rows while the host is filling cache slots. Keep the
+   contribution separate so rounding and expert order are unchanged. */
+static int prepare_shared(qx_dsp_context *ctx,graph *g,unsigned layer) {
+    routed_batch *b=g->batch;
+    if (!g->wait.value[QG_REPLY_READY] || b->shared_ready || !g->count || g->count>QG_MTP_RESIDENT_ROWS ||
+        layer<g->first || layer>g->last) return -1;
+    unsigned slot=resident_slot(g,qg_expert_key(layer,QG_EXPERTS),g->plan[g->pc].p.id);
+    if (slot==QG_BANKS || g->bank[slot].spec.kind!=QG_BANK_EXPERT) return -1;
+    compact_bank *bank=g->bank+slot;
+    uint64_t start=QG_CLOCK_US();
+    int rc=qx_dsp_compact_expert(ctx,g->count,prepare_expert_inputs(g),bank->data,bank->spec.type,b->shared_output);
+    if (rc) { g->poisoned=1; return rc; }
+    b->shared_ready=1;
+    bank->used=++g->bank_clock;
+    record_peak(g,qx_dsp_expert_heap_bytes(ctx));
+    unsigned ws=qx_dsp_workspace_bytes(ctx);
+    if (ws>g->peak_vtcm) g->peak_vtcm=ws;
+    g->service_us[QG_TIME_MOE]+=QG_CLOCK_US()-start;
+    return 0;
 }
 static int merge_ready(graph *g,unsigned expert) {
     routed_batch *b=g->batch;token_row *r=g->rows;
@@ -277,7 +302,14 @@ static int routed_command(qx_dsp_context *ctx,graph *g,unsigned op,qg_request p,
     } else if (p.start!=g->pos) return -1;
     unsigned layer=g->plan[g->pc].p.layer;
     if (op==QG_ROUTED_READY) {
-        if (g->running!=QG_DECODE_START || bytes || no!=4) return -1;
+        if (bytes || no!=4) return -1;
+        if (g->running==QG_VERIFY_START || g->running==QG_REPLAY_START) {
+            if (g->batch->filled) return -1;
+            int rc=prepare_shared(ctx,g,layer);
+            if (!rc) *(uint32_t *)out=1;
+            return rc;
+        }
+        if (g->running!=QG_DECODE_START) return -1;
         uint64_t t0=QG_CLOCK_US();int rc=compute_ready(ctx,g,layer,out);
         if (!rc) g->service_us[QG_TIME_MOE]+=QG_CLOCK_US()-t0;
         return rc;
