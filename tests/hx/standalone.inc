@@ -83,6 +83,7 @@ static const uint8_t *sim_expert;
 static size_t sim_bytes,sim_read;
 static unsigned sim_transfers,sim_start_fail,sim_wait_fail;
 static unsigned sim_fail_after,sim_overlap,sim_worker_runs,sim_async_jobs;
+static int sim_poison_dma;
 static qx_dma *sim_pending;
 static uint8_t *sim_dst;
 static size_t sim_from,sim_length;
@@ -94,6 +95,9 @@ int qx_dma_start64(qx_dma *d,uint64_t s,void *v,size_t gb,size_t vo,size_t n) {
     sim_pending=d;
     ++sim_transfers;
     sim_dst=(uint8_t *)v+vo;
+    /* A DMA write can destroy the previous record immediately. Its
+       replacement is not guaranteed to be complete until the wait. */
+    if (sim_poison_dma) memset(sim_dst,0xc3,n);
     sim_from=(size_t)(s-SIM_EXPERT_VA);
     sim_length=n;
     d->active=1;

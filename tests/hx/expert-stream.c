@@ -49,7 +49,7 @@ static void setup(unsigned m,unsigned gap) {
             r->route[k]=0.12f*(k+1);
         }
         if (j%2) r->experts[2]=230;
-        if (gap) r->experts[N]=10;
+        if (gap) r->experts[N]=gap==1?10:35;
     }
     for (unsigned i=0;i<N;++i) {
         routed_stage_record *r=batch.stage+N-1-i;
@@ -65,7 +65,7 @@ static void setup(unsigned m,unsigned gap) {
 static void check(unsigned m,unsigned grant,unsigned gap) {
     qx_dsp_context ctx={0};
     setup(m,gap);
-    unsigned n=gap?2:N;
+    unsigned n=gap?gap+1:N;
     for (unsigned i=0;i<n;++i) assert(!expert(&ctx,&g,ids[i],weights[i],types,0,BYTES));
     for (unsigned j=0;j<m;++j) {
         memcpy(expected[j],rows[j].result,sizeof(expected[j]));
@@ -81,6 +81,7 @@ static void check(unsigned m,unsigned grant,unsigned gap) {
     available=grant;
     int enabled=0;
     assert(!qx_dsp_gdn_workspace(&ctx,&enabled) && enabled && ctx.vtcm_bytes==grant);
+    uint64_t callbacks=worker_cycles;
     uint64_t start=hexagon_sim_read_pcycles();
     for (unsigned i=0;i<n;) {
         g.expert_cursor=ids[i];
@@ -99,17 +100,20 @@ static void check(unsigned m,unsigned grant,unsigned gap) {
     printf("expert_stream m=%u grant=%u records=%u transfers=%u overlap=%u cycles=%llu\n",
            m,grant,n,sim_transfers,sim_overlap,elapsed);
     printf("expert union launches=%u records=%u rows=%u\n",sim_worker_runs,n,m);
+    printf("union callbacks=%llu\n",(unsigned long long)(worker_cycles-callbacks));
     if (grant==VTCM_BYTES && n==4) assert(sim_worker_runs<=6+(m>1));
+    if (grant==(4u<<20) && n==4) assert(sim_worker_runs<=7+(m>1));
+    if (grant>=(4u<<20) && n==3) assert(sim_worker_runs<=5+(m>1));
     if (grant>=4u<<20) assert(sim_transfers==n && sim_overlap>=n-1);
     else assert(sim_transfers>n && !sim_overlap);
     assert(!qx_dsp_release(&ctx));
 }
 /* A union larger than the VTCM ring. Three experts share some
    rows, while others are selected by just one of the six tokens. */
-static void check_union(unsigned records,unsigned fail_after) {
+static void check_union(unsigned grant,unsigned records,unsigned fail_after,int timeout) {
     enum { M=6 };
     assert(records>=QG_TOP && records<=13);
-    available=VTCM_BYTES;
+    available=grant;
     qx_dsp_context ctx={0};
     setup(M,0);
     for (unsigned j=0;j<M;++j)
@@ -136,13 +140,21 @@ static void check_union(unsigned records,unsigned fail_after) {
     }
     ctx=(qx_dsp_context){.expert_dma=&bulk,.stream_dma=stream,.stream_rows=counts};
     int enabled=0;
-    assert(!qx_dsp_gdn_workspace(&ctx,&enabled) && enabled && ctx.vtcm_bytes==VTCM_BYTES);
+    assert(!qx_dsp_gdn_workspace(&ctx,&enabled) && enabled && ctx.vtcm_bytes==grant);
     sim_transfers=sim_read=sim_overlap=sim_worker_runs=0;
     sim_async_jobs=0;
-    sim_fail_after=fail_after;sim_start_fail=fail_after!=0;
+    sim_poison_dma=grant==(4u<<20);
+    sim_fail_after=fail_after;sim_start_fail=fail_after && !timeout;sim_wait_fail=timeout;
     int rc=consume_stage_expert(&ctx,&g,batch.stage+records-1,0);
     if (fail_after) {
-        assert(rc && sim_transfers==fail_after && !sim_pending && !bulk.active);
+        assert(rc && sim_transfers==fail_after+timeout);
+        assert(batch.stage_remaining==records && !g.resident_experts);
+        if (timeout) {
+            assert(sim_pending==&bulk && bulk.active && qx_dsp_release(&ctx)==AEE_EBADSTATE);
+            sim_wait_fail=0;
+            assert(!qx_dma_wait(&bulk,100000));
+        }
+        assert(!sim_pending && !bulk.active);
         for (unsigned j=0;j<M;++j)
             for (unsigned i=0;i<QG_H;++i)
                 assert(rows[j].result[i]==(float)(1+j+i%7)*-0.03125f);
@@ -151,15 +163,18 @@ static void check_union(unsigned records,unsigned fail_after) {
         assert(!rc && !batch.stage_remaining && g.resident_experts==records);
         assert(g.expert_cursor==records-1 && sim_transfers==records);
         assert(sim_read==records*BYTES && counts[2]==records*3072 && !counts[3]);
-        assert(sim_worker_runs<=records+3 && sim_overlap>=records-1);
-        /* A complete DMA record overlaps each of the matrix steps.
-           The short middle transformation is independent of that step. */
-        assert(!worker_count || sim_async_jobs==records+2);
+        /* On a short grant every third down matrix must retire before
+           the same slot can receive another full DMA record. */
+        unsigned gaps=grant==(4u<<20)?(records-1)/3:0;
+        assert(sim_worker_runs<=records+3+gaps && sim_overlap>=records-1);
+        assert(!worker_count || sim_async_jobs==records+2+gaps);
         for (unsigned j=0;j<M;++j) assert(!memcmp(rows[j].result,expected[j],sizeof(expected[j])));
         verify_gate(M);
-        printf("PASS ordered union rows=%u records=%u launches=%u overlap=%u\n",M,records,sim_worker_runs,sim_overlap);
+        printf("PASS ordered union rows=%u records=%u launches=%u overlap=%u grant=%u\n",
+               M,records,sim_worker_runs,sim_overlap,grant);
     }
-    assert(!pending && ctx.vtcm_bytes==VTCM_BYTES && !ctx.expert_gate_rows);
+    sim_poison_dma=0;
+    assert(!pending && ctx.vtcm_bytes==grant && !ctx.expert_gate_rows);
     assert(ctx.expert_dma==&bulk && ctx.stream_dma==stream);
     assert(!qx_dsp_release(&ctx));
 }
@@ -307,6 +322,8 @@ int main(void) {
     check(5,VTCM_BYTES,0);
     worker_count=4;
     check(3,VTCM_BYTES,1);
+    check(3,VTCM_BYTES,2);
+    check(6,4u<<20,2);
     check(1,3u<<20,0);
     /* A failed quantization stays declined for this set. A new router
        must clear the decline and invalidate earlier successful rows. */
@@ -324,11 +341,17 @@ int main(void) {
     verify_gate(3);
     route(&ctx,&g,router,0,NULL);
     assert(!batch.gate_state);
-    check_union(13,0);
-    check_union(13,5);
+    check_union(VTCM_BYTES,13,0,0);
+    check_union(VTCM_BYTES,13,5,0);
     worker_count=8;
-    check_union(11,0);
-    check_union(13,12);
+    check_union(VTCM_BYTES,11,0,0);
+    check_union(VTCM_BYTES,13,12,0);
+    worker_count=4;
+    check_union(4u<<20,13,0,0);
+    check_union(4u<<20,8,3,0);
+    check_union(4u<<20,8,6,1);
+    worker_count=0;
+    check(1,4u<<20,2);
     worker_count=4;
     failures();
     check_slab(VTCM_BYTES,1,257);
