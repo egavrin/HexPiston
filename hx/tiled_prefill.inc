@@ -300,7 +300,15 @@ static int project_tiled(qx_dsp_context *ctx,unsigned type,unsigned m,unsigned n
     /* The original non-streaming path still works with a smaller grant. */
     int rc=acquire(ctx,depth,HMX_WORKSPACE);
     if (rc) return -1;
-    uintptr_t offset=(((uintptr_t)ctx->vtcm+3*TILE+DEEP_BYTES-1)&~(uintptr_t)(DEEP_BYTES-1))-(uintptr_t)ctx->vtcm;
+    /* Every deep activation/weight pair must fit on its respective
+       VTCM page. Round the bank start to the burst size and require that
+       size to divide the depth. Both expert stages share the pair bank. */
+    unsigned alignment=DEEP_BYTES;
+    if (ctx->vtcm_page>=DEEP_MAX*TILE && ctx->vtcm_bytes>=HMX_WORKSPACE)
+        alignment=DEEP_MAX*TILE;
+    uintptr_t offset=(((uintptr_t)ctx->vtcm+3*TILE+alignment-1)&~(uintptr_t)(alignment-1))-(uintptr_t)ctx->vtcm;
+    unsigned burst=alignment/TILE;
+    while (depth%burst) burst/=2;
     /* Gate/up tiles live after the first projection's activations. The
        next projection packs its smaller input below them before reusing
        that storage for weights. Both calls share a locked VTCM grant. */
@@ -341,6 +349,9 @@ static int project_tiled(qx_dsp_context *ctx,unsigned type,unsigned m,unsigned n
     HVX_Vector *table=norm?activation_region(ctx,(const uint8_t *)(outputs+2*output_words)):NULL;
     prefill_output previous={0};
     prefill_job jobs[2];
+    /* The bias and conversion remain constant across every output tile.
+       Workers only use HVX and cannot change the HMX register set. */
+    Q6_bias_mxmem2_A(ctx->vtcm+2*TILE);
     for (unsigned first=0,bank=0;;first+=batch,bank^=1) {
         prefill_work work={.previous=previous};
         if (first<columns) {
@@ -365,17 +376,18 @@ static int project_tiled(qx_dsp_context *ctx,unsigned type,unsigned m,unsigned n
             for (unsigned j=0;j<ready->panels;++j) {
                 const uint16_t *weight=ready->dst+j*stripe_words;
                 for (unsigned p=0;p<panels;++p) {
+                    /* Whole depth stripes are contiguous in both banks.
+                       Keep the channel order and clear only between outputs. */
+                    const uint16_t *activation=a+p*stripe_words;
                     Q6_mxclracc_hf();
-                    for (unsigned t=0;t<depth;t+=DEEP_GROUP)
-                        hmx_mac_deep(a+p*stripe_words+t*(TILE/2),weight+t*(TILE/2));
+                    for (unsigned t=0;t<depth;t+=burst)
+                        hmx_mac_span(activation+t*(TILE/2),weight+t*(TILE/2),burst);
                     ctx->tiles+=depth;
                     unsigned col=(first-batch+j)*WIDTH;
                     if (stage==PREFILL_GATE_UP) {
-                        Q6_bias_mxmem2_A(ctx->vtcm+2*TILE);
                         Q6_mxmem_AR_after_hf(pairs+(p*n+col)*WIDTH,0);
                         __asm__ volatile("" ::: "memory");
                     } else if (dst && n-col>=WIDTH) {
-                        Q6_bias_mxmem2_A(ctx->vtcm+2*TILE);
                         Q6_mxmem_AR_after_hf(dst+(j*panels+p)*(TILE/2),0);
                         __asm__ volatile("" ::: "memory");
                     } else if (rows) {

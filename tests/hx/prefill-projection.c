@@ -3,6 +3,7 @@
    them and running the original FP16 matrix routine. The simulator supplies a
    single HMX context, and no Android, QuRT scheduler or FastRPC service. */
 #define QX_SIM_HMX
+#define QX_SIM_TABLE_PAGES
 #define QX_SIM_EXTENDED
 #define QX_SIM_TIME_WORKERS
 #include "standalone.inc"
@@ -354,6 +355,15 @@ int main(void) {
     qx_dsp_context ctx={0};
     int enabled;
     assert(!qx_dsp_dense64_workspace(&ctx,2048,&enabled) && enabled && ctx.vtcm==vtcm);
+    /* At a 16 KiB offset a 32-crouton burst for this shape crosses
+       a simulator page. Exercise both the verified and old grant paths. */
+    assert(ctx.vtcm_page>=65536);
+    projection(&ctx,10,128,256,2048,8);
+    unsigned page=ctx.vtcm_page;
+    ctx.vtcm_page=0;
+    projection(&ctx,10,128,256,2048,8);
+    ctx.vtcm_page=page;
+    seed=27;
     /* Multiple full banks, a final four-channel tail, an odd last row,
        a partial bank and a grant too small for extra output tiles. */
     projection(&ctx,8,65,1060,256,8);

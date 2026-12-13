@@ -27,7 +27,7 @@ enum { MIN_WORKSPACE=4*TILE, MAX_WORKSPACE=1u<<20 };
 enum { HMX_WORKSPACE=2u<<20, STREAM_WORKSPACE=8u<<20 };
 
 enum { IQ4_NARROW_ROWS=3, IQ4_GROUPS=256/WIDTH };
-enum { DEEP_GROUP=8, DEEP_BYTES=DEEP_GROUP*TILE };
+enum { DEEP_GROUP=8, DEEP_BYTES=DEEP_GROUP*TILE, DEEP_MAX=32 };
 
 static int request_workspace(qx_dsp_context *ctx,unsigned bytes,unsigned page) {
     int rc=HAP_compute_res_attr_init(&ctx->res);
@@ -177,14 +177,19 @@ __attribute__((noinline)) static void hmx_mac(const uint16_t *act,const uint16_t
     __asm__ volatile("" ::: "memory");
 }
 
-__attribute__((noinline)) static void hmx_mac_deep(const uint16_t *act,const uint16_t *weight) {
-    /* v81 HMX manual §4.2.2 uses a crouton count and the regular activation mask. */
-    unsigned activation_control=((DEEP_GROUP-1)<<11)|(14u<<7)|(31u<<2);
-    unsigned weight_range=DEEP_BYTES-1;
+/* Hexagon v81 HMX manual §4.2.1. The deep instruction accepts 1..32
+   adjacent activation tiles. The weight range must end at the same depth. */
+static inline void hmx_mac_span(const uint16_t *act,const uint16_t *weight,unsigned count) {
+    unsigned activation_control=((count-1)<<11)|(14u<<7)|(31u<<2);
+    unsigned weight_range=count*TILE-1;
     __asm__ volatile("{ activation.hf = mxmem(%0,%2):deep\n\t"
                      "  weight.hf = mxmem(%1,%3) }"
                      : : "r"((uintptr_t)act),"r"((uintptr_t)weight),
                          "r"(activation_control),"r"(weight_range) : "memory");
+}
+
+__attribute__((noinline)) static void hmx_mac_deep(const uint16_t *act,const uint16_t *weight) {
+    hmx_mac_span(act,weight,DEEP_GROUP);
 }
 
 static void gdn_hmx_clear(void) { Q6_mxclracc_hf(); }
