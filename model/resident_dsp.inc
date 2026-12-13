@@ -134,6 +134,10 @@ static int step_plan(qx_dsp_context *ctx,graph *g,qg_reply *reply,qsa_input *qsa
     void *state=g;
     uint64_t start=QG_CLOCK_US();
     unsigned progressed=0,qsa_end=0;
+#ifdef __hexagon__
+    /* Only consecutive operations in this uninterrupted run share inputs. */
+    if (g->batch) g->batch->dense_next_pc=0;
+#endif
     unsigned end_pc=g->running==QG_REPLAY_START?g->trunk_count:g->plan_count;
     while (g->pc<end_pc) {
         if (progressed && QG_CLOCK_US()-start>=UINT64_C(4000000)) {

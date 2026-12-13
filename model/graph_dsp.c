@@ -178,6 +178,7 @@ typedef struct {
 #ifdef __hexagon__
     qx_int_row *gate_rows;
     int gate_state;
+    unsigned dense_next_pc;
 #endif
     uint8_t selected[QG_EXPERTS];
     routed_stage_record stage[QG_RESUME_REFS];
@@ -840,13 +841,35 @@ static int matrix(qx_dsp_context *ctx,graph *g,const qg_request *p,const void *w
     if (g->capture && slab) reduce_head=0;
 #endif
     qx_q5_head_pick pick;
-    unsigned input_bytes=slab || scratch || (qsa && qsa->input) ? 0 : 2*m*k;
-    uint16_t *a=slab?slab->head_input:scratch?scratch->head_input:
+    uint16_t *dense_input=NULL;
+    float *dense_output=NULL;
+#ifdef __hexagon__
+    /* A resident expert always follows its router directly. Between layers
+       the optional gate allocation is idle. Borrow it for a complete matrix,
+       leaving QSA panels and head windows with their own lifetimes. */
+    routed_batch *b=g->batch;
+    if (!p->flag && !qsa && b && b->gate_rows && !b->stage_remaining &&
+        m<=QG_MTP_RESIDENT_ROWS && g->plan && g->pc<g->plan_count &&
+        (g->running==QG_DECODE_START || g->running==QG_VERIFY_START || g->running==QG_REPLAY_START)) {
+        unsigned offset=(2*m*k+127u)&~127u;
+        if (offset+4*m*n<=2*QG_MTP_RESIDENT_ROWS*sizeof(qx_int_row)) {
+            dense_input=(uint16_t *)b->gate_rows;
+            dense_output=(float *)((uint8_t *)b->gate_rows+offset);
+            b->gate_state=0;
+            if (g->pc && b->dense_next_pc==g->pc) {
+                const qg_request *prev=&g->plan[g->pc-1].p;
+                reuse_input=prev->src==p->src && prev->cols==k;
+            }
+        }
+    }
+#endif
+    unsigned input_bytes=slab || scratch || dense_input || (qsa && qsa->input) ? 0 : 2*m*k;
+    uint16_t *a=slab?slab->head_input:scratch?scratch->head_input:dense_input?dense_input:
                 qsa && qsa->input?qsa->input:graph_malloc(g,input_bytes);
-    float *y=reduce_head?NULL:scratch?scratch->logits:graph_malloc(g,4*m*n);
+    float *y=reduce_head?NULL:scratch?scratch->logits:dense_output?dense_output:graph_malloc(g,4*m*n);
     int rc=-2;
     if (a && (y || reduce_head)) {
-        record_peak(g,input_bytes+(reduce_head || scratch?0:m*n*4u)+(!head && !dense_version ? 32*k*2 : 0));
+        record_peak(g,input_bytes+(reduce_head || scratch || dense_output?0:m*n*4u)+(!head && !dense_version ? 32*k*2 : 0));
         rc=0;
         if (!reuse_input && (!qsa || !qsa->input)) {
             if (slab) slab->head_panel.input=NULL;
@@ -911,8 +934,11 @@ static int matrix(qx_dsp_context *ctx,graph *g,const qg_request *p,const void *w
         }
         if (!rc && !p->flag) matrix_output(ctx,g->rows,p,m,y);
     }
-    if (!slab && !scratch && (!qsa || !qsa->input)) free(a);
-    if (!scratch) free(y);
+#ifdef __hexagon__
+    if (dense_input && !rc && p->src!=p->dst) b->dense_next_pc=g->pc+1;
+#endif
+    if (!slab && !scratch && !dense_input && (!qsa || !qsa->input)) free(a);
+    if (!scratch && !dense_output) free(y);
     return rc;
 }
 
