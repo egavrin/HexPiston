@@ -4,7 +4,25 @@ The goals are 30 committed decode tokens/s and 500 prompt tokens/s. **Both remai
 
 ## OPPO Find N6 measurements
 
-Each [run](results/oppo-prefill.csv) used the same CPH2765, v5 Q3_K pack, tokenizer and 2,040 MiB expert cache except for the two `draft-3440` runs at 3,440 MiB. The first prediction counts toward prefill. Time includes host reads, DSP work and the output head. It excludes process and model startup. Each process started fresh. Android reported thermal status 0 before and after each run. File cache and temperature varied.
+Each [run](results/oppo-prefill.csv) used the same CPH2765, v5 Q3_K pack, tokenizer and 2,040 MiB expert cache except for cases with `3440` in their names, which used 3,440 MiB. The first prediction counts toward prefill. Time includes host reads, DSP work and the output head. It excludes process and model startup. Each process started fresh. Android reported thermal status 0 before and after each run. File cache and temperature varied.
+
+### Long context with and without DFlash2
+
+The same OPPO ran `5792ae3` with 3,340 input tokens, 3,440 MiB of expert cache and 129 predictions. The first prediction ends prefill. Decode includes all work for the next 128 tokens. All 129 IDs and output bytes matched the target for each input.
+
+| Input | Mode | Prefill, tokens/s | Decode, tokens/s |
+|---|---|---:|---:|
+| README | DFlash2 Q4_K | 316.18 | 17.66 |
+| README | Target alone | 313.64 | 8.81 |
+| README | DFlash2 Q4_K, repeats | 305.63 / 301.63 | 17.49 / 17.26 |
+| Library log in Russian | DFlash2 Q4_K | 301.41 | 11.04 |
+| Library log in Russian | Target alone | 296.01 | 8.89 |
+
+The model continues the README instead of summarizing it. It accepts 97 of 104 proposals over 30 rounds, then takes one final unassisted step. The 17 six-position rounds emit 101 tokens out of 102 positions. Even at six tokens every round, their mean 289 ms would limit decode to 20.7 tokens/s. The library task accepts 58 of 78 proposals in 70 rounds, including 27 anchor-only rounds. At this length, changing the text changes the speedup from about 2× to 1.24× on the first runs.
+
+A separate instrumented pass on the README gave 296.95 / 17.26 tokens/s. Of 11.248 s through the first prediction, 2.952 s went to dense projections, 2.308 s to routing and experts, 1.425 s to GDN, 1.220 s to sparse attention and 2.059 s to other DSP work including the head. The remaining 1.284 s includes transport. Storage overlaps DSP work. At 500 tokens/s the entire pass must fit in 6.680 s.
+
+Generate the inputs with `throughput-prompts.py`. Run `oppo-bench.py` on `p3340.txt` and `p3340-city.txt` with `--cache-mib 3440 --count 129`, using a fresh output directory for each invocation. Run the target first and pass its `result.json` as `--golden` with `--draft` for the paired comparison.
 
 ### Current prefill
 
@@ -26,29 +44,7 @@ For an 8 MiB grant with large pages, the 8,192-to-260 projections keep all nine 
 
 `79cfbe9` unpacks four Q3_K groups from each pair of packed vectors. In the v81 `hx/prefill-tiles` simulation, aligned Q3_K expansion fell from 6,135 to 3,237 cycles at K=512 and from 24,009 to 12,417 at K=2,048. All 40 cases passed. The phone measurement combines this change with buffer reuse and QSA selection.
 
-### Earlier prefill results on 3,340 tokens
-
-The table uses the target alone and 33 predictions. Every input ID, output ID and output byte matched `5594f3a`. That control is an earlier build from this branch.
-
-| Build | Change | Prefill, s | Prompt tokens/s |
-|---|---|---:|---:|
-| `5594f3a` | Control | 21.957 | 152.12 |
-| `734ab5a` | Route four rows at a time in VTCM | 19.475 | 171.50 |
-| `0990e5a` | Reuse paired Gated DeltaNet states across eight causal rows | 18.137 | 184.16 |
-| `fbb0096` | Read the next weight window while the DSP runs | 17.268 / 17.305 | 193.42 / 193.01 |
-| `877352d` | Apply the four mixing gates in wider stripes | 16.191 / 16.666 / 16.444 | 206.29 / 200.41 / 203.11 |
-| `92efcc3` | Prepare expert row descriptors while grouping tokens | 15.949 / 15.620 | 209.42 / 213.83 |
-| `b3e8c54` | Keep scalar activation reads in cacheable memory | 15.418 / 15.077 | 216.63 / 221.53 |
-| `67ccd95` | Fetch all six GDN slices one block ahead | 14.778 / 14.560 | 226.01 / 229.40 |
-| `2144108` | Keep a lone staged expert in VTCM | 14.602 / 14.757 | 228.73 / 226.33 |
-| `8931091` | Allow a single expert to span the grouping limit | 14.174 / 14.591 | 235.64 / 228.91 |
-| `a76487a` | Prepare shared RoPE angles in parallel | 13.911 / 14.200 | 240.09 / 235.21 |
-| `48b41da` | Queue the next two expert groups while the DSP runs | 13.360 / 13.714 | 250.00 / 243.54 |
-| `ca389dc` | Fetch each worker's share of dense weights into L2 | 13.042 / 13.350 | 256.11 / 250.19 |
-
-At `ca389dc` the 77 and 1,224-token prompts took 2.477 and 6.381 s (31.09 and 191.83 tokens/s). On 3,340 tokens the previous build ran at 247.17 tokens/s between the two new runs. The goal of 500 tokens/s requires 6.680 s. A separate trace at `48b41da` measured 104 ms of reader stalls, down from 879 ms. DSP work took 12.71 s, including 3.85 s for experts and routing, 2.90 s for dense projections, 2.37 s for Gated DeltaNet and 1.27 s for sparse attention.
-
-The DSP knows which experts the current layer needs. It returns up to 16 future IDs in the existing reply. On prompts of at least 1,024 tokens the host also reads up to 36 low-numbered experts of the next layer before it knows the routing. These guesses cost an extra 107 MB on 3,340 tokens and 219 MB on 1,224 in the trace. The latter prompt also passed with just 720 MiB of cache (171.68 tokens/s).
+[Earlier measurements](https://github.com/egavrin/HexPiston/blob/7bab4d8f480ba9e3416c1fac783f9bccf8693f7b/tests/model/throughput.md#earlier-prefill-results-on-3340-tokens) cover the changes from 152.12 to 250.00 prompt tokens/s on 3,340 tokens. All 33 IDs and bytes in those runs match the earlier `5594f3a` control.
 
 ### Target verification on 1,224 input tokens
 
@@ -120,7 +116,7 @@ The first pass runs the baseline, the new target alone and the new target with t
 
 `comparison.json` records raw rates, repeat numbers and speedups over the baseline. Each subdirectory holds the exact command, device and binary details, raw bytes, logs, timestamps, IDs and battery and thermal snapshots when available. A successful comparison requires matching output IDs and bytes between the **new target** and its speculative run. Baseline differences are recorded separately because attention arithmetic can change an argmax near a tie. The pass flag covers correctness and capture integrity. Check the two throughput flags separately.
 
-For individual runs, create the same inputs with `python3 tests/model/throughput-prompts.py /tmp/qx-inputs`. The longer prompts use a byte range from the baseline README so that later edits do not change the task. These are local prompts with fixed lengths. They do not reproduce another runtime's input text.
+For individual runs, create the same inputs with `python3 tests/model/throughput-prompts.py /tmp/qx-inputs`. The original longer prompts use a byte range from the baseline README so that later edits do not change the task. These are local prompts with fixed lengths. They do not reproduce another runtime's input text.
 
 The first prediction follows prefill. Count it once. For 33 predictions, decode throughput is `32 / (time[32] - time[0])`. This charges the engine for rejected work, read misses, draft inference and prefix recovery. Report prefill as `prompt_tokens / prefill_wall_s` together with startup and time to first prediction. Record failed runs and mismatches. A matched run below either threshold still reports its measured rates and separate goal flags in `result.json`.
 
@@ -159,7 +155,7 @@ python3 tests/model/loopback/run.py "${common[@]}" --count 33 --out /tmp/qx-long
 python3 tests/model/loopback/check-v5.py /tmp/qx-short /tmp/qx-long
 ```
 
-The CPU target and Q4_K draft at both `48b41da` and `2bd3c48` matched all 1,139 predictions and output bytes on the 19 prompts. The checker compares each mode independently with the frozen master. The [earlier report](https://github.com/egavrin/HexPiston/blob/81d6a78d051af994efb41e15c6cba9ada7f40e16/tests/model/throughput.md) includes draft calibration, expert cache experiments, embedding reads and individual simulator cycle counts.
+The CPU target and Q4_K draft at `48b41da`, `2bd3c48` and `5792ae3` matched all 1,139 predictions and output bytes on the 19 prompts. The checker compares each mode independently with the frozen master. The [earlier report](https://github.com/egavrin/HexPiston/blob/81d6a78d051af994efb41e15c6cba9ada7f40e16/tests/model/throughput.md) includes draft calibration, expert cache experiments, embedding reads and individual simulator cycle counts.
 
 ### Expert cache calibration
 

@@ -2,6 +2,7 @@
 """Recreate fixed raw prompts in a new directory. Preserve every UTF-8 byte."""
 import argparse
 from pathlib import Path
+import random
 import subprocess
 
 BASE = "8738cd4ce2faf0475d8ab71b2089c96e9e5ed5e9"
@@ -32,6 +33,35 @@ PROMPTS = {
 }
 
 
+def library_log():
+    """A second 3,340-token task that asks for analysis of synthetic data."""
+    rng = random.Random(191223)
+    branches = ("Речной", "Садовый", "Восточный", "Северный", "Маяк", "Парк")
+    capacities = (60, 75, 90, 42, 56, 76)
+    events = ("—",) * 5 + ("ремонт", "новые книги", "лекция", "мастерская", "клуб читателей",
+                           "выставка", "экскурсия для школьников")
+    text = """Городская библиотека за год открыла несколько новых залов. В таблице приведена часть условных данных за весну. Система учитывает входы через турникеты, отдельно фиксирует выдачу книг и вручную считает места, занятые в полдень. Если в зале проходила встреча, в журнале есть короткая отметка. В выходные библиотека работала шесть часов, в остальные дни десять. Повторный вход одного человека мог быть учтён несколько раз.
+
+Дата,филиал,входы,выдано книг,мест занято,мест всего,событие
+"""
+    for i in range(121):
+        day, branch = divmod(i, len(branches))
+        event = rng.choice(events)
+        visits = rng.randint(83, 292) + (43 if event not in ("—", "ремонт") else 0)
+        books = rng.randint(21, 101)
+        capacity = capacities[branch]
+        seats = round(capacity * rng.uniform(0.34, 1.04))
+        if event in ("лекция", "клуб читателей"):
+            seats += 12
+        text += f"{day + 1:02d}.03,{branches[branch]},{visits},{books},{min(seats, capacity)},{capacity},{event}\n"
+    return text + """
+Задание для аналитика. Подготовьте записку для директора библиотеки на русском языке. Найдите признаки нехватки мест и назовите два конкретных дня, которые стоит проверить в первую очередь. Объясните, почему число проходов через турникет само по себе не доказывает нехватку мест. Какие ещё данные нужно собирать перед изменением графика? Опирайтесь на журнал, укажите ограничения данных и предложите проверяемый эксперимент на следующий месяц.
+
+Аналитическая записка
+
+"""
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("out", type=Path, help="new output directory")
@@ -41,6 +71,7 @@ def main():
     prompts = dict(PROMPTS)
     prompts["p1224"] = INTRO + readme[:2443].decode() + "during this week." + TASK
     prompts["p3340"] = INTRO + readme[:9658].decode() + "." + TASK
+    prompts["p3340-city"] = library_log()
     args.out.mkdir(parents=True, exist_ok=False)
     for name, text in prompts.items():
         (args.out / (name + ".txt")).write_bytes(text.encode("utf-8"))
