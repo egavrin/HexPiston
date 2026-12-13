@@ -188,6 +188,7 @@ typedef struct {
     uint32_t ple_ids[QG_MTP_RESIDENT_ROWS*16], ple_missing[16];
     struct { uint32_t key; uint8_t raw[2*QG_H]; } tokens[QG_TOKEN_CACHE];
     struct { uint32_t key; uint8_t raw[136]; } ple_cache[QG_PLE_CACHE];
+    uint16_t ple_bucket[2*QG_PLE_CACHE],ple_link[QG_PLE_CACHE];
     unsigned ple_next;
 
     prefill_slab *slab;
@@ -516,14 +517,28 @@ static void remember_token(graph *g,unsigned token,const uint8_t *raw) {
     unsigned i=token%QG_TOKEN_CACHE;
     memcpy(g->tokens[i].raw,raw,2*QG_H); g->tokens[i].key=token+1;
 }
+/* One-based links leave zero as the empty value in a fresh graph. The
+   index only speeds up lookup. Cache contents still follow FIFO order. */
+_Static_assert(QG_PLE_CACHE && !(QG_PLE_CACHE&(QG_PLE_CACHE-1)) &&
+               QG_PLE_CACHE<=UINT16_MAX,"PLE index needs a power of two and 16-bit links");
+static unsigned ple_hash(uint32_t id) {
+    return (id*UINT32_C(2654435761))>>(32-__builtin_ctz(2*QG_PLE_CACHE));
+}
 static const uint8_t *cached_ple(graph *g,uint32_t id) {
-    for (unsigned i=0;i<QG_PLE_CACHE;++i)
-        if (g->ple_cache[i].key==id+1) return g->ple_cache[i].raw;
+    for (unsigned p=g->ple_bucket[ple_hash(id)];p;p=g->ple_link[p-1])
+        if (g->ple_cache[p-1].key==id+1) return g->ple_cache[p-1].raw;
     return NULL;
 }
 static void remember_ple(graph *g,uint32_t id,const uint8_t *raw) {
     if (cached_ple(g,id)) return;
     unsigned i=g->ple_next++%QG_PLE_CACHE;
+    if (g->ple_cache[i].key) {
+        uint16_t *p=g->ple_bucket+ple_hash(g->ple_cache[i].key-1);
+        while (*p!=i+1) p=g->ple_link+(*p-1);
+        *p=g->ple_link[i];
+    }
+    unsigned h=ple_hash(id);
+    g->ple_link[i]=g->ple_bucket[h];g->ple_bucket[h]=i+1;
     memcpy(g->ple_cache[i].raw,raw,136); g->ple_cache[i].key=id+1;
 }
 
