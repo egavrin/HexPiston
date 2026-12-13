@@ -52,7 +52,7 @@ def main():
     ap.add_argument("--candidate", required=True, help="remote directory for the candidate pair")
     ap.add_argument("--revision", default="HEAD", help="candidate git revision")
     ap.add_argument("--pack", required=True, help="remote v5 pack")
-    ap.add_argument("--draft", required=True, help="remote Q8 draft")
+    ap.add_argument("--draft", required=True, help="remote QXDFL2 draft pack (Q8_0 v1 or Q4_K v2)")
     ap.add_argument("--cache-mib", type=int, default=2040, help="candidate budget, defaults to baseline size")
     ap.add_argument("--count", type=int, default=33)
     ap.add_argument("--repeat", type=int, default=2)

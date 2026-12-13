@@ -75,6 +75,17 @@ For intermediate values, use `qx-expert` and its matching DSP module from `build
 
 ## Build and run the text graph
 
+Fetch the [pinned Qwen4 vocabulary](https://huggingface.co/Qwen/Qwen4-35B-A3B/tree/c93e56b88723044caa5fb44d752795e41f7a0cc8) from the project root. Git ignores this file. The Android binary and the Linux reference both check the same vocabulary.
+
+```sh
+tok=c93e56b88723044caa5fb44d752795e41f7a0cc8
+vocab=tokenizer/assets/tiktoken.model
+if [ ! -f "$vocab" ]; then
+    curl -fL --retry 3 "https://huggingface.co/Qwen/Qwen4-35B-A3B/resolve/$tok/tiktoken.model" -o "$vocab"
+fi
+printf '%s  %s\n' 0962a705e31bbe4a227efd28017240ad97378a5aeb16ea0fa0b818048dda7315 "$vocab" | sha256sum -c -
+```
+
 Build the tokenizer with Rust 1.93.1 and its Android arm64 target. Cargo uses the locked dependencies. [Tokenizer build instructions](tokenizer/README.md)
 
 ```sh
