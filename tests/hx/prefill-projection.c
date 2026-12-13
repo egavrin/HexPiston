@@ -6,6 +6,7 @@
 #define QX_SIM_EXTENDED
 #include "standalone.inc"
 #include "qx_k_panel.h"
+#include "activation.h"
 
 static uint32_t seed=27;
 static uint8_t random_byte(void) {
@@ -81,6 +82,33 @@ static void projection(qx_dsp_context *ctx,unsigned base,unsigned m,unsigned n,u
 }
 /* Run complete experts in one pass and against ordinary 64-row batches.
    A 640 KiB grant only fits the latter. The split includes a partial panel. */
+/* Independent unfused oracle. Keep the full FP32 projections and round
+   SwiGLU once to FP16, even on the 7-row boundary and an odd panel tail.
+   The fused path must not write past m rows or request a heap intermediate. */
+static void check_middle(qx_dsp_context *ctx,unsigned m,unsigned shared,const uint32_t types[3],
+                         const uint16_t *x,const uint8_t *weights,float *want,float *out) {
+    enum { H=2048,F=512 };
+    uint16_t *middle=memalign(128,m*F*2);
+    assert(middle);
+    unsigned at=2*F*qx_dsp_row_bytes(types[0],H);
+    assert(qx_dsp_tiled_prefill(ctx,types[0],m,2*F,H,x,weights,out)==1);
+    for (unsigned j=0;j<m;++j)
+        qx_swiglu_half(out+j*2*F,out+j*2*F+F,F,middle+j*F);
+    assert(qx_dsp_tiled_prefill(ctx,types[2],m,H,F,middle,weights+at,want)==1);
+    free(middle);
+    ctx->expert_heap_peak=0;
+    memset(out,0x5a,m*H*4+128);
+    uint32_t tiles;
+    uint64_t start=hexagon_sim_read_pcycles();
+    assert(!qx_dsp_slab_expert(ctx,m,shared,x,weights,types,out,NULL,&tiles));
+    uint64_t cycles=hexagon_sim_read_pcycles()-start;
+    printf("SwiGLU rows=%u shared=%u workers=%u heap=%u cycles=%llu\n",
+           m,shared,worker_count,(unsigned)ctx->expert_heap_peak,(unsigned long long)cycles);
+    assert(!memcmp(out,want,m*H*4) && !pending);
+    for (unsigned i=0;i<128;++i) assert(((uint8_t *)(out+m*H))[i]==0x5a);
+    assert(!ctx->expert_heap_peak);
+}
+
 static void expert(qx_dsp_context *ctx,unsigned m,unsigned shared) {
     enum { H=2048,F=512 };
     const unsigned bases[]={shared?8:10,shared?8:10,shared?8:11};
@@ -104,7 +132,14 @@ static void expert(qx_dsp_context *ctx,unsigned m,unsigned shared) {
         types[j]=qx_k_tile_type(base);
     }
     for (unsigned i=0;i<m*H;++i) write_half(x+i,((int)random_byte()-127)*0.001f);
+    if (!shared) {
+        worker_count=0;
+        check_middle(ctx,7,shared,types,x,weights,want,out);
+        worker_count=3;
+        check_middle(ctx,33,shared,types,x,weights,want,out);
+    }
     worker_count=8;
+    check_middle(ctx,m,shared,types,x,weights,want,out);
     hexagon_sim_clear_timer();
     hexagon_sim_start_timer();
     for (unsigned i=0;i<m;i+=64) {
