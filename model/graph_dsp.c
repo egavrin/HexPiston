@@ -181,12 +181,12 @@ typedef struct {
     unsigned row_capacity;
     qg_instruction *plan;
     unsigned plan_count, trunk_count, epoch, pc, expert_cursor, ticket, token;
-    unsigned running, ple_row, resident_experts;
+    unsigned running, resident_experts;
     int poisoned;
     /* An uploaded bank may differ from DDR, so the integer kernels read weights only from DDR. */
     int unflushed;
     qg_reply wait;
-    uint32_t ple_ids[QG_MTP_RESIDENT_ROWS*16], ple_missing[16];
+    uint32_t ple_ids[QG_MTP_RESIDENT_ROWS*16];
     struct { uint32_t key; uint8_t raw[2*QG_H]; } tokens[QG_TOKEN_CACHE];
     struct { uint32_t key; uint8_t raw[136]; } ple_cache[QG_PLE_CACHE];
     uint16_t ple_bucket[2*QG_PLE_CACHE],ple_link[QG_PLE_CACHE];

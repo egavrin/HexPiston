@@ -72,9 +72,6 @@ static int begin_token(graph *g,const uint8_t *raw) {
     qg_request p={.rows=1,.flag=2};
     return begin(g,&p,input,sizeof(input));
 }
-static void advance_ple_row(graph *g) {
-    if (++g->ple_row==g->count) { g->ple_row=0; ++g->pc; }
-}
 /* Return the HMX resource to FastRPC between long runs of resident instructions. */
 #include "routed_dsp.inc"
 
@@ -154,17 +151,21 @@ static int step_plan(qx_dsp_context *ctx,graph *g,qg_reply *reply,qsa_input *qsa
         if (op==QG_INJECT && resident_inject_norm(g,end_pc)) continue;
         int with_bank=0,rc=0;
         if (op==QG_PLE_ROWS) {
-            if (!g->ple_row) ple_rows(g,g->ple_ids);
-            uint32_t *ids=g->ple_ids+16*g->ple_row;
-            float *mixed=g->rows[g->ple_row].mixed;
-            uint32_t missing[16]; unsigned n=0;
-            for (unsigned h=0;h<16;++h) {
-                const uint8_t *raw=cached_ple(g,ids[h]);
-                if (!raw) { g->ple_missing[n]=h; missing[n++]=ids[h]; }
-                else if (qx_dsp_decode_f32(8,raw,128,mixed+h*128)) return -1;
+            if (!g->count || g->count>QG_MTP_RESIDENT_ROWS) return -1;
+            ple_rows(g,g->ple_ids);
+            qg_reply panel={.kind=QG_NEED_PLE_PANEL,.pc=g->pc,.value={g->previous[0],g->previous[1]}};
+            for (unsigned j=0;j<g->count;++j) for (unsigned h=0;h<16;++h) {
+                const uint8_t *raw=cached_ple(g,g->ple_ids[16*j+h]);
+                if (!raw) { panel.value[2+j]|=1u<<h;++panel.count; }
+                else if (qx_dsp_decode_f32(8,raw,128,g->rows[j].mixed+h*128)) return -1;
             }
-            if (n) return suspend_decode(g,QG_NEED_PLE,missing,n,reply);
-            advance_ple_row(g);
+            if (panel.count) {
+                if (g->ticket==UINT32_MAX) return -1;
+                panel.ticket=++g->ticket;
+                *reply=g->wait=panel;
+                return 0;
+            }
+            ++g->pc;
             continue;
         }
         if (op==QG_COMPACT_EXPERT) {
@@ -236,7 +237,7 @@ static int step_plan(qx_dsp_context *ctx,graph *g,qg_reply *reply,qsa_input *qsa
 static void start_plan(graph *g,unsigned op) {
     memset(g->service_us,0,sizeof(g->service_us));
     g->running=op;
-    g->pc=g->expert_cursor=g->ple_row=g->resident_experts=0;
+    g->pc=g->expert_cursor=g->resident_experts=0;
 }
 
 static int decode_command(qx_dsp_context *ctx,graph *g,unsigned op,qg_request p,
@@ -282,13 +283,17 @@ static int decode_command(qx_dsp_context *ctx,graph *g,unsigned op,qg_request p,
         if (w->kind==QG_NEED_TOKEN) {
             if (bytes!=2*QG_H) return -1;
             if (begin_token(g,data)) { g->poisoned=1; return -1; }
-        } else if (w->kind==QG_NEED_PLE) {
-            if (bytes!=136*w->count) return -1;
-            for (unsigned i=0;i<w->count;++i) {
-                if (qx_dsp_decode_f32(8,data+i*136,128,g->rows[g->ple_row].mixed+128*g->ple_missing[i])) return -1;
-                remember_ple(g,w->value[i],data+i*136);
+        } else if (w->kind==QG_NEED_PLE_PANEL) {
+            if (w->pc!=g->pc || bytes!=136*w->count || g->count>QG_MTP_RESIDENT_ROWS) return -1;
+            unsigned i=0;
+            for (unsigned j=0;j<g->count;++j) for (unsigned h=0;h<16;++h) {
+                if (!(w->value[2+j]&(1u<<h))) continue;
+                if (i>=w->count || qx_dsp_decode_f32(8,data+i*136,128,g->rows[j].mixed+h*128)) return -1;
+                remember_ple(g,g->ple_ids[16*j+h],data+i*136);
+                ++i;
             }
-            advance_ple_row(g);
+            if (i!=w->count) return -1;
+            ++g->pc;
         } else if (w->kind==QG_NEED_BANK) {
             if (bytes || resident_slot(g,w->value[0],QG_BANKS)==QG_BANKS) return -1;
         } else if (w->kind==QG_NEED_EXPERTS) {

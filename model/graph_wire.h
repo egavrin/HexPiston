@@ -99,7 +99,12 @@ typedef struct { uint32_t op; qg_request p; } qg_instruction;
    words record target logits evaluated and prefix commit capability. */
 enum { QG_VERIFY_LOGITS=18, QG_VERIFY_CAPABILITIES=19, QG_VERIFY_CAN_COMMIT_PREFIX=1 };
 enum { QG_TIME_HEAD,QG_TIME_DENSE,QG_TIME_MOE,QG_TIME_GDN,QG_TIME_QSA,QG_TIME_COUNT };
-enum { QG_DONE, QG_NEED_TOKEN, QG_NEED_PLE, QG_NEED_BANK, QG_YIELD, QG_NEED_EXPERTS };
+/* A resident PLE panel carries the two preceding tokens in value[0..1]
+   and a 16-bit mask of missing heads per input in value[2..]. The reply
+   count is the total number of missing heads. Resume supplies their Q8
+   rows in token order, then ascending head order within each token.
+   Slab waits still carry their explicit flat list of PLE IDs. */
+enum { QG_DONE, QG_NEED_TOKEN, QG_NEED_PLE, QG_NEED_BANK, QG_YIELD, QG_NEED_EXPERTS, QG_NEED_PLE_PANEL };
 /* A reply PC carries the held bit while the DSP holds the routed stage lease.
    It carries the refused bit when a resume could not map its shared span. */
 enum { QG_REPLY_READY=QG_TOP, QG_REPLY_STAGE_REFUSED=1u<<14, QG_REPLY_STAGE_HELD=1u<<15 };
