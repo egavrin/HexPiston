@@ -164,6 +164,10 @@ static int slab_step(qx_dsp_context *ctx,graph *g,qg_slab_reply *reply) {
                     g->expert_cursor=e;
                     rc=suspend_expert_group(g,s->layer,&reply->step);
                     if (!rc) {
+                        for (unsigned i=0;i<reply->step.count;++i) {
+                            unsigned id=reply->step.value[i]-qg_expert_key(s->layer,0);
+                            reply->priority[i]=slab_rank(s,id);
+                        }
                         reply->prefetch_count=prefetch_expert_group(g,s->layer,reply->prefetch);
 #ifdef __hexagon__
                         if (ctx && ctx->expert_dma && ctx->vtcm_bytes>=(4u<<20)) reply->step.value[QG_SLAB_CAN_REF]=1;

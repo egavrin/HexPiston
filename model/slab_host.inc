@@ -1,3 +1,16 @@
+/* A slab scans expert IDs once. Give its completed reads a range of LRU
+   ages ordered by prompt use, so the last numeric IDs cannot evict all the
+   hot rows. Outstanding prefetches and subsequent decode hits stay newer.
+   Pins and generation numbers are independent of the replacement order. */
+static void slab_rank_slots(routed_cache *c,const qg_slab_reply *r,uint64_t floor,unsigned extent) {
+    for (unsigned i=0;i<r->step.count;++i) {
+        unsigned rank=r->priority[i];
+        if (!rank || rank>=extent) continue;
+        unsigned id=r->step.value[i]-qg_expert_key(r->layer,0);
+        routed_slot *s=routed_cache_find(c,r->layer,id);
+        if (s && s->valid==1) s->batch=floor+rank;
+    }
+}
 static int slab_read_rpc(qx_model *m,unsigned op,qg_request p,unsigned bytes,qg_slab_reply *reply,
                          routed_pool *pool,routed_reader batch,routed_io *usage) {
     /* Readers write only to reserved host cache slots. The mapped stage stays read-only. */
@@ -109,6 +122,9 @@ static int slab_run(qx_model *m,const uint32_t *ids,unsigned count,unsigned pane
     uint32_t prefetch[QG_TOP];
     unsigned prefetch_count=0;
     unsigned panels=40*((count+panel-1)/panel);
+    uint64_t floor=m->cache.batch;
+    unsigned extent=(count+1)*(count+1);
+    m->cache.batch+=extent;
     routed_io *demand_io=NULL,*prefetch_io=NULL;
 #ifdef QX_PREFILL_PROFILE
     routed_io demand={0},ahead={0},target_demand={0};
@@ -243,6 +259,7 @@ static int slab_run(qx_model *m,const uint32_t *ids,unsigned count,unsigned pane
                 } else
 #endif
                     TRY(refill_layer(m,step,0,publish,&generation,demand_io,refs));
+                slab_rank_slots(&m->cache,&reply,floor,extent);
                 bytes+=ref_bytes;
                 prefetch_count=reply.prefetch_count;
                 memcpy(prefetch,reply.prefetch,prefetch_count*sizeof(*prefetch));

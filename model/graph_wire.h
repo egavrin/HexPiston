@@ -121,7 +121,7 @@ static inline unsigned qg_df_head_rows(uint32_t mask) {
     if (!mask) return QG_VOCAB;
     unsigned rows=0;
     for (unsigned i=0;i<QG_VOCAB;i+=QG_DF_BAND)
-        if (qg_df_head_selected(mask,i)) rows+=QG_VOCAB-i<QG_DF_BAND?QG_VOCAB-i:QG_DF_BAND;
+        if (qg_df_head_selected(mask,i)) rows+=QG_VOCAB-i<QG_DF_BAND?QG_VOCAB-i:(unsigned)QG_DF_BAND;
     return rows;
 }
 typedef struct {
@@ -146,7 +146,10 @@ typedef struct {
     uint32_t layer, cursor;
     uint64_t generation;
     uint32_t prefetch_count,prefetch[QG_TOP];
-    uint32_t ple_ids[QG_CHUNK*16];
+    union {
+        uint32_t ple_ids[QG_CHUNK*16]; /* QG_NEED_PLE */
+        uint32_t priority[QG_TOP];     /* QG_NEED_EXPERTS, one rank per requested key */
+    };
 } qg_slab_reply;
 #ifdef QX_PREFILL_PROFILE
 /* QG_DONE uses this prefetch array entry when prefetch_count is zero. */

@@ -116,6 +116,13 @@ static int slab_groups(prefill_slab *s,void *output) {
     s->expert=0; while (!s->counts[s->expert]) ++s->expert;
     s->stage=SLAB_GROUPED; return 0;
 }
+/* The member lists are already in token order. Prefer experts that
+   occur often in the prompt, breaking ties by the last contributing row.
+   Request and reduction order stay in ascending expert ID. */
+static unsigned slab_rank(const prefill_slab *s,unsigned e) {
+    unsigned n=s->counts[e],last=s->members[s->starts[e]+n-1]/QG_TOP;
+    return n*(s->count+1)+last+1;
+}
 static unsigned slab_expert_width(unsigned rows,unsigned e,const uint32_t types[3]) {
     /* Preserve the integer path for the final one to six rows. */
     if (rows>QG_CHUNK+QX_INT_MAX_ROWS && qx_k_tile_base(types[0]) &&
