@@ -93,7 +93,7 @@ int main(int argc,char **argv) {
             float_dot_matmul(types[t],N,K,w,x,m,actual,STRIDE);
             for (unsigned j=0;j<INPUTS;++j) {
                 if (j<m && memcmp(actual+j*STRIDE,f.ordered[t]+j*N,N*sizeof(float))) {
-                    printf("ordered mismatch type=%u k=%u m=%u j=%u offset=%u\\n",types[t],K,m,j,offsets[o]);
+                    printf("ordered mismatch type=%u k=%u m=%u j=%u offset=%u\n",types[t],K,m,j,offsets[o]);
                     ++failures;
                 }
                 for (unsigned r=j<m?N:0;r<STRIDE;++r) failures+=actual[j*STRIDE+r]!=1234567.0f;
@@ -102,15 +102,24 @@ int main(int argc,char **argv) {
             }
         }
     }
-    uint16_t edge[67];
-    for (unsigned i=0;i<67;++i) edge[i]=(uint16_t)((i&1?0x8000:0)|(i%3?i:0));
-    qx_float_rows(edge,67,x);
-    for (unsigned i=0;i<67;++i) {
-        float want=single(edge[i]);
-        failures+=memcmp(x+i,&want,sizeof(want))!=0;
+    uint16_t edge[68];
+    for (unsigned i=0;i<68;++i) edge[i]=(uint16_t)((i&1?0x8000:0)|(i%3?i:0));
+    for (unsigned off=0;off<2;++off) {
+        x[off+67]=1234567.0f;
+        qx_float_rows(edge+off,67,x+off);
+        failures+=x[off+67]!=1234567.0f;
+        for (unsigned i=off;i<off+67;++i) {
+            float want=single(edge[i]);
+            failures+=memcmp(x+i,&want,sizeof(want))!=0;
+        }
     }
-    qx_float_rows(f.input,INPUTS*K,x);
     hexagon_sim_init_timer();
+    hexagon_sim_clear_timer();
+    hexagon_sim_start_timer();
+    qx_float_rows(f.input,INPUTS*K,x);
+    hexagon_sim_end_timer();
+    printf("float_input k=%u rows=%u ",K,INPUTS);
+    hexagon_sim_show_timer(stdout);
     for (unsigned t=0;t<2;++t) {
         memcpy(buf,raw[t],t?sizeof(f.bf16):sizeof(f.f32));
         for (unsigned m=1;m<=INPUTS;++m) {
