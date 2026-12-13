@@ -265,6 +265,16 @@ static void check_expert_widths(void) {
     assert(slab_expert_width(256,0,tiled)==256 && slab_expert_width(257,0,tiled)==256);
     const uint32_t tiled_shared[]={108,108,108};
     assert(slab_expert_width(4096,QG_EXPERTS,tiled_shared)==256);
+    for (unsigned count=1;count<=QG_SLAB_MAX;++count) {
+        unsigned fallback=slab_expert_width(count,0,tiled);
+        unsigned direct=slab_scatter_width(count,fallback);
+        assert(direct>=fallback && direct<=count && direct<=QX_GRAPH_MAX_ROWS);
+        assert(slab_scatter_width(count,fallback<64?fallback:64)<=64);
+        if (count>=QX_GRAPH_MAX_ROWS) assert(direct==QX_GRAPH_MAX_ROWS);
+        else if (count>=QX_PREFILL_MAX_ROWS) assert(direct==count-slab_integer_tail(count));
+        else assert(direct==fallback);
+        if (direct>fallback) assert(slab_integer_tail(count-direct)==slab_integer_tail(count));
+    }
     const uint32_t q2k[]={10,10,12},mixed[]={10,10,21};
     assert(slab_expert_width(33,0,q2k)==33 && slab_expert_width(63,0,q2k)==63 && slab_expert_width(64,0,q2k)==32);
     assert(slab_expert_width(33,0,mixed)==32 && slab_expert_width(33,QG_EXPERTS,q2k)==32);

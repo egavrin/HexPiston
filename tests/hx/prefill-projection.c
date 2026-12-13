@@ -218,7 +218,7 @@ static void projection(qx_dsp_context *ctx,unsigned base,unsigned m,unsigned n,u
 static void check_accumulation(qx_dsp_context *ctx,unsigned m,const uint32_t types[3],
                                const uint16_t *x,const uint8_t *weights,const float *expected) {
     enum { H=2048, STRIDE=H+5 };
-    qx_expert_row rows[QX_PREFILL_MAX_ROWS];
+    qx_expert_row rows[QX_GRAPH_MAX_ROWS];
     float *actual=memalign(128,m*STRIDE*sizeof(float));
     float *want=memalign(128,m*STRIDE*sizeof(float));
     assert(actual && want);
@@ -233,6 +233,7 @@ static void check_accumulation(qx_dsp_context *ctx,unsigned m,const uint32_t typ
     assert(qx_dsp_accumulate_expert(ctx,m,rows,weights,types)==0 && !pending);
     ctx->vtcm_bytes=grant;
     assert(qx_dsp_accumulate_expert(ctx,6,rows,weights,types)==0 && !pending);
+    assert(qx_dsp_accumulate_expert(ctx,QX_GRAPH_MAX_ROWS+1,rows,weights,types)==0 && !pending);
     float *last=rows[m-1].result;rows[m-1].result=NULL;
     assert(qx_dsp_accumulate_expert(ctx,m,rows,weights,types)==0 && !pending);
     rows[m-1].result=last;
@@ -247,6 +248,25 @@ static void check_accumulation(qx_dsp_context *ctx,unsigned m,const uint32_t typ
         assert(grants[t]<=grant);
         if (grants[t]<grant) memset(ctx->vtcm+grants[t],0xa5,grant-grants[t]);
         for (unsigned i=0;i<m*STRIDE;++i) actual[i]=((int)(i%211)-97)*0x1.0p-8f;
+        if (m>QX_PREFILL_MAX_ROWS && grants[t]==(2u<<20)) {
+            assert(!qx_dsp_accumulate_expert(ctx,m,rows,weights,types) && !pending);
+            for (unsigned i=0;i<m*STRIDE;++i) assert(actual[i]==((int)(i%211)-97)*0x1.0p-8f);
+            for (unsigned i=grants[t];i<grant;++i) assert(ctx->vtcm[i]==0xa5);
+            puts("PASS wide expert declined 2 MiB before scatter");
+            continue;
+        }
+        if (m>QX_PREFILL_MAX_ROWS && grants[t]==grant) {
+            unsigned cut=QX_PREFILL_MAX_ROWS;
+            uint64_t start=hexagon_sim_read_pcycles();
+            assert(qx_dsp_accumulate_expert(ctx,cut,rows,weights,types)==1 && !pending);
+            assert(qx_dsp_accumulate_expert(ctx,m-cut,rows+cut,weights,types)==1 && !pending);
+            uint64_t elapsed=hexagon_sim_read_pcycles()-start;
+            assert(!memcmp(want,actual,m*STRIDE*sizeof(float)));
+            printf("PASS split expert type=%u m=%u serial=%llu\n",
+                   (unsigned)types[0],m,(unsigned long long)elapsed);
+            fflush(stdout);
+            for (unsigned i=0;i<m*STRIDE;++i) actual[i]=((int)(i%211)-97)*0x1.0p-8f;
+        }
         watch_tiles=ctx;
         idle_dispatches=0;uncovered_cycles=0;
         unsigned jobs=sim_worker_runs;
@@ -318,6 +338,19 @@ static void expert(qx_dsp_context *ctx,unsigned m,unsigned shared) {
         types[j]=qx_k_tile_type(base);
     }
     for (unsigned i=0;i<m*H;++i) write_half(x+i,((int)random_byte()-127)*0.001f);
+    if (m>QX_PREFILL_MAX_ROWS) {
+        /* Separate, materialized experts are the oracle for wide scatter. */
+        worker_count=8;
+        for (unsigned i=0;i<m;i+=QX_PREFILL_MAX_ROWS) {
+            unsigned n=m-i<QX_PREFILL_MAX_ROWS?m-i:QX_PREFILL_MAX_ROWS;
+            uint32_t wide;
+            assert(!qx_dsp_slab_expert(ctx,n,shared,x+i*H,weights,types,want+i*H,NULL,&wide));
+        }
+        assert(!qx_dsp_tiled_prefill(ctx,types[0],m,2*F,H,x,weights,out));
+        check_accumulation(ctx,m,types,x,weights,want);
+        free(x); free(weights); free(gguf); free(out); free(want);
+        return;
+    }
     if (!shared) {
         worker_count=0;
         check_middle(ctx,7,shared,types,x,weights,want,out);
@@ -436,6 +469,9 @@ int main(void) {
     projection(&ctx,30,256,8192,256,8);
     expert(&ctx,137,0);
     expert(&ctx,256,1);
+    expert(&ctx,393,0);
+    expert(&ctx,512,0);
+    expert(&ctx,512,1);
     /* All possible 256-wide tails of a 32-crouton reduction. The
        reference uses a separate ordinary activation for each 32 values. */
     for (unsigned k=256;k<2048;k+=256) projection(&ctx,11,35,64,k,8);
