@@ -46,6 +46,8 @@ int qurt_mem_cache_clean(qurt_addr_t a,qurt_size_t n,qurt_mem_cache_op_t op,qurt
 }
 int qx_dsp_qsa_prefill(qx_dsp_context *c,const uint16_t *kv,const qx_qsa_row *r,unsigned n) { abort(); }
 int qx_dsp_tiled_prefill(qx_dsp_context *c,unsigned type,unsigned m,unsigned n,unsigned k,const uint16_t *a,const uint8_t *w,float *o) { abort(); }
+int qx_dsp_tiled_rows(qx_dsp_context *c,unsigned type,unsigned m,unsigned n,unsigned k,
+                      const float *const *input,const uint8_t *weights,float *const *output,int packed) { abort(); }
 int qx_dsp_gdn_workspace(qx_dsp_context *c,int *enabled) { abort(); }
 void qx_dsp_gdn_matmul(qx_dsp_context *c,unsigned m,unsigned n,unsigned k,const float *a,const float *w,float *o) { abort(); }
 void qx_dsp_gdn_matmul_pair(qx_dsp_context *c,unsigned m,unsigned n,unsigned k,const float *a,const float *b,const float *w,float *o,float *p) { abort(); }
