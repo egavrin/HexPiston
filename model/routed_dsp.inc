@@ -103,11 +103,10 @@ static int suspend_expert_group(graph *g,unsigned layer,qg_reply *reply) {
         reply->value[QG_REPLY_SAME_LAYER]=next!=0;
         return 0;
     }
-    /* Start the first DMA pair while the host reads later records.
-       Move only as many keys as still fit in the exact suffix so the
-       maximum hot window stays intact. At a second wait the host has
-       already been reading ahead, so collect a full group again. */
-    if (!g->batch->checked && n>2 && next<QG_PREDICT_MAX) {
+    /* Resume at each gap as soon as a pair is ready. The host adds
+       consecutive hits and reads the rest while the DSP runs. Keep
+       enough mandatory keys to cover the full prediction window. */
+    if (n>2 && next<QG_PREDICT_MAX) {
         unsigned moved=n-2<QG_PREDICT_MAX-next?n-2:QG_PREDICT_MAX-next;
         n-=moved;
         memmove(ids+moved,ids,next);
@@ -121,7 +120,6 @@ static int suspend_expert_group(graph *g,unsigned layer,qg_reply *reply) {
        the shared bank until the first actual gap, once per layer. */
     if (!g->batch->shared_ready && resident_slot(g,qg_expert_key(layer,QG_EXPERTS),QG_BANKS)!=QG_BANKS)
         reply->value[QG_REPLY_READY]=1;
-    g->batch->checked=1;
     if (next) {
         reply->value[QG_REPLY_PREDICT]=next;
         reply->value[QG_REPLY_SAME_LAYER]=1;

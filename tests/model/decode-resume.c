@@ -213,7 +213,7 @@ static void replay_groups(unsigned rows,unsigned extra,float expected[6][QG_H]) 
             if (rows==2) assert(n==2 && hints==14);
             else if (rows==5) assert(n==3 && hints==36);
             else assert(n==8 && hints==36);
-        } else if (rows==2) assert(n==(16-e<QG_TOP?16-e:QG_TOP));
+        } else if (rows==2) assert(n==(16-e<2?16-e:2));
         assert(n && n<=QG_TOP && hints<=QG_PREDICT_MAX);
         const uint8_t *ids=(const uint8_t *)(wait.value+QG_REPLY_PREDICT+1);
         assert(!!hints==!!wait.value[QG_REPLY_SAME_LAYER]);
@@ -250,7 +250,9 @@ static void replay_groups(unsigned rows,unsigned extra,float expected[6][QG_H]) 
     }
     assert(shared_calls==1);
     shared_bank=NULL;
-    if (!extra) assert(calls==(rows==2?3:6));
+    /* With no extra hits, consume pairs except when the remaining
+       window needs more than two keys to describe all 36 hints. */
+    if (!extra) assert(calls==(rows==2?8:rows==5?19:20));
     if (extra==QG_PREDICT_MAX) assert(calls==(rows==6?2:1));
     printf("replay rows=%u suffix=%u resumes=%u records=%u\n",rows,extra,calls,extended_calls);
     close_graph(g);
