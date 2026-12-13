@@ -24,24 +24,24 @@ typedef struct {
     unsigned base,first;
 } gdn_panel_args;
 
-/* Store Q, K and causal coefficients at 1024x. The corresponding
-   right operand (state, deltas or transposed K) stays in model units. */
-static inline void gdn_panel_pack_rhs(HVX_Vector x,HVX_Vector y,HVX_Vector *hi,HVX_Vector *lo) {
+/* Scale both operands by 32 before splitting them. Unscaled half
+   deltas lose small updates after a head resets. The product therefore
+   carries the factor 1024 until the HMX output conversion. */
+static inline void gdn_panel_pack(HVX_Vector x,HVX_Vector y,HVX_Vector *hi,HVX_Vector *lo) {
+    HVX_Vector scale=qx_hvx_float(32.0f);
+    x=Q6_Vsf_vmpy_VsfVsf(x,scale);
+    y=Q6_Vsf_vmpy_VsfVsf(y,scale);
     HVX_Vector h=Q6_Vhf_vcvt_VsfVsf(x,y);
     HVX_VectorPair rounded=Q6_Wsf_vcvt_Vhf(h);
     *hi=h;
     *lo=Q6_Vhf_vcvt_VsfVsf(Q6_Vsf_vsub_VsfVsf(x,Q6_V_lo_W(rounded)),Q6_Vsf_vsub_VsfVsf(y,Q6_V_hi_W(rounded)));
 }
 
-static inline void gdn_panel_pack_lhs(HVX_Vector x,HVX_Vector y,HVX_Vector *hi,HVX_Vector *lo) {
-    HVX_Vector scale=qx_hvx_float(1024.0f);
-    gdn_panel_pack_rhs(Q6_Vsf_vmpy_VsfVsf(scale,x),Q6_Vsf_vmpy_VsfVsf(scale,y),hi,lo);
-}
-
-static inline HVX_Vector gdn_panel_rhs_row(const gdn_panel_strip *band,unsigned d,unsigned j) {
+static inline HVX_Vector gdn_panel_input(const gdn_panel_strip *band,unsigned d,unsigned j) {
     HVX_VectorPair hi=Q6_Wsf_vcvt_Vhf(band->hi[d][j/2]);
     HVX_VectorPair lo=Q6_Wsf_vcvt_Vhf(band->lo[d][j/2]);
-    return Q6_Vsf_vadd_VsfVsf(j&1?Q6_V_hi_W(hi):Q6_V_lo_W(hi),j&1?Q6_V_hi_W(lo):Q6_V_lo_W(lo));
+    HVX_Vector x=Q6_Vsf_vadd_VsfVsf(j&1?Q6_V_hi_W(hi):Q6_V_lo_W(hi),j&1?Q6_V_hi_W(lo):Q6_V_lo_W(lo));
+    return Q6_Vsf_vmpy_VsfVsf(x,qx_hvx_float(0x1p-5f));
 }
 
 static void gdn_panel_prepare(void *arg,unsigned index,unsigned workers) {
@@ -66,18 +66,18 @@ static void gdn_panel_prepare(void *arg,unsigned index,unsigned workers) {
             for (unsigned j=0;j<32;j+=2) {
                 const float *p=a->r[j].qkv+g*128+d*32,*q=a->r[j+1].qkv+g*128+d*32;
                 lane[j]=qx_hvx_load(p+2048); lane[j+1]=qx_hvx_load(q+2048);
-                gdn_panel_pack_lhs(qx_hvx_load(p),qx_hvx_load(q),s->q[g].hi[d]+j/2,s->q[g].lo[d]+j/2);
-                gdn_panel_pack_lhs(lane[j],lane[j+1],s->k[g].hi[d]+j/2,s->k[g].lo[d]+j/2);
+                gdn_panel_pack(qx_hvx_load(p),qx_hvx_load(q),s->q[g].hi[d]+j/2,s->q[g].lo[d]+j/2);
+                gdn_panel_pack(lane[j],lane[j+1],s->k[g].hi[d]+j/2,s->k[g].lo[d]+j/2);
             }
             qx_int_transpose(lane,5);
-            for (unsigned j=0;j<32;j+=2) gdn_panel_pack_rhs(lane[j],lane[j+1],s->kt[g].hi[d]+j/2,s->kt[g].lo[d]+j/2);
+            for (unsigned j=0;j<32;j+=2) gdn_panel_pack(lane[j],lane[j+1],s->kt[g].hi[d]+j/2,s->kt[g].lo[d]+j/2);
         }
     }
     if (!a->base) for (unsigned h=index;h<32;h+=workers) {
         const HVX_Vector (*state)[4]=(const void *)job->cache->memory[h];
         for (unsigned i=0;i<128;i+=2) for (unsigned d=0;d<4;++d) {
             HVX_Vector p=state[i][d],q=state[i+1][d];
-            gdn_panel_pack_rhs(p,q,s->state[h][d].hi[i/32]+i%32/2,s->state[h][d].lo[i/32]+i%32/2);
+            gdn_panel_pack(p,q,s->state[h][d].hi[i/32]+i%32/2,s->state[h][d].lo[i/32]+i%32/2);
         }
     }
 }
@@ -108,7 +108,7 @@ static void gdn_panel_solve(void *arg,unsigned index,unsigned workers) {
             weights=Q6_Vsf_vadd_VsfVsf(Q6_Vsf_vmpy_VsfVsf(weights,qx_hvx_float(decay)),
                                        qx_hvx_load(basis+31-j));
             HVX_Vector causal=Q6_Vsf_vmpy_VsfVsf(weights,gdn_panel_result(&s->qk[g],j));
-            if (j&1) gdn_panel_pack_lhs(prior,causal,s->causal[h].hi+j/2,s->causal[h].lo+j/2);
+            if (j&1) gdn_panel_pack(prior,causal,s->causal[h].hi+j/2,s->causal[h].lo+j/2);
             prior=causal;
             float factor[32] __attribute__((aligned(128)));
             qx_hvx_store(factor,Q6_Vsf_vmpy_VsfVsf(weights,gdn_panel_result(&s->kk[g],j)));
@@ -128,10 +128,10 @@ static void gdn_panel_solve(void *arg,unsigned index,unsigned workers) {
             for (unsigned d=0;d<4;++d) delta[j][d]=Q6_Vsf_vmpy_VsfVsf(y[d],beta);
         }
         for (unsigned d=0;d<4;++d) for (unsigned i=0;i<16;++i) {
-            gdn_panel_pack_rhs(delta[2*i][d],delta[2*i+1][d],s->delta[h][d].hi+i,s->delta[h][d].lo+i);
-            HVX_Vector x=Q6_Vsf_vmpy_VsfVsf(weights,gdn_panel_rhs_row(&s->kt[g],d,2*i));
-            HVX_Vector y=Q6_Vsf_vmpy_VsfVsf(weights,gdn_panel_rhs_row(&s->kt[g],d,2*i+1));
-            gdn_panel_pack_lhs(x,y,s->decayed[h][d].hi+i,s->decayed[h][d].lo+i);
+            gdn_panel_pack(delta[2*i][d],delta[2*i+1][d],s->delta[h][d].hi+i,s->delta[h][d].lo+i);
+            HVX_Vector x=Q6_Vsf_vmpy_VsfVsf(weights,gdn_panel_input(&s->kt[g],d,2*i));
+            HVX_Vector y=Q6_Vsf_vmpy_VsfVsf(weights,gdn_panel_input(&s->kt[g],d,2*i+1));
+            gdn_panel_pack(x,y,s->decayed[h][d].hi+i,s->decayed[h][d].lo+i);
         }
     }
 }
@@ -149,10 +149,10 @@ static void gdn_panel_finish(void *arg,unsigned index,unsigned workers) {
         for (unsigned i=0;i<128;i+=2) for (unsigned d=0;d<4;++d) {
             gdn_panel_strip *b=&s->state[h][d];
             gdn_panel_pair *add=&s->add[h][i/32][d];
-            HVX_Vector p=Q6_Vsf_vadd_VsfVsf(Q6_Vsf_vmpy_VsfVsf(gdn_panel_rhs_row(b,i/32,i%32),keep),gdn_panel_result(add,i%32));
-            HVX_Vector q=Q6_Vsf_vadd_VsfVsf(Q6_Vsf_vmpy_VsfVsf(gdn_panel_rhs_row(b,i/32,i%32+1),keep),gdn_panel_result(add,i%32+1));
+            HVX_Vector p=Q6_Vsf_vadd_VsfVsf(Q6_Vsf_vmpy_VsfVsf(gdn_panel_input(b,i/32,i%32),keep),gdn_panel_result(add,i%32));
+            HVX_Vector q=Q6_Vsf_vadd_VsfVsf(Q6_Vsf_vmpy_VsfVsf(gdn_panel_input(b,i/32,i%32+1),keep),gdn_panel_result(add,i%32+1));
             if (last) { dst[i][d]=p; dst[i+1][d]=q; }
-            else gdn_panel_pack_rhs(p,q,b->hi[i/32]+i%32/2,b->lo[i/32]+i%32/2);
+            else gdn_panel_pack(p,q,b->hi[i/32]+i%32/2,b->lo[i/32]+i%32/2);
         }
         for (unsigned j=0;j<32;++j) {
             token_row *r=a->r+j;
