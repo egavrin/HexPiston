@@ -1014,12 +1014,45 @@ static void hyper_rows(void *arg,unsigned index,unsigned workers) {
 #include "gdn_conv.h"
 #endif
 
+#ifdef QG_GDN_HVX
+enum { GDN_BLOCK=8 };
+_Static_assert(QG_CHUNK%GDN_BLOCK==0,"A GDN block cannot cross a panel allocation");
+
+/* Keep the four causal taps in registers across a block. Each worker owns
+   its Q/K group and both value heads, including their convolution rings. */
+static void gdn_convolve_block(delta_cache *restrict cache,const float *restrict w,
+                               unsigned pos,token_row *restrict rows,unsigned g) {
+    for (unsigned base=g*128;base<8192;base+=2048) for (unsigned c=base;c<base+128;c+=32) {
+        HVX_Vector h0=qx_hvx_load(cache->conv[(pos+1)%4]+c);
+        HVX_Vector h1=qx_hvx_load(cache->conv[(pos+2)%4]+c);
+        HVX_Vector h2=qx_hvx_load(cache->conv[(pos+3)%4]+c),h3;
+        for (unsigned i=0;i<GDN_BLOCK;++i) {
+            HVX_Vector *data=(HVX_Vector *)(rows[i].qkv+c);
+            HVX_Vector current=*data;
+            HVX_Vector x=conv4_channels(w+4*c,h0,h1,h2,current);
+            *data=Q6_Vsf_vmpy_VsfVsf(x,gdn_sigmoid(x));
+            h3=h0; h0=h1; h1=h2; h2=current;
+        }
+        qx_hvx_store(cache->conv[pos%4]+c,h3);
+        qx_hvx_store(cache->conv[(pos+1)%4]+c,h0);
+        qx_hvx_store(cache->conv[(pos+2)%4]+c,h1);
+        qx_hvx_store(cache->conv[(pos+3)%4]+c,h2);
+    }
+}
+#endif
+
 /* Value heads g and g+16 share Q/K head g. Convolve and normalize the 512 channels of that group, in causal row order. */
 static void gdn_prepare_group(delta_cache *cache,const float *w,unsigned pos,unsigned count,token_row *rows,unsigned g) {
     static const unsigned spans[4]={0,2048,4096,6144};
+#ifdef QG_GDN_HVX
+    if (count==GDN_BLOCK) gdn_convolve_block(cache,w,pos,rows,g);
+#endif
     for (unsigned j=0; j<count; ++j) {
         token_row *r=rows+j;
         unsigned p=(pos+j)%4;
+#ifdef QG_GDN_HVX
+        if (count!=GDN_BLOCK)
+#endif
         for (unsigned s=0; s<4; ++s) {
             unsigned first=spans[s]+g*128;
 #if defined(__HEXAGON_ARCH__) && __HEXAGON_ARCH__ >= 81
@@ -1081,16 +1114,17 @@ static inline token_row *gdn_row(const gdn_job *job,unsigned j) {
 static void gdn_update_job(void *arg,unsigned index,unsigned workers) {
     const gdn_job *job=arg;
     const float *a=job->w+8192*4, *dt=a+32, *norm=dt+32;
-    for (unsigned g=index; g<16; g+=workers) {
+    unsigned block=job->count;
+#ifdef QG_GDN_HVX
+    if (job->extra) block=GDN_BLOCK;
+#endif
+    for (unsigned g=index;g<16;g+=workers) for (unsigned start=0;start<job->count;start+=block) {
+        unsigned end=start+block;
 #ifdef QG_GDN_HVX
         HVX_Vector carry[4];
-        if (job->extra) {
-            gdn_prepare_group(job->cache,job->w,job->pos,QG_CHUNK,job->rows,g);
-            gdn_prepare_group(job->cache,job->w,job->pos+QG_CHUNK,job->count-QG_CHUNK,job->extra,g);
-        } else
 #endif
-        gdn_prepare_group(job->cache,job->w,job->pos,job->count,job->rows,g);
-        for (unsigned h=g; h<32; h+=16) for (unsigned j=0; j<job->count; ++j) {
+        gdn_prepare_group(job->cache,job->w,job->pos+start,block,gdn_row(job,start),g);
+        for (unsigned h=g;h<32;h+=16) for (unsigned j=start;j<end;++j) {
             token_row *r=gdn_row(job,j);
             float *q=r->qkv+g*128, *k=q+2048, *v=r->qkv+4096+h*128;
             float *z=v+4096, *out=r->core+h*128;
@@ -1103,13 +1137,14 @@ static void gdn_update_job(void *arg,unsigned index,unsigned workers) {
                 step->decay[h]=decay;
             }
 #ifdef QG_GDN_HVX
-            const float *next_k=j+1<job->count?gdn_row(job,j+1)->qkv+2048+g*128:NULL;
-            /* Verification starts from the committed shadow. Preserve
-               the transition log but publish the full state only once. */
-            const float (*old)[128]=j && job->local?job->local[index]:input->memory[h];
-            float (*next)[128]=next_k && job->local?job->local[index]:job->cache->memory[h];
+            /* The next key is ready only within this block. Keep the two
+               head states live across blocks, then publish each exactly once. */
+            const float *next_k=j+1<end?gdn_row(job,j+1)->qkv+2048+g*128:NULL;
+            unsigned slot=index+(job->extra && h>=16?workers:0);
+            const float (*old)[128]=j && job->local?job->local[slot]:input->memory[h];
+            float (*next)[128]=j+1<job->count && job->local?job->local[slot]:job->cache->memory[h];
             gdn_recurrence_from_hvx(next,old,q,k,v,beta,decay,out,
-                                    step?step->delta[h]:NULL,next_k,carry,j!=0,1);
+                                    step?step->delta[h]:NULL,next_k,carry,j!=start,1);
 #else
             float delta[128]={0};
             for (unsigned i=0; i<128; ++i) for (unsigned d=0; d<128; ++d) {
@@ -1129,11 +1164,12 @@ static void gdn_update_job(void *arg,unsigned index,unsigned workers) {
 }
 
 #ifdef QG_GDN_HVX
-/* One 64 KiB state per worker, reused for successive heads. The entire
-   batch observes the same convolution order even across panel boundaries. */
+/* A verification batch completes one head at a time. Grouped prefill
+   alternates between the two heads sharing the same eight Q/K rows. */
 static int gdn_try_vtcm(qx_dsp_context *ctx,gdn_job job) {
+    unsigned slots=job.extra?2*QX_WORKER_MAX:QX_WORKER_MAX;
     if (job.count<=1 || !ctx || !ctx->locked || !ctx->vtcm ||
-        ctx->vtcm_bytes<QX_GDN_HMX_WORKSPACE+QX_WORKER_MAX*sizeof(*job.local)) return 0;
+        ctx->vtcm_bytes<QX_GDN_HMX_WORKSPACE+slots*sizeof(*job.local)) return 0;
     job.local=(void *)(ctx->vtcm+QX_GDN_HMX_WORKSPACE);
     qx_workers_run(ctx,gdn_update_job,&job);
     return 1;
