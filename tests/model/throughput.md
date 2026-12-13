@@ -4,7 +4,7 @@ The goals are 30 committed decode tokens/s and 500 prompt tokens/s. **Both remai
 
 ## OPPO Find N6 measurements
 
-Each [run](results/oppo-prefill.csv) used the same CPH2765, v5 Q3_K pack, tokenizer and 2,040 MiB expert cache. The first prediction counts toward prefill. Time includes host reads, DSP work and the output head. It excludes process and model startup. Each process started fresh. Android reported thermal status 0 before and after each run. File cache and temperature varied.
+Each [run](results/oppo-prefill.csv) used the same CPH2765, v5 Q3_K pack, tokenizer and 2,040 MiB expert cache except for the two `draft-3440` runs at 3,440 MiB. The first prediction counts toward prefill. Time includes host reads, DSP work and the output head. It excludes process and model startup. Each process started fresh. Android reported thermal status 0 before and after each run. File cache and temperature varied.
 
 ### Current prefill
 
@@ -22,9 +22,9 @@ For prompts of at least 1,024 tokens, idle readers stage the next layer during d
 
 For an 8 MiB grant with large pages, the 8,192-to-260 projections keep all nine weight strips in VTCM. Workers normalize three 32-row panels at a time and write both FP32 values for mixing and FP16 pairs for HMX. The previous panels run concurrently. The 33 predictions and output bytes matched `456ec6e` at each length.
 
-`4dab352` stores the existing FP16 outputs of eight routed experts and the shared expert in the idle dense buffers. Each worker sums a token in ascending expert order in FP32, adds the shared contribution last and updates all four residuals. On 3,340 tokens the slab grows by 2.58 MiB. A prototype with separate storage reached 329.27 and 316.98 tokens/s on the phone. The final buffer reuse and fallback have only been checked off-device.
+`4dab352` stores the existing FP16 outputs of eight routed experts and the shared expert in the idle dense buffers. Each worker sums a token in ascending expert order in FP32, adds the shared contribution last and updates all four residuals. On 3,340 tokens the slab grows by 2.58 MiB. A prototype with separate storage reached 329.27 and 316.98 tokens/s on the phone. The later `4d6f84f` build with buffer reuse ran at 316.73 tokens/s on the same prompt.
 
-`79cfbe9` unpacks four Q3_K groups from each pair of packed vectors. In the v81 `hx/prefill-tiles` simulation, aligned Q3_K expansion fell from 6,135 to 3,237 cycles at K=512 and from 24,009 to 12,417 at K=2,048. All 40 cases passed. These are kernel measurements. End-to-end impact on the OPPO is unmeasured.
+`79cfbe9` unpacks four Q3_K groups from each pair of packed vectors. In the v81 `hx/prefill-tiles` simulation, aligned Q3_K expansion fell from 6,135 to 3,237 cycles at K=512 and from 24,009 to 12,417 at K=2,048. All 40 cases passed. The phone measurement combines this change with buffer reuse and QSA selection.
 
 ### Earlier prefill results on 3,340 tokens
 
@@ -50,7 +50,22 @@ At `ca389dc` the 77 and 1,224-token prompts took 2.477 and 6.381 s (31.09 and 19
 
 The DSP knows which experts the current layer needs. It returns up to 16 future IDs in the existing reply. On prompts of at least 1,024 tokens the host also reads up to 36 low-numbered experts of the next layer before it knows the routing. These guesses cost an extra 107 MB on 3,340 tokens and 219 MB on 1,224 in the trace. The latter prompt also passed with just 720 MiB of cache (171.68 tokens/s).
 
-### Decode
+### Target verification on 1,224 input tokens
+
+`5792ae3` starts the DSP once the next pair of routed experts is ready. The host sends any additional consecutive hits and reads the remaining weights while the DSP works. For groups of at least three, eight workers load 142,336 bytes each per v5 expert. The fixed FP32 accumulation order is unchanged.
+
+| Expert cache | Revision | Mean target check per round | Committed tokens/s |
+|---:|---|---:|---:|
+| 2,040 MiB | `4d6f84f` between repeats | 204.0 ms | 11.33 |
+| 2,040 MiB | `5792ae3` | 192.4 / 194.7 ms | 11.97 / 11.83 |
+| 3,440 MiB | `4d6f84f` | 175.3 ms | 13.06 |
+| 3,440 MiB | `5792ae3` | 167.9 ms | 13.56 |
+
+Each Q4_K run made the same decisions over 52 rounds and matched all 129 target IDs and output bytes. The check column averages `dflash_round verify_us` and excludes drafting and commit. The rate counts the 128 committed tokens after prefill and includes all work. At 2,040 MiB the eleven six-position checks fell from 356.9 to 338.2 / 339.9 ms. Without a draft, the two revisions ran at 8.19 and 8.52 tokens/s. Temperature and storage contention varied.
+
+The exact QSA cutoff in `4d6f84f` compares 32 scores per HVX vector and keeps the lower group ID on ties. In the v81 simulator, the 1,024-group selection took 211,383 cycles versus 358,008 previously. The 1,224-token input stays below the 512-group cutoff.
+
+### Earlier decode
 
 For the 1,224-token prompt, 129 predictions included 128 timed decode steps. The drafts reproduced the corresponding target IDs and output bytes. We reversed the order of the two draft builds after the target-only run.
 
