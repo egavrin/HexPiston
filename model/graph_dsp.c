@@ -1208,6 +1208,10 @@ static void gdn_update(qx_dsp_context *ctx,delta_cache *cache,const float *w,uns
 #include "gdn_chunk.inc"
 #endif
 
+#ifdef QG_GDN_HVX
+#include "gdn_panel.inc"
+#endif
+
 #ifdef QG_WIDE_PREFILL
 static int gdn_group(qx_dsp_context *ctx,graph *g,unsigned layer,const float *w) {
     if (prepare_cache(g,layer)) return -2;
@@ -1219,7 +1223,8 @@ static int gdn_group(qx_dsp_context *ctx,graph *g,unsigned layer,const float *w)
     if (enabled) {
 #ifdef QG_GDN_HVX
         gdn_job job={g->delta[layer],w,g->pos,s->group_panels*QG_CHUNK,g->rows,.extra=s->extra_rows};
-        if (!gdn_try_vtcm(ctx,job))
+        if (gdn_try_panels(ctx,&job)) s->gdn_hmx_chunks+=s->group_panels/2;
+        else if (!gdn_try_vtcm(ctx,job))
 #endif
         for (unsigned i=0;i<s->group_panels;i+=2) {
             gdn_update_chunk(g->delta[layer],w,g->pos+i*QG_CHUNK,slab_group_rows(g,i),

@@ -30,6 +30,18 @@ static inline uint64_t qx_profile_details(const uint64_t *profile) {
 #define QX_PROFILE_COMPUTE_BEGIN(ctx, enabled, name) ((void)(ctx))
 #define QX_PROFILE_COMPUTE_END(ctx, name, elapsed) ((void)(ctx))
 #endif
+enum { QX_HMX_TILE_BYTES=32*32*2 };
+/* Hexagon v81 HMX manual §4.2.1. The deep instruction accepts 1..32
+   adjacent activation tiles. The weight range must end at the same depth. */
+static inline void hmx_mac_span(const void *act,const void *weight,unsigned count) {
+    unsigned activation_control=((count-1)<<11)|(14u<<7)|(31u<<2);
+    unsigned weight_range=count*QX_HMX_TILE_BYTES-1;
+    __asm__ volatile("{ activation.hf = mxmem(%0,%2):deep\n\t"
+                     "  weight.hf = mxmem(%1,%3) }"
+                     : : "r"((uintptr_t)act),"r"((uintptr_t)weight),
+                         "r"(activation_control),"r"(weight_range) : "memory");
+}
+
 enum { QX_EXPERT_AUTO, QX_EXPERT_REFERENCE, QX_EXPERT_FORCE };
 struct qx_dsp_context {
     compute_res_attr_t res;

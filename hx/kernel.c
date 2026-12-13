@@ -20,7 +20,7 @@
 /* An internal result: the integer path declined a tiled expert. */
 enum { QX_TILE_FALLBACK=0x7174696c };
 
-enum { WIDTH = 32, TILE = 2048 };
+enum { WIDTH = 32, TILE = QX_HMX_TILE_BYTES };
 enum { MIN_WORKSPACE=4*TILE, MAX_WORKSPACE=1u<<20 };
 /* Integer kernels keep HMX_WORKSPACE below their DMA ring. Independent
    prefill projections can use the whole grant once the ring is idle. */
@@ -175,17 +175,6 @@ __attribute__((noinline)) static void hmx_mac(const uint16_t *act,const uint16_t
     Q6_activation_hf_mxmem_RR((uintptr_t)act, (14u<<7)|(31u<<2));
     Q6_weight_hf_mxmem_RR((uintptr_t)weight,TILE-1);
     __asm__ volatile("" ::: "memory");
-}
-
-/* Hexagon v81 HMX manual §4.2.1. The deep instruction accepts 1..32
-   adjacent activation tiles. The weight range must end at the same depth. */
-static inline void hmx_mac_span(const uint16_t *act,const uint16_t *weight,unsigned count) {
-    unsigned activation_control=((count-1)<<11)|(14u<<7)|(31u<<2);
-    unsigned weight_range=count*TILE-1;
-    __asm__ volatile("{ activation.hf = mxmem(%0,%2):deep\n\t"
-                     "  weight.hf = mxmem(%1,%3) }"
-                     : : "r"((uintptr_t)act),"r"((uintptr_t)weight),
-                         "r"(activation_control),"r"(weight_range) : "memory");
 }
 
 __attribute__((noinline)) static void hmx_mac_deep(const uint16_t *act,const uint16_t *weight) {
