@@ -70,9 +70,12 @@ static void check_group(qx_dsp_context *ctx) {
             for (unsigned h=0;h<64;++h) panel[j].ba[h]=sample(13);
         }
         memcpy(serial,panel,QG_CHUNK*sizeof(*panel));
-        gdn_update(NULL,&seed_state,w,base+p*QG_CHUNK,QG_CHUNK,serial);
-        for (unsigned j=0;j<QG_CHUNK;++j)
+        /* A single step always takes a fresh dot product. This oracle
+           never uses the fused next-key reduction or its carry. */
+        for (unsigned j=0;j<QG_CHUNK;++j) {
+            gdn_update(NULL,&seed_state,w,base+p*QG_CHUNK+j,1,serial+j);
             memcpy(expected[p*QG_CHUNK+j],serial[j].core,sizeof(serial[j].core));
+        }
     }
     unsigned at=QX_GDN_HMX_WORKSPACE,stop=at+QX_WORKER_MAX*sizeof(seed_state.memory[0]);
     ctx->vtcm[at-1]=ctx->vtcm[stop]=0xab;
