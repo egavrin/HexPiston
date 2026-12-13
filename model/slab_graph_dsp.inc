@@ -236,13 +236,13 @@ static int slab_step(qx_dsp_context *ctx,graph *g,qg_slab_reply *reply) {
                     if (p.id==QG_BANKS) return suspend_decode(g,QG_NEED_BANK,&key,1,&reply->step);
                     ins->p.id=p.id;
                 }
-                s->dense_done=0;
+                s->group_done=0;
                 rc=slab_instruction(ctx,g,ins->op,&p,slab_rows(g));
                 if (!rc && (s->phase==SLAB_PREFIX || s->phase==SLAB_SUFFIX)) {
                     unsigned param=ins->op==QG_COMPACT_PARAM?p.src:0;
-                    if (!s->dense_done && param!=QG_GDN) {
-                        /* PLE and causal QSA consume the preceding panel's
-                           cache. GDN already advanced every full pair. */
+                    if (!s->group_done && param!=QG_GDN) {
+                        /* PLE and ungrouped QSA need the position of each
+                           panel. GDN already advanced every full pair. */
                         int positional=param==QG_PLE || param==QG_QSA;
                         for (s->panel=1;s->panel<s->group_panels && !rc;++s->panel) {
                             if (positional) slab_position(g,s->cursor+s->panel*QG_CHUNK);

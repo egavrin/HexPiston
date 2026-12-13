@@ -331,7 +331,7 @@ static void check_grouped_projection(void) {
     unsigned type=QX_TYPE_Q3_K_TILED;
     for (unsigned panels=2;panels<=8;panels+=2) for (unsigned mode=0;mode<5;++mode) {
         s->phase=mode%2?SLAB_PREFIX:SLAB_SUFFIX;
-        s->group_panels=panels; s->dense_done=0;
+        s->group_panels=panels; s->group_done=0;
         for (unsigned p=0;p<panels;++p) {
             token_row *a=p?s->extra_rows+(p-1)*QG_CHUNK:g->rows;
             memset(a,0,QG_CHUNK*sizeof(*a));
@@ -346,7 +346,7 @@ static void check_grouped_projection(void) {
         group_failure=mode==4 && panels>2 ? 2:0;
         int rc=matrix(NULL,g,&q,&raw,(size_t)q.rows*qx_dsp_row_bytes(type,QG_H),type,NULL,0,NULL);
         assert(rc==(!group_limit?-7:group_failure?-13:0));
-        assert(s->dense_done==!rc);
+        assert(s->group_done==!rc);
         if (!rc) {
             assert(group_next==QG_CHUNK*panels);
             if (group_limit==256) assert(group_calls==1);

@@ -84,10 +84,10 @@ typedef struct {
     slab_row *pages[QG_SLAB_MAX/QG_CHUNK];
     unsigned base,count,cursor,layer,stage,expert,previous[2];
     unsigned layer_pc,panels,want_head,expert_offset;
-    /* Dense matrices share a weight expansion across complete 32-row
-       panels. Attention and routing still visit them in token order. */
+    /* Dense projections share weight expansions and QSA shares packed KV.
+       Each cache append and routed reduction still follows token order. */
     unsigned phase,group_capacity,group_panels,panel,ple_panel,route_pc,gdn_hmx_chunks;
-    int dense_done;
+    int group_done;
 #ifdef QX_PREFILL_PROFILE
     unsigned dense_staged,wide_expert_tiles;
 #endif
@@ -639,7 +639,7 @@ static int matrix_dense_group(qx_dsp_context *ctx,graph *g,const qg_request *p,c
             /* Delay all writes until the whole projection has succeeded. */
             for (unsigned i=0;i<s->group_panels;++i)
                 matrix_output(ctx,slab_group_rows(g,i),p,QG_CHUNK,y+i*QG_CHUNK*n);
-            s->dense_done=1;
+            s->group_done=1;
         }
     }
     if (a!=s->wide) free(a);
@@ -674,7 +674,7 @@ static int matrix(qx_dsp_context *ctx,graph *g,const qg_request *p,const void *w
     if ((dense_version || type==30 || qx_k_tile_base(type)) && !p->flag && m==QG_CHUNK && g->running==QG_SLAB_START &&
         (g->slab->phase==SLAB_PREFIX || g->slab->phase==SLAB_SUFFIX) && !g->slab->panel) {
         int rc=matrix_dense_group(ctx,g,p,weights,bytes,type,dense_version);
-        if (rc || g->slab->dense_done) {
+        if (rc || g->slab->group_done) {
             unsigned workspace=qx_dsp_workspace_bytes(ctx);
             if (workspace>g->peak_vtcm) g->peak_vtcm=workspace;
             return rc;
@@ -1161,18 +1161,18 @@ static void qsa_prepare_queries(void *arg,unsigned worker,unsigned workers) {
 
 /* Write each cache entry exactly once, in order. A later matrix fallback
    must only re-reduce the prepared queries, even after partial output. */
-static int qsa_panel(qx_dsp_context *ctx,graph *g,unsigned layer,const float *w,float *scores,
-                     ranked_group *groups,uint8_t *keep,unsigned stride) {
+static void qsa_prepare_panel(qx_dsp_context *ctx,graph *g,unsigned layer,const float *w,float *scores,
+                              ranked_group *groups,uint8_t *keep,unsigned stride,
+                              token_row *panel,unsigned base,qx_qsa_row *rows) {
     attention_cache *c=g->attn+layer;
-    qx_qsa_row rows[QG_CHUNK];
     /* Before a possible reduction fallback, its score allocation is free.
        Use it for one rotation per row and one independent rank buffer per
        worker. A tiny context can still use the original serial workspace. */
     size_t needed=g->count*sizeof(qsa_rotation)+QX_WORKER_MAX*stride*sizeof(*groups);
     qsa_rotation *rotations=needed<=16*g->limit*sizeof(float)?(void *)scores:NULL;
     for (unsigned i=0;i<g->count;++i) {
-        token_row *r=g->rows+i;
-        unsigned pos=g->pos+i;
+        token_row *r=panel+i;
+        unsigned pos=base+i;
         qsa_rotation local,*rotation=rotations?rotations+i:&local;
         qsa_angles(g,rotation,pos);
         qsa_append_row(g,c,r,layer,i,pos,w,rotation);
@@ -1186,14 +1186,36 @@ static int qsa_panel(qx_dsp_context *ctx,graph *g,unsigned layer,const float *w,
         /* A query only visits groups complete at its own position. Later KV
            writes cannot alter any earlier complete group. */
         ranked_group *scratch=(void *)(rotations+g->count);
-        qsa_prepare_job job={g->rows,g->count,g->pos,stride,c->index,w,rotations,scratch,keep};
+        qsa_prepare_job job={panel,g->count,base,stride,c->index,w,rotations,scratch,keep};
         qx_workers_run(ctx,qsa_prepare_queries,&job);
     }
-    int rc=qx_dsp_qsa_prefill(ctx,c->kv,rows,g->count);
-    if (rc) return rc<0 ? -2 : 0;
-    for (unsigned i=0;i<g->count;++i) {
-        qsa_query query={.row=g->rows+i,.pos=rows[i].pos,.keep=keep+i*stride,.scores=scores};
-        qsa_reduce(ctx,c,&query,1,NULL);
+}
+
+/* The wide scratch is no longer live between the last query projection
+   and the attention output projection. Save one mask per query there.
+   A declined wide reduction retries each panel without appending again. */
+static int qsa_panels(qx_dsp_context *ctx,graph *g,unsigned layer,const float *w,float *scores,
+                      ranked_group *groups,unsigned stride,qx_qsa_row *rows,uint8_t *masks,unsigned panels) {
+    attention_cache *c=g->attn+layer;
+    for (unsigned i=0;i<panels;++i) {
+        unsigned first=i*g->count;
+        qsa_prepare_panel(ctx,g,layer,w,scores,groups,masks+first*stride,stride,
+                          slab_group_rows(g,i),g->pos+first,rows+first);
+    }
+    if (panels>1) {
+        int rc=qx_dsp_qsa_prefill(ctx,c->kv,rows,panels*g->count);
+        if (rc) return rc<0 ? -2 : 0;
+    }
+    for (unsigned i=0;i<panels;++i) {
+        unsigned first=i*g->count;
+        int rc=qx_dsp_qsa_prefill(ctx,c->kv,rows+first,g->count);
+        if (rc<0) return -2;
+        if (rc) continue;
+        token_row *panel=slab_group_rows(g,i);
+        for (unsigned j=0;j<g->count;++j) {
+            qsa_query query={.row=panel+j,.pos=rows[first+j].pos,.keep=masks+(first+j)*stride,.scores=scores};
+            qsa_reduce(ctx,c,&query,1,NULL);
+        }
     }
     return 0;
 }
@@ -1215,10 +1237,23 @@ static int qsa(qx_dsp_context *ctx,graph *g,unsigned layer,const float *w) {
     int target=g->running==QG_DECODE_START || g->running==QG_VERIFY_START || g->running==QG_REPLAY_START;
     if (ctx && layer<40 && g->count && g->count<=QG_CHUNK &&
         (target || (g->running==QG_SLAB_START && g->count>=4))) {
+        prefill_slab *slab=target?NULL:g->slab;
+        unsigned panels=slab && slab->phase==SLAB_PREFIX && !slab->panel ? slab->group_panels : 1;
+        unsigned count=panels*g->count;
+        if (panels>1 && slab->wide && slab->wide_bytes>=count*(sizeof(qx_qsa_row)+group_count)) {
+            qx_qsa_row *rows=(void *)slab->wide;
+            uint8_t *masks=(void *)(rows+count);
+            record_peak(g,score_bytes+group_count*(sizeof(*groups)+1));
+            int rc=qsa_panels(ctx,g,layer,w,scores,groups,group_count,rows,masks,panels);
+            if (!rc) slab->group_done=1;
+            free(scores); free(groups); free(keep);
+            return rc;
+        }
         uint8_t *masks=malloc(group_count*g->count);
         if (masks) {
+            qx_qsa_row rows[QG_CHUNK];
             record_peak(g,score_bytes+group_count*(sizeof(*groups)+1+g->count));
-            int rc=qsa_panel(ctx,g,layer,w,scores,groups,masks,group_count);
+            int rc=qsa_panels(ctx,g,layer,w,scores,groups,group_count,rows,masks,1);
             free(masks); free(scores); free(groups); free(keep);
             return rc;
         }
@@ -1616,7 +1651,13 @@ static int command_impl(qx_dsp_context *ctx,void **state,uint32_t op,const void 
             return rc;
         }
 #endif
-        { int rc=op==QG_QSA ? qsa(ctx,g,p.layer,w) : gdn(ctx,g,p.layer,w); if (!rc) g->indexed[p.layer]+=g->count; return rc; }
+        {
+            int rc=op==QG_QSA ? qsa(ctx,g,p.layer,w) : gdn(ctx,g,p.layer,w);
+            unsigned panels=op==QG_QSA && g->running==QG_SLAB_START && g->slab->group_done
+                            ? g->slab->group_panels : 1;
+            if (!rc) g->indexed[p.layer]+=g->count*panels;
+            return rc;
+        }
     case QG_PLE_ROWS:
         if (bytes || no!=g->count*16*4) return -1;
         ple_rows(g,output); return 0;
