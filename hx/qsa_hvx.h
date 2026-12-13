@@ -24,11 +24,13 @@ static inline void qx_qsa_add(float *out,const uint16_t *value,float probability
         qx_hvx_store(out+d+32,Q6_Vsf_vadd_VsfVsf(qx_hvx_load(out+d+32),Q6_Vsf_vmpy_VsfVsf(p,Q6_V_hi_W(v))));
     }
 }
+static inline HVX_Vector qx_qsa_gate_vec(HVX_Vector raw,HVX_Vector inv,const float *gate) {
+    HVX_Vector scaled=Q6_Vsf_vmpy_VsfVsf(raw,inv);
+    return Q6_Vsf_vmpy_VsfVsf(scaled,qx_sigmoid_hvx(qx_hvx_load(gate)));
+}
 static inline void qx_qsa_gate(float *out,const float *gate,float denominator) {
     HVX_Vector inv=qx_hvx_float(1.0f/denominator);
-    for (unsigned d=0;d<256;d+=32) {
-        HVX_Vector scaled=Q6_Vsf_vmpy_VsfVsf(qx_hvx_load(out+d),inv);
-        qx_hvx_store(out+d,Q6_Vsf_vmpy_VsfVsf(scaled,qx_sigmoid_hvx(qx_hvx_load(gate+d))));
-    }
+    for (unsigned d=0;d<256;d+=32)
+        qx_hvx_store(out+d,qx_qsa_gate_vec(qx_hvx_load(out+d),inv,gate+d));
 }
 #endif

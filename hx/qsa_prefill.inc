@@ -9,7 +9,7 @@ typedef struct {
     const qx_qsa_row *rows;
     unsigned count,total,blocks,stride,head,dim;
     uint16_t *weights,*tail;
-    HVX_Vector *scores;
+    HVX_Vector *scores,*result;
     uint32_t *masks;
     float denom[32*8];
     unsigned bad[QX_WORKER_MAX];
@@ -178,11 +178,8 @@ static void qsa_finish_heads(void *arg,unsigned index,unsigned workers) {
     if (qsa_any(bad)) b->bad[index]=1;
 }
 
-/* Keep the score bank sized for one 32-token panel. With more panels,
-   keys and values get separate banks. Each panel uses its own causal
-   depth, with a fixed pitch between output stripes in the value bank. */
-static inline __attribute__((always_inline)) int qsa_panel_hmx(qx_dsp_context *ctx,qsa_batch *b,
-                                               uint16_t *q,const uint16_t *values,unsigned dim) {
+static inline __attribute__((always_inline)) void qsa_scores_hmx(qx_dsp_context *ctx,qsa_batch *b,
+                                                uint16_t *q,unsigned dim) {
     unsigned depth=dim/32,live=(b->blocks+7)&~7u,panels=(b->count+3)/4;
     for (unsigned p=0;p<panels;++p) {
         qsa_pack_queries(b,p*4,(HVX_Vector *)q);
@@ -199,22 +196,110 @@ static inline __attribute__((always_inline)) int qsa_panel_hmx(qx_dsp_context *c
         }
         memset(scores+b->blocks*16,0,(live-b->blocks)*TILE);
     }
-    qx_workers_run(ctx,qsa_softmax,b);
-    for (unsigned i=0;i<QX_WORKER_MAX;++i) if (b->bad[i]) return 0;
-    if (values==b->weights) qx_workers_run(ctx,qsa_pack_values,b);
+}
+
+static inline __attribute__((always_inline)) void qsa_values_hmx(qx_dsp_context *ctx,qsa_batch *b,
+                                                const uint16_t *values,unsigned dim) {
+    unsigned depth=dim/32,live=(b->blocks+7)&~7u,panels=(b->count+3)/4;
     for (unsigned p=0;p<panels;++p) {
         for (unsigned d=0;d<depth;++d) {
             Q6_mxclracc_hf();
             for (unsigned t=0;t<live;t+=8)
                 hmx_mac_deep((const uint16_t *)(b->scores+(p*b->stride+t)*16),values+(d*b->stride+t)*(TILE/2));
             ctx->tiles+=live;
+            if (b->result) {
+                Q6_bias_mxmem2_A(ctx->vtcm+2*TILE);
+                Q6_mxmem_AR_after_hf(b->result+(p*depth+d)*16,0);
+                __asm__ volatile("" ::: "memory");
+                continue;
+            }
             const uint16_t *result=(const uint16_t *)store_hmx_result(ctx);
             for (unsigned r=0;r<4 && p*4+r<b->count;++r)
                 qx_store_prefill_output(result+r*8*32,8,b->rows[p*4+r].out+b->head*8*dim+d*32,dim);
         }
     }
+}
+
+/* Keep the score bank sized for one 32-token panel. With more panels,
+   keys and values get separate banks. Each panel uses its own causal
+   depth, with a fixed pitch between output stripes in the value bank. */
+static inline __attribute__((always_inline)) int qsa_panel_hmx(qx_dsp_context *ctx,qsa_batch *b,
+                                               uint16_t *q,const uint16_t *values,unsigned dim) {
+    qsa_scores_hmx(ctx,b,q,dim);
+    qx_workers_run(ctx,qsa_softmax,b);
+    for (unsigned i=0;i<QX_WORKER_MAX;++i) if (b->bad[i]) return 0;
+    if (values==b->weights) qx_workers_run(ctx,qsa_pack_values,b);
+    qsa_values_hmx(ctx,b,values,dim);
     qx_workers_run(ctx,qsa_finish_heads,b);
     for (unsigned i=0;i<QX_WORKER_MAX;++i) if (b->bad[i]) return 0;
+    return 1;
+}
+
+/* HMX stores adjacent heads interleaved. Normalize and gate both while
+   they are in registers, with no intermediate FP32 store to the graph. */
+static void qsa_finish_pairs(qsa_batch *b,unsigned index,unsigned workers) {
+    HVX_Vector bad=Q6_V_vzero();
+    for (unsigned i=index;i<b->count*4;i+=workers) {
+        unsigned head=b->head*8+2*(i%4);
+        const qx_qsa_row *r=b->rows+i/4;
+        HVX_Vector even=qx_hvx_float(1.0f/b->denom[2*i]);
+        HVX_Vector odd=qx_hvx_float(1.0f/b->denom[2*i+1]);
+        const HVX_Vector *result=b->result+(i/16)*8*16+i%16;
+        for (unsigned d=0;d<256;d+=32) {
+            HVX_VectorPair pair=Q6_Wsf_vcvt_Vhf(result[(d/32)*16]);
+            HVX_Vector x=Q6_V_lo_W(pair),y=Q6_V_hi_W(pair);
+            bad=Q6_V_vor_VV(bad,Q6_V_vor_VV(qsa_invalid(x),qsa_invalid(y)));
+            const float *gate=r->q+head*512+256+d;
+            float *out=r->out+head*256+d;
+            qx_hvx_store(out,qx_qsa_gate_vec(x,even,gate));
+            qx_hvx_store(out+256,qx_qsa_gate_vec(y,odd,gate+512));
+        }
+    }
+    if (qsa_any(bad)) b->bad[index]=1;
+}
+
+typedef struct { qsa_batch *soft,*finish; } qsa_work;
+static void qsa_worker(void *arg,unsigned index,unsigned workers) {
+    qsa_work *job=arg;
+    if (job->soft) qsa_softmax(job->soft,index,workers);
+    if (job->finish) qsa_finish_pairs(job->finish,index,workers);
+}
+
+/* Four live descriptions, three score banks and two result banks.
+   HVX handles softmax i-1 and the final gate i-3 while HMX computes
+   scores i and weighted values i-2. Join before reusing any storage. */
+static int qsa_pipeline(qx_dsp_context *ctx,qx_compact_workers *workers,const qsa_batch *base,
+                        const qx_qsa_row *rows,unsigned count,unsigned width,unsigned blocks,
+                        uint16_t *q,const uint16_t *values,uint32_t *masks) {
+    unsigned stripes=count/width,score_vectors=(width/4)*base->stride*16;
+    unsigned result_vectors=(width/4)*8*16;
+    HVX_Vector *results=base->scores+3*score_vectors;
+    qsa_batch ring[4];
+    for (unsigned i=0;i<stripes+3;++i) {
+        qsa_work job={.soft=i && i<=stripes?ring+((i-1)&3):NULL,
+                      .finish=i>=3?ring+((i-3)&3):NULL};
+        if (job.soft || job.finish) qx_workers_start_job(workers,qsa_worker,&job);
+        if (i<stripes) {
+            unsigned first=i*width,panel=first&~31u;
+            qsa_batch *b=ring+(i&3);
+            *b=*base;
+            b->count=width;
+            b->rows=rows+first;
+            /* Both halves use the complete reference panel's causal
+               depth, including the padded suffix of the value product. */
+            b->blocks=(rows[panel+31].pos+32)/32;
+            b->masks=masks+panel*blocks+(first-panel)*b->blocks;
+            b->scores=base->scores+(i%3)*score_vectors;
+            b->result=results+(i&1)*result_vectors;
+            qsa_scores_hmx(ctx,b,q,256);
+        }
+        if (i>=2 && i<stripes+2) qsa_values_hmx(ctx,ring+((i-2)&3),values,256);
+        if (job.soft || job.finish) {
+            qx_workers_join_job(workers);
+            for (unsigned k=0;k<QX_WORKER_MAX;++k)
+                if ((job.soft && job.soft->bad[k]) || (job.finish && job.finish->bad[k])) return 0;
+        }
+    }
     return 1;
 }
 
@@ -234,7 +319,16 @@ static inline __attribute__((always_inline)) int qsa_hmx(qx_dsp_context *ctx,con
     qsa_batch b={.kv=kv,.count=batch,.total=total,.stride=stride,.dim=dim};
     b.tail=q+DEEP_BYTES/2;
     b.scores=(HVX_Vector *)(values+depth*stride*(TILE/2));
-    uint32_t *masks=(uint32_t *)(b.scores+panels*stride*16);
+    qx_compact_workers *workers=banks==2 && dim==256?qx_workers_for_dense(ctx):NULL;
+    unsigned width=0,tiles=panels*stride;
+    if (workers) {
+        size_t room=ctx->vtcm_bytes-((uint8_t *)b.scores-ctx->vtcm)-count*blocks*sizeof(uint32_t);
+        for (unsigned n=32;n>=16;n/=2) {
+            unsigned needed=(n/4)*(3*stride+2*depth);
+            if (needed*TILE<=room) { width=n; tiles=needed; break; }
+        }
+    }
+    uint32_t *masks=(uint32_t *)(b.scores+tiles*16);
     /* Give each panel a compact, independent mask. A group contains
        whole panels only. The one-panel path may have a partial tail. */
     for (unsigned first=0;first<count;first+=batch) {
@@ -251,6 +345,10 @@ static inline __attribute__((always_inline)) int qsa_hmx(qx_dsp_context *ctx,con
             b.weights=values;
             qx_workers_run(ctx,qsa_pack_values,&b);
             b.weights=keys;
+        }
+        if (width) {
+            if (!qsa_pipeline(ctx,workers,&b,rows,count,width,blocks,q,values,masks)) return 0;
+            continue;
         }
         for (unsigned first=0;first<count;first+=batch) {
             b.rows=rows+first;
