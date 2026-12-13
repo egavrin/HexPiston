@@ -411,7 +411,7 @@ static int pin_record(qx_model *m,uint8_t *out,routed_slot *slot,const expert_re
     m->pins[m->pin_count].slot=slot;
     m->pins[m->pin_count++].generation=generation;
     qg_expert_ref r={.spec=record->spec,.fd=m->cache.fd[m->layer],
-                     .extent=(uint32_t)routed_cache_share(&m->cache),
+                     .extent=routed_cache_extent(&m->cache,m->layer),
                      .offset=(uint32_t)routed_cache_offset(&m->cache,m->layer,slot),.length=record->total};
     memcpy(out,&r,sizeof(r));
     return 0;

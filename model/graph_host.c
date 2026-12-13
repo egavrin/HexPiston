@@ -80,7 +80,7 @@ static void *payload(qx_model *m) { return m->packet+sizeof(qg_request); }
 static int free_cache(qx_model *m) {
     int failed=0;
     for (unsigned l=0;l<40;++l) if (m->cache.arena[l]) {
-        int rc=qx_hmx_extended_free(m->cache.arena[l],m->cache.fd[l],(uint32_t)routed_cache_share(&m->cache));
+        int rc=qx_hmx_extended_free(m->cache.arena[l],m->cache.fd[l],routed_cache_extent(&m->cache,l));
         if (rc) { if (!failed) failed=rc; }
         else m->cache.arena[l]=NULL;
     }
@@ -88,7 +88,7 @@ static int free_cache(qx_model *m) {
 }
 /* One extent per layer, fixed for the lifetime of the DSP graph. Reserve
    4 GiB for fixed windows, the optional draft, state, slabs and Android.
-   The default ceiling holds 102 v5 routed records per layer. */
+   The default ceiling holds about 102 v5 records per layer on average. */
 static unsigned cache_layer_mib(void) {
     const char *setting=getenv("QX_EXPERT_CACHE_MIB");
     if (setting && *setting) {
@@ -111,30 +111,61 @@ static unsigned cache_layer_mib(void) {
     if (available>=4096+4480) return 112;
     return (unsigned)(available-4096)/40;
 }
+/* A larger working set benefits more from an extra slot at some layers
+   than at others. tests/model/loopback/cache-profile.py generates these
+   two v5 allocations from target-only reuse distances. Interpolate between
+   them and the equal splits at 26 and 144 MiB. Carry the remainder so
+   every intermediate budget sums to exactly 40*mean MiB. */
+static void size_cache_extents(routed_cache *c,unsigned mean,int balanced) {
+    static const uint8_t medium[40]={
+        118,94,94,70,94,78,58,70,82,70,70,70,70,82,106,58,58,70,94,58,
+        58,70,66,70,46,70,82,70,58,70,70,66,58,66,58,70,58,58,70,82};
+    static const uint8_t large[40]={
+        144,130,130,106,126,114,94,102,110,102,90,102,114,118,144,94,94,106,142,78,
+        82,106,106,106,82,106,130,102,110,118,118,106,94,118,122,130,118,112,130,144};
+    c->budget=(size_t)40*mean<<20;
+    memset(c->extent,0,sizeof(c->extent));
+    if (!balanced) return;
+    unsigned lo=mean<=72?26:mean<=112?72:112;
+    unsigned hi=mean<=72?72:mean<=112?112:144;
+    unsigned carry=0;
+    for (unsigned l=0;l<40;++l) {
+        unsigned a=lo==26?26:lo==72?medium[l]:large[l];
+        unsigned b=hi==144?144:hi==112?large[l]:medium[l];
+        carry+=(hi-mean)*a+(mean-lo)*b;
+        c->extent[l]=(carry/(hi-lo))<<20;
+        carry%=hi-lo;
+    }
+}
 static int open_cache(qx_model *m) {
     unsigned share=cache_layer_mib();
     if (!share) {
         fprintf(stderr,"QX_EXPERT_CACHE_MIB must be a multiple of 40 from 720 to 5760\n");
         return -1;
     }
+    int balanced=share>26 && share<144 && !strcmp(qx_pack_variant(m->pack),"dense-q3k");
     for (;;) {
-        m->cache.budget=(size_t)40*share<<20;
+        size_cache_extents(&m->cache,share,balanced);
         unsigned layer=0;
         int rc=0;
         for (;layer<40;++layer) {
             void *arena=NULL;
-            rc=qx_hmx_extended_alloc(m->hmx,share<<20,&arena,&m->cache.fd[layer]);
+            rc=qx_hmx_extended_alloc(m->hmx,routed_cache_extent(&m->cache,layer),&arena,&m->cache.fd[layer]);
             if (rc) break;
             m->cache.arena[layer]=arena;
         }
         if (!rc) {
-            fprintf(stderr,"expert_cache_mib=%u layer_mib=%u\n",40*share,share);
+            fprintf(stderr,"expert_cache_mib=%u mean_layer_mib=%u split=%s\n",
+                    40*share,share,balanced?"profiled":"equal");
             return 0;
         }
-        fprintf(stderr,"expert_cache_map_failed layer=%u layer_mib=%u rc=0x%x\n",layer,share,rc);
+        fprintf(stderr,"expert_cache_map_failed layer=%u layer_mib=%u rc=0x%x\n",
+                layer,routed_cache_extent(&m->cache,layer)>>20,rc);
         /* No reference has been sent to the DSP yet. A later retry must
            unmap every partial extent at its original size first. */
         if (free_cache(m) || share==18) return -2;
+        /* A per-FD limit may allow the same budget with equal extents. */
+        if (balanced) { balanced=0;continue; }
         static const unsigned fallback[]={112,80,64,51,26,18};
         for (unsigned i=0;i<sizeof(fallback)/sizeof(*fallback);++i)
             if (fallback[i]<share) { share=fallback[i];break; }
