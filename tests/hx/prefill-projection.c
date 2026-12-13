@@ -116,6 +116,51 @@ static void projection(qx_dsp_context *ctx,unsigned base,unsigned m,unsigned n,u
         memcpy(&bits,actual+m*n+i,4);
         assert(bits==0xa5a5a5a5u);
     }
+    /* Scatter the input and output rows, leaving unaligned gaps on both
+       sides of each field, as in two independent token_row allocations. */
+    float *src=malloc((k+3)*m*sizeof(*src)),*dst=malloc((n+5)*m*sizeof(*dst));
+    const float *sources[QX_PREFILL_MAX_ROWS];
+    float *outputs[QX_PREFILL_MAX_ROWS];
+    assert(src && dst);
+    memset(dst,0xa5,(n+5)*m*sizeof(*dst));
+    for (unsigned i=0;i<m;++i) {
+        float *row=src+(m-1-i)*(k+3)+1;
+        for (unsigned j=0;j<k;++j) {
+            __fp16 f;
+            memcpy(&f,x+i*k+j,2);
+            row[j]=(float)f;
+            /* Values between two representable halves round back to f. */
+            if (j%3==0) row[j]*=1.00006103515625f;
+        }
+        sources[i]=row;
+        outputs[i]=dst+i*(n+5)+1;
+    }
+    const float *last=sources[m-1];
+    sources[m-1]=NULL;
+    assert(qx_dsp_tiled_rows(ctx,type,m,n,k,sources,tiles+skew,outputs)==0);
+    sources[m-1]=last;
+    unsigned prev_grant=ctx->vtcm_bytes;
+    ctx->vtcm_bytes=8192;
+    assert(qx_dsp_tiled_rows(ctx,type,m,n,k,sources,tiles+skew,outputs)==0);
+    ctx->vtcm_bytes=prev_grant;
+    for (unsigned i=0;i<(n+5)*m*4;++i) assert(((uint8_t *)dst)[i]==0xa5);
+    before=ctx->tiles;
+    assert(qx_dsp_tiled_rows(ctx,type,m,n,k,sources,tiles+skew,outputs)==1 && !pending);
+    assert(ctx->tiles-before==((m+31)/32)*((n+31)/32)*(k/32));
+    for (unsigned i=0;i<m;++i) {
+        assert(!memcmp(expected+i*n,outputs[i],4*n));
+        for (unsigned j=0;j<5;++j) {
+            uint32_t bits;
+            memcpy(&bits,(j?outputs[i]+n+j-1:outputs[i]-1),4);
+            assert(bits==0xa5a5a5a5u);
+        }
+    }
+    if (k>=n && m%64==0) {
+        for (unsigned i=0;i<m;++i) outputs[i]=(float *)sources[i];
+        assert(qx_dsp_tiled_rows(ctx,type,m,n,k,sources,tiles+skew,outputs)==1 && !pending);
+        for (unsigned i=0;i<m;++i) assert(!memcmp(expected+i*n,outputs[i],4*n));
+    }
+    free(src);free(dst);
     unsigned grant=ctx->vtcm_bytes;
     ctx->vtcm_bytes=8192;
     assert(qx_dsp_tiled_prefill(ctx,type,m,n,k,x,tiles+skew,actual)==0 && !pending);
