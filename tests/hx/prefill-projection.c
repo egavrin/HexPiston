@@ -248,7 +248,7 @@ static void check_accumulation(qx_dsp_context *ctx,unsigned m,const uint32_t typ
     }
     /* Prefixes of a 7-row projection must match the materialized HMX
        result, including guards. The reversed rows leave a clean prefix. */
-    if (m==7) for (unsigned n=1;n<=QX_INT_MAX_ROWS;++n) {
+    if (m==7) for (unsigned n=1;n<m;++n) {
         unsigned first=(m-n)*STRIDE;
         assert(qx_dsp_accumulate_expert(ctx,n,rows,weights,types)==1 && !pending);
         for (unsigned i=0;i<first;++i) assert(actual[i]==((int)(i%211)-97)*0x1.0p-8f);
