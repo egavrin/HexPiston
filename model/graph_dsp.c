@@ -537,7 +537,10 @@ static void remember_token(graph *g,unsigned token,const uint8_t *raw) {
 _Static_assert(QG_PLE_CACHE>0 && !(QG_PLE_CACHE&(QG_PLE_CACHE-1)) &&
                QG_PLE_CACHE<=UINT16_MAX,"PLE index needs a power of two and 16-bit links");
 static unsigned ple_hash(uint32_t id) {
-    return (id*UINT32_C(2654435761))>>(32-__builtin_ctz(2*QG_PLE_CACHE));
+    /* Keep the final mask explicit. In the v81 PIC build a multiply
+       followed by a right shift used the full 64-bit product, indexing
+       outside ple_bucket on the first prompt. Fold all 28 ID bits. */
+    return (id^(id>>10)^(id>>20))&(2u*QG_PLE_CACHE-1);
 }
 static const uint8_t *cached_ple(graph *g,uint32_t id) {
     for (unsigned p=g->ple_bucket[ple_hash(id)];p;p=g->ple_link[p-1])
