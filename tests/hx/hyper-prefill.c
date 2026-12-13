@@ -152,6 +152,13 @@ int main(void) {
     run(&ctx,4,QX_TYPE_Q4_K_TILED,4,0);
     run(&ctx,8,30,8,0);
     run(&ctx,16,30,8,0);
+    /* A smaller grant still has room for the table and a narrow bank.
+       Exercise the boundary with all eight workers and a guarded end. */
+    ctx.vtcm_bytes=4u<<20;
+    memset(ctx.vtcm+ctx.vtcm_bytes,0xcd,65536);
+    run(&ctx,8,30,8,0);
+    for (unsigned i=0;i<65536;++i) assert(ctx.vtcm[ctx.vtcm_bytes+i]==0xcd);
+    ctx.vtcm_bytes=VTCM_BYTES;
     check_injection(&ctx);
     run(&ctx,2,QX_TYPE_Q4_K_TILED,0,0);
     run(&ctx,2,30,4,1);

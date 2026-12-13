@@ -60,11 +60,11 @@ enum { EXPERT_H=2048, EXPERT_F=512, PREFILL_STRIPES=16,
 /* A naturally aligned 256 KiB subrange cannot span two pages of
    that size or larger. Separate every worker's gather destination from
    both the table and the live HMX banks or expert DMA records below. */
-static HVX_Vector *activation_region(const qx_dsp_context *ctx,const uint8_t *low) {
+static HVX_Vector *activation_region(const qx_dsp_context *ctx,const uint8_t *low,unsigned stripes) {
     if (ctx->vtcm_page<QX_GATE_TABLE_BYTES || ctx->vtcm_bytes<QX_GATE_TABLE_BYTES) return NULL;
     uintptr_t end=(uintptr_t)ctx->vtcm+ctx->vtcm_bytes;
     uintptr_t at=(end-QX_GATE_TABLE_BYTES)&~(uintptr_t)(QX_GATE_TABLE_BYTES-1);
-    size_t scratch=GATE_SCRATCH_VECTORS*QX_WORKER_MAX*sizeof(HVX_Vector);
+    size_t scratch=2*stripes*QX_WORKER_MAX*sizeof(HVX_Vector);
     return at>=(uintptr_t)low+scratch?(HVX_Vector *)at:NULL;
 }
 
@@ -242,13 +242,19 @@ static inline void add_expert_tile(float *dst,HVX_Vector scale,HVX_Vector value)
 static void finish_mix_pair(const prefill_output *o,unsigned pair,unsigned index) {
     unsigned r=2*pair;
     HVX_Vector quarter=qx_hvx_float(0.25f);
+    /* The four inputs are 2048 floats apart. Fetch one row during the
+       gate gathers, then the other while reducing the ordered products. */
+    unsigned first=o->col/4;
+    long long fetch=Q6_P_combine_RR(2048*sizeof(float),Q6_R_combine_RlRl(o->columns*WIDTH,4));
+    Q6_l2fetch_AP((void *)(o->norm[r]+first),fetch);
     HVX_Vector *gates=NULL;
     if (o->table) {
-        gates=o->table-GATE_SCRATCH_VECTORS*(index+1);
+        gates=o->table-2*o->columns*(index+1);
         for (unsigned k=0;k<o->columns;++k)
             qx_gate_pair(o->table,o->tiles[k*o->pitch+pair],gates+2*k);
         __asm__ volatile("" ::: "memory");
     }
+    Q6_l2fetch_AP((void *)(o->norm[r+1]+first),fetch);
     for (unsigned j=0;j<o->columns;j+=4) {
         unsigned i=(o->col+j*WIDTH)/4;
         HVX_Vector a=Q6_V_vzero(),b=Q6_V_vzero();
@@ -370,6 +376,9 @@ static int project_tiled(qx_dsp_context *ctx,unsigned type,unsigned m,unsigned n
     /* A prewarmed down stripe has already been sized to the two banks
        left by gate/up. Preserve that exact stride when consuming it. */
     unsigned cap=stage==PREFILL_DOWN && down && down->dst?down->panels:PREFILL_STRIPES;
+    /* Four stripes produce one mixed stripe. Use the wide grant to
+       visit each input row four times instead of sixteen. */
+    if (norm && ctx->vtcm_bytes>=STREAM_WORKSPACE) cap=4*PREFILL_STRIPES;
     if (batch>cap) batch=cap;
     if (batch>columns) batch=columns;
     uint16_t *a=(uint16_t *)(ctx->vtcm+offset);
@@ -415,7 +424,7 @@ static int project_tiled(qx_dsp_context *ctx,unsigned type,unsigned m,unsigned n
     uint16_t *outputs=banks+2*batch*stripe_words;
     if (stage==PREFILL_GATE_UP || (!expert && !norm && (!workers || m<WIDTH || columns<8 ||
         (size_t)((uint8_t *)outputs-ctx->vtcm)+4*output_words>ctx->vtcm_bytes))) outputs=NULL;
-    HVX_Vector *table=norm?activation_region(ctx,(const uint8_t *)(outputs+2*output_words)):NULL;
+    HVX_Vector *table=norm?activation_region(ctx,(const uint8_t *)(outputs+2*output_words),batch):NULL;
     prefill_output previous={0};
     /* The bias and conversion remain constant across every output tile.
        Workers only use HVX and cannot change the HMX register set. */

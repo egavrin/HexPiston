@@ -1046,7 +1046,7 @@ int qx_dsp_record_stream(qx_dsp_context *ctx,const uint64_t *sources,unsigned n,
     /* Two complete 128-row experts already amortize the 65,536-entry
        table. Compute it once while the first compressed record is in flight. */
     HVX_Vector *table=prefill_rows>=256?
-        activation_region(ctx,ctx->vtcm+MAX_WORKSPACE+2*bytes):NULL;
+        activation_region(ctx,ctx->vtcm+MAX_WORKSPACE+2*bytes,PREFILL_STRIPES):NULL;
     unsigned top=table?(unsigned)((uint8_t *)(table-GATE_SCRATCH_VECTORS*QX_WORKER_MAX)-ctx->vtcm):grant;
     unsigned off=(top-2*bytes)&~127u;
     *handled=1;
