@@ -41,7 +41,7 @@ static inline __attribute__((always_inline)) void q5_int_window_rows(int aligned
                 q5_words scale = g < 4 ? p.scales[g] & 63u : (p.scales[g+4] & 15u) | ((p.scales[g-4] >> 6) << 4);
                 q5_words minimum = g < 4 ? p.scales[g+4] & 63u : (p.scales[g+4] >> 4) | ((p.scales[g] >> 6) << 4);
                 /* int32 bound for one block: 31*127*32 * 63 * QX_INT_UNIT * 8 < 2^29. */
-                k_tile_group(0, 1, codes, (HVX_Vector)scale, (HVX_Vector)scale, (HVX_Vector)minimum, in, m, 8*block + g, acc, low);
+                k_tile_group(0, 1, codes, (HVX_Vector)scale, (HVX_Vector)minimum, in, m, 8*block + g, acc, low);
             }
             k_tile_block(p.d, p.dmin, in, m, block, acc, low, total);
         }

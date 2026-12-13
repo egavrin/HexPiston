@@ -15,11 +15,11 @@ static inline HVX_Vector k_tile_field(HVX_Vector words, unsigned shift, unsigned
 
 /* Multiply eight code vectors of 32-value group G by the codes of each row, in integers.
    acc gets scale*unit*dot and low gets minimum*unit*sum, both for the 32 tile rows.
-   Q2_K (q2) gives each 16-value half its own scale (scale0, scale1). minimum holds its two
-   minimums as halfwords. planes reads the codes in plane order (the head). int32 bound for one block of Q4_K:
+   Q2_K (q2) packs the two 16-value scales and minima as halfword pairs.
+   Each signed half-dot fits in 16 bits (16*3*127), as does Q3_K below (16*7*127). planes reads the codes in plane order (the head). int32 bound for one block of Q4_K:
    15*127*32 * 63 * QX_INT_UNIT * 8 < 2^29. */
 static inline __attribute__((always_inline)) void k_tile_group(
-        int q2, int planes, const HVX_Vector *codes, HVX_Vector scale0, HVX_Vector scale1, HVX_Vector minimum,
+        int q2, int planes, const HVX_Vector *codes, HVX_Vector scale, HVX_Vector minimum,
         const qx_int_row *rows, unsigned m, unsigned G, HVX_Vector *acc, HVX_Vector *low) {
 #pragma clang loop unroll(full)
     for (unsigned j = 0; j < m; ++j) {
@@ -33,7 +33,7 @@ static inline __attribute__((always_inline)) void k_tile_group(
                 a = Q6_Vw_vrmpyacc_VwVubRb(a, codes[v], qx_int_word(row, G, v, planes));
                 b = Q6_Vw_vrmpyacc_VwVubRb(b, codes[4+v], qx_int_word(row, G, 4+v, planes));
             }
-            part = Q6_Vw_vmpyieacc_VwVwVuh(Q6_Vw_vmpyie_VwVuh(a, scale0), b, scale1);
+            part = Q6_Vw_vdmpy_VhVh_sat(Q6_Vh_vshuffe_VhVh(b, a), scale);
             low[j] = Q6_Vw_vdmpyacc_VwVhRh_sat(low[j], minimum, pair[1]);
         } else {
             /* Two sums halve the chain of dependent vrmpy for one row. */
@@ -43,12 +43,12 @@ static inline __attribute__((always_inline)) void k_tile_group(
                 a = Q6_Vw_vrmpyacc_VwVubRb(a, codes[v], qx_int_word(row, G, v, planes));
                 b = Q6_Vw_vrmpyacc_VwVubRb(b, codes[v+1], qx_int_word(row, G, v+1, planes));
             }
-            part = Q6_Vw_vmpyie_VwVuh(Q6_Vw_vadd_VwVw(a, b), scale0);
+            part = Q6_Vw_vmpyie_VwVuh(Q6_Vw_vadd_VwVw(a, b), scale);
             low[j] = Q6_Vw_vmpyiacc_VwVwRh(low[j], minimum, pair[1]);
         }
         acc[j] = Q6_Vw_vmpyiacc_VwVwRb(acc[j], part, pair[0]);
-        /* A barrier after each two rows: tiled Q4_K with four rows took 15933 simulator cycles with it, 20274 without. */
-        if (j%2 && j+1 < m) __asm__ volatile("" ::: "memory");
+        /* The two-row scheduling barrier helps Q4_K and the head, but stalls Q2_K. */
+        if (!q2 && j%2 && j+1 < m) __asm__ volatile("" ::: "memory");
     }
 }
 
@@ -93,7 +93,7 @@ static inline __attribute__((always_inline)) void k_tile_q3_group(const HVX_Vect
             a = Q6_Vw_vrmpyacc_VwVubRb(a, codes[v], qx_int_word(row, G, v, 0));
             b = Q6_Vw_vrmpyacc_VwVubRb(b, codes[4+v], qx_int_word(row, G, 4+v, 0));
         }
-        HVX_Vector part = Q6_Vw_vmpyieacc_VwVwVh(Q6_Vw_vmpyio_VwVh(b, scale), a, scale);
+        HVX_Vector part = Q6_Vw_vdmpy_VhVh_sat(Q6_Vh_vshuffe_VhVh(b, a), scale);
         acc[j] = Q6_Vw_vmpyiacc_VwVwRb(acc[j], part, pair[0]);
         low[j] = Q6_Vw_vdmpyacc_VwVhRh_sat(low[j], scale, pair[1]);
         if (j%2 && j+1 < m) __asm__ volatile("" ::: "memory");
@@ -109,7 +109,6 @@ static inline __attribute__((always_inline)) void k_tile_matmul_rows(unsigned ba
     const size_t tile_bytes = q2 ? QX_Q2_K_TILE_BYTES : q3 ? QX_Q3_K_TILE_BYTES : QX_Q4_K_TILE_BYTES;
     const size_t d_bytes = q3 ? k/256*64 : 0, panel_bytes = k/256*tile_bytes + d_bytes;
     const HVX_Vector two_bits = Q6_V_vsplat_R(0x03030303), nibble = Q6_V_vsplat_R(0x0f0f0f0f);
-    const HVX_Vector high = Q6_V_vsplat_R(0x000f0000);
     for (unsigned first = 0; first < n; first += 32) {
         if (first+32 < n) qx_int_fetch(tile + panel_bytes, panel_bytes);
         HVX_Vector total[QX_INT_MAX_ROWS], acc[QX_INT_MAX_ROWS], low[QX_INT_MAX_ROWS], codes[8];
@@ -173,14 +172,16 @@ static inline __attribute__((always_inline)) void k_tile_matmul_rows(unsigned ba
                     for (unsigned i = 0; i < 4; ++i) {
                         /* Nibbles at+0 and at+8 are the scales of the halves, at+4 and at+12 their minimums. */
                         HVX_Vector fields = qx_int_load_at(scales + 128*(2*c+i/2), aligned);
-                        unsigned at = 16*(i%2);
-                        HVX_Vector scale0 = k_tile_field(fields, at, 15), scale1 = k_tile_field(fields, at+8, 15);
-                        HVX_Vector minimum = Q6_V_vor_VV(k_tile_field(fields, at+4, 15),
-                                                         Q6_V_vand_VV(Q6_Vw_vasl_VwR(Q6_Vuw_vlsr_VuwR(fields, at+12), 16), high));
+                        HVX_Vector odd = Q6_Vuh_vlsr_VuhR(fields, 8);
+                        HVX_Vector pair = i&1 ? Q6_Vh_vshuffo_VhVh(odd, fields) : Q6_Vh_vshuffe_VhVh(odd, fields);
+                        HVX_Vector mask = Q6_V_vsplat_R(0x000f000f);
+                        HVX_Vector scale = Q6_V_vand_VV(pair, mask);
+                        HVX_Vector minimum = Q6_V_vand_VV(Q6_Vuh_vlsr_VuhR(pair, 4), mask);
 #pragma clang loop unroll(full)
                         for (unsigned v = 0; v < 8; ++v)
-                            codes[v] = Q6_V_vand_VV(i ? Q6_Vuw_vlsr_VuwR(bytes[v], 2*i) : bytes[v], two_bits);
-                        k_tile_group(1, 0, codes, scale0, scale1, minimum, rows, m, 8*b+4*c+i, acc, low);
+                            codes[v] = i==3 ? Q6_Vub_vlsr_VubR(bytes[v], 6) :
+                                Q6_V_vand_VV(i ? Q6_Vuw_vlsr_VuwR(bytes[v], 2*i) : bytes[v], two_bits);
+                        k_tile_group(1, 0, codes, scale, minimum, rows, m, 8*b+4*c+i, acc, low);
                     }
                 }
             } else {
@@ -207,7 +208,7 @@ static inline __attribute__((always_inline)) void k_tile_matmul_rows(unsigned ba
                             HVX_Vector bytes = qx_int_load_at(code + 128*(8*c+v), aligned);
                             codes[v] = i ? Q6_Vub_vlsr_VubR(bytes, 4) : Q6_V_vand_VV(bytes, nibble);
                         }
-                        k_tile_group(0, 0, codes, scale, scale, minimum, rows, m, 8*b+2*c+i, acc, low);
+                        k_tile_group(0, 0, codes, scale, minimum, rows, m, 8*b+2*c+i, acc, low);
                     }
                 }
             }
