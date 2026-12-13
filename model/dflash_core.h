@@ -158,7 +158,7 @@ static void df_attention(void *arg,unsigned worker,unsigned workers) {
         unsigned first=end>QX_DF_WINDOW?end-QX_DF_WINDOW:0;
         float *q=w->q+i*DF_D,*out=w->attn+i*DF_D;
         const uint16_t *cache=job->kv+(h/8)*DF_D;
-        df_norm_rotate(w,q,job->gain,j);
+        if (job->gain) df_norm_rotate(w,q,job->gain,j);
         float top=-INFINITY,den=0;
         for (unsigned t=first;t<end;++t) {
             float z=df_dot(q,cache+t*2*DF_K)*0.08838834764831845f;
@@ -174,6 +174,14 @@ static void df_attention(void *arg,unsigned worker,unsigned workers) {
         for (unsigned d=0;d<DF_D;++d) out[d]*=inv;
     }
 }
+
+#if defined(__hexagon__)
+static void df_prepare_queries(void *arg,unsigned worker,unsigned workers) {
+    const df_attention_job *job=arg;
+    for (unsigned i=worker;i<job->rows*DF_HEADS;i+=workers)
+        df_norm_rotate(job->w,job->w->q+i*DF_D,job->gain,i/DF_HEADS);
+}
+#endif
 
 /* Dynamic kernels are [row,side,tap,group]. Each scalar delta covers
    16 adjacent channels. No sample from the previous block enters row 0. */
@@ -214,7 +222,16 @@ static int qx_df_forward(qx_dsp_context *ctx,qx_df_state *state,unsigned pos,uns
         if (!rc) rc=df_kv(ctx,state,&b,l,pos,m);
         if (rc) return rc;
         df_attention_job job={w,state->kv[l],b.qn,pos,m};
-#if defined(__hexagon__) || defined(QX_DF_TEST_WORKERS)
+#if defined(__hexagon__)
+        int handled=0;
+        if (pos>=32) {
+            qx_workers_run(ctx,df_prepare_queries,&job);
+            job.gain=NULL; /* The float fallback consumes the same rotated queries. */
+            handled=qx_dsp_draft_attention(ctx,job.kv,w->q,w->attn,pos,m);
+            if (handled<0) return handled;
+        }
+        if (!handled) qx_workers_run(ctx,df_attention,&job);
+#elif defined(QX_DF_TEST_WORKERS)
         qx_workers_run(ctx,df_attention,&job);
 #else
         df_attention(&job,0,1);

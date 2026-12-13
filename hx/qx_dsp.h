@@ -33,6 +33,9 @@ typedef struct {
     unsigned pos;
 } qx_qsa_row;
 int qx_dsp_qsa_prefill(qx_dsp_context *ctx,const uint16_t *kv,const qx_qsa_row *rows,unsigned count);
+/* DFlash2 has 16 ungated heads of width 128 and a causal sliding window.
+   q is already normalized and rotated. Zero requests FP32 fallback. */
+int qx_dsp_draft_attention(qx_dsp_context *ctx,const uint16_t *kv,const float *q,float *out,unsigned pos,unsigned count);
 
 /* These functions run on the DSP during a synchronous graph or matrix command. */
 /* Prepare at most 32 activation rows. Consume the panel before another prepare on this context. */
