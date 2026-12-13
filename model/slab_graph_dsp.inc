@@ -104,6 +104,10 @@ static void capture_slab_groups(qg_prefill_capture *capture,prefill_slab *s) {
 static int slab_step(qx_dsp_context *ctx,graph *g,qg_slab_reply *reply) {
     prefill_slab *s=g->slab;
     uint64_t start=QG_CLOCK_US();
+#ifdef __HVX__
+    /* A wait or yield can return the VTCM grant to a different client. */
+    s->mixed_next_pc=0;
+#endif
     for (int progressed=0;;progressed=1) {
         if (progressed && QG_CLOCK_US()-start>=UINT64_C(4000000)) return slab_wait(g,QG_YIELD,0,reply);
         qg_request p={.layer=s->layer};

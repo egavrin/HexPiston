@@ -188,6 +188,10 @@ static int slab_panel(qx_dsp_context *ctx,graph *g,const qg_request *p) {
     if (s->stage!=SLAB_PANELS || p->start!=s->cursor || !p->rows || p->rows>QG_CHUNK ||
         p->rows>s->count-s->cursor || g->indexed[s->layer]!=s->base+s->cursor) return -1;
     s->phase=SLAB_SINGLE;
+#ifdef __HVX__
+    /* The layer restarts at the same PC with a new set of rows. */
+    s->mixed_next_pc=0;
+#endif
     s->group_panels=1; s->panel=s->ple_panel=0;
     slab_position(g,s->cursor); g->count=p->rows;
     if (prepare_rows(g,g->count)) return -2;

@@ -146,17 +146,17 @@ static void projection(qx_dsp_context *ctx,unsigned base,unsigned m,unsigned n,u
     }
     const float *last=sources[m-1];
     sources[m-1]=NULL;
-    assert(qx_dsp_tiled_rows(ctx,type,m,n,k,sources,tiles+skew,outputs)==0);
+    assert(qx_dsp_tiled_rows(ctx,type,m,n,k,sources,tiles+skew,outputs,0)==0);
     sources[m-1]=last;
     unsigned prev_grant=ctx->vtcm_bytes;
     ctx->vtcm_bytes=8192;
-    assert(qx_dsp_tiled_rows(ctx,type,m,n,k,sources,tiles+skew,outputs)==0);
+    assert(qx_dsp_tiled_rows(ctx,type,m,n,k,sources,tiles+skew,outputs,0)==0);
     ctx->vtcm_bytes=prev_grant;
     for (unsigned i=0;i<(n+5)*m*4;++i) assert(((uint8_t *)dst)[i]==0xa5);
     before=ctx->tiles;
     async_longest=async_total=0;
     uint64_t callbacks=worker_cycles,started=hexagon_sim_read_pcycles();
-    assert(qx_dsp_tiled_rows(ctx,type,m,n,k,sources,tiles+skew,outputs)==1 && !pending);
+    assert(qx_dsp_tiled_rows(ctx,type,m,n,k,sources,tiles+skew,outputs,0)==1 && !pending);
     uint64_t elapsed=hexagon_sim_read_pcycles()-started;
     callbacks=worker_cycles-callbacks;
     assert(elapsed>=callbacks);
@@ -191,14 +191,14 @@ static void projection(qx_dsp_context *ctx,unsigned base,unsigned m,unsigned n,u
         ctx->vtcm_bytes=size;
         memset(ctx->vtcm+size,0xa7,65536);
         memset(dst,0xa5,(n+5)*m*sizeof(*dst));
-        assert(qx_dsp_tiled_rows(ctx,type,m,n,k,sources,tiles+skew,outputs)==1 && !pending);
+        assert(qx_dsp_tiled_rows(ctx,type,m,n,k,sources,tiles+skew,outputs,0)==1 && !pending);
         for (unsigned i=0;i<m;++i) assert(!memcmp(expected+i*n,outputs[i],4*n));
         for (unsigned i=0;i<65536;++i) assert(ctx->vtcm[size+i]==0xa7);
         ctx->vtcm_bytes=prev_grant;
     }
     if (k>=n && m%64==0) {
         for (unsigned i=0;i<m;++i) outputs[i]=(float *)sources[i];
-        assert(qx_dsp_tiled_rows(ctx,type,m,n,k,sources,tiles+skew,outputs)==1 && !pending);
+        assert(qx_dsp_tiled_rows(ctx,type,m,n,k,sources,tiles+skew,outputs,0)==1 && !pending);
         for (unsigned i=0;i<m;++i) assert(!memcmp(expected+i*n,outputs[i],4*n));
     }
     free(src);free(dst);

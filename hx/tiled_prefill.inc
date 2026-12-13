@@ -124,6 +124,7 @@ typedef struct {
     const qx_expert_row *expert;
     const float *const *norm;
     prefill_job *down;
+    int packed;
 } prefill_rows;
 
 typedef struct {
@@ -220,6 +221,7 @@ typedef struct {
 typedef struct {
     prefill_job *expand;
     expert_gather *gather;
+    prefill_gather *input;
     prefill_output previous;
 } prefill_work;
 
@@ -309,6 +311,7 @@ static void finish_prefill_rows(void *arg,unsigned index,unsigned workers) {
 
 static void prefill_worker(void *arg,unsigned index,unsigned workers) {
     prefill_work *job=arg;
+    if (job->input) gather_prefill_rows(job->input,index,workers);
     if (job->gather) gather_expert_pairs(job->gather,index,workers);
     if (job->expand) expand_prefill_bank(job->expand,index,workers);
     if (job->previous.columns) finish_prefill_rows(&job->previous,index,workers);
@@ -360,14 +363,12 @@ static int project_tiled(qx_dsp_context *ctx,unsigned type,unsigned m,unsigned n
     uint16_t *banks=a+panels*stripe_words+reserve/sizeof(uint16_t);
     uint16_t *pairs=stage==PREFILL_LINEAR?NULL:a+panels*WIDTH*EXPERT_H;
     expert_gather gather={expert,(HVX_Vector *)a,m};
+    prefill_gather source={rows?rows->input:NULL,(HVX_Vector *)a,m,k};
     QX_PROFILE_START(ctx,pack);
     if (stage==PREFILL_DOWN) {
         swiglu_tiles job={(const HVX_Vector *)pairs,(HVX_Vector *)a,m,ctx->expert_silu};
         qx_workers_run(ctx,pack_expert_middle,&job);
-    } else if (rows && !expert) {
-        prefill_gather job={rows->input,(HVX_Vector *)a,m,k};
-        qx_workers_run(ctx,gather_prefill_rows,&job);
-    } else if (!expert) for (unsigned p=0;p<panels;++p)
+    } else if (!rows) for (unsigned p=0;p<panels;++p)
         qx_pack_prefill_input(a+p*stripe_words,input+p*stripe_words,span(m-p*WIDTH),k);
     QX_PROFILE_END(ctx,pack,QX_DSP_ACTIVATION_PACK);
 
@@ -415,7 +416,10 @@ static int project_tiled(qx_dsp_context *ctx,unsigned type,unsigned m,unsigned n
             jobs[bank]=(prefill_job){weights+(norm?first/4:first)*panel_bytes,banks+bank*batch*stripe_words,
                                      base,k,count,lanes,panel_bytes,norm!=NULL,first?NULL:table};
             work.expand=jobs+bank;
+            /* Pack into the independent activation bank during the first
+               expansion. No HMX store can run before this job joins. */
             if (!first && stage==PREFILL_GATE_UP && expert) work.gather=&gather;
+            if (!first && source.input && !rows->packed) work.input=&source;
         } else if (stage==PREFILL_GATE_UP && down && down->dst) work.expand=down;
         int submit=workers && (work.expand || work.previous.columns);
         if (submit) qx_workers_start_job(workers,prefill_worker,&work);
@@ -472,8 +476,8 @@ int qx_dsp_tiled_prefill(qx_dsp_context *ctx,unsigned type,unsigned m,unsigned n
 }
 
 int qx_dsp_tiled_rows(qx_dsp_context *ctx,unsigned type,unsigned m,unsigned n,unsigned k,
-                      const float *const *input,const uint8_t *weights,float *const *output) {
-    const prefill_rows rows={.input=input,.output=output};
+                      const float *const *input,const uint8_t *weights,float *const *output,int packed) {
+    const prefill_rows rows={.input=input,.output=output,.packed=packed};
     return project_tiled(ctx,type,m,n,k,NULL,weights,NULL,PREFILL_LINEAR,&rows);
 }
 

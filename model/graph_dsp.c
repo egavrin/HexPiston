@@ -93,6 +93,9 @@ typedef struct {
        Each cache append and routed reduction still follows token order. */
     unsigned phase,group_capacity,group_panels,panel,ple_panel,route_pc,gdn_hmx_chunks;
     int group_done,direct_rows,mix_done;
+#ifdef __HVX__
+    unsigned mixed_next_pc;
+#endif
 #ifdef QX_PREFILL_PROFILE
     unsigned dense_staged,wide_expert_tiles;
 #endif
@@ -734,9 +737,15 @@ static int matrix_dense_group(qx_dsp_context *ctx,graph *g,const qg_request *p,c
                this projection. The bank and grant stay locked, and the
                disjoint second group never needs more space than the first. */
             unsigned block=k>4096 && m>QX_PREFILL_MAX_ROWS?QX_PREFILL_MAX_ROWS:m;
-            handled=qx_dsp_tiled_rows(ctx,layout,block,n,k,input,weights,output);
+            /* QKV and beta/alpha, or Q/K/V/index, read the same mixed
+               rows. A whole projection leaves the activation bank intact.
+               A split projection only leaves its second part there. */
+            int mixed=p->src==MIXED && k==QG_H && block==m;
+            int packed=mixed && g->pc && s->mixed_next_pc==g->pc;
+            handled=qx_dsp_tiled_rows(ctx,layout,block,n,k,input,weights,output,packed);
+            if (handled>0 && mixed && p->dst!=MIXED) s->mixed_next_pc=g->pc+1;
             if (handled>0 && block<m) {
-                handled=qx_dsp_tiled_rows(ctx,layout,m-block,n,k,input+block,weights,output+block);
+                handled=qx_dsp_tiled_rows(ctx,layout,m-block,n,k,input+block,weights,output+block,0);
                 if (!handled) return -2;
             }
         }

@@ -68,7 +68,7 @@ static void run(qx_dsp_context *ctx,unsigned panels,unsigned type,unsigned worke
         memset(ctx->vtcm+ctx->vtcm_bytes,0x95,65536);
     }
     uint64_t t=hexagon_sim_read_pcycles(),ticks=worker_cycles;
-    assert(qx_dsp_tiled_rows(ctx,type,m,QG_X,256,down,weights,up)==1 && !pending);
+    assert(qx_dsp_tiled_rows(ctx,type,m,QG_X,256,down,weights,up,0)==1 && !pending);
     for (unsigned r=0;r<m;++r)
         hyper_mix(rows[r].up,rows[r].norm,expected+r*QG_H,QG_H);
     uint64_t ref=hexagon_sim_read_pcycles()-t,ref_workers=worker_cycles-ticks;
@@ -128,7 +128,7 @@ static void check_injection(qx_dsp_context *ctx) {
     }
     worker_count=8;
     for (unsigned j=0;j<LONG_ROWS;j+=256)
-        assert(qx_dsp_tiled_rows(ctx,30,256,W,H,x+j,(uint8_t *)weights,y+j)==1 && !pending);
+        assert(qx_dsp_tiled_rows(ctx,30,256,W,H,x+j,(uint8_t *)weights,y+j,0)==1 && !pending);
     memset(&g,0,sizeof(g));memset(&s,0,sizeof(s));
     g.rows=rows;g.slab=&s;g.count=QG_CHUNK;
     s.group_panels=LONG_ROWS/QG_CHUNK;s.extra_rows=rows+QG_CHUNK;

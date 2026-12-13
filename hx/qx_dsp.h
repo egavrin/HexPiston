@@ -74,9 +74,12 @@ enum { QX_PREFILL_MAX_ROWS=256, QX_GRAPH_MAX_ROWS=512 };
 int qx_dsp_tiled_prefill(qx_dsp_context *ctx,unsigned type,unsigned m,unsigned n,unsigned k,
                          const uint16_t *input,const uint8_t *weights,float *out);
 /* Disjoint FP32 result rows and FP32 source rows, up to QX_GRAPH_MAX_ROWS.
-   All inputs are packed before the first result, so in-place use is safe. */
+   All inputs are packed before the first result, so in-place use is safe.
+   A nonzero packed flag requires the preceding call to have completed on
+   the same locked grant, with the same unchanged rows, m and k, and no
+   intervening workspace users. */
 int qx_dsp_tiled_rows(qx_dsp_context *ctx,unsigned type,unsigned m,unsigned n,unsigned k,
-                      const float *const *input,const uint8_t *weights,float *const *output);
+                      const float *const *input,const uint8_t *weights,float *const *output,int packed);
 /* Complete 256-to-8192 expansion for up to QX_GRAPH_MAX_ROWS. Consume the four
    2048-channel streams in order and write only the final mixed rows.
    Normalized inputs, outputs and weights must be disjoint. */
