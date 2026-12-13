@@ -27,7 +27,9 @@ int qx_dsp_decode_f32(unsigned type,const void *src,unsigned count,float *out) {
     memset(out,0,count*sizeof(*out));
     return 0;
 }
-unsigned qx_dsp_row_bytes(unsigned type,unsigned cols) { return type==8 ? cols/32*34 : cols; }
+unsigned qx_dsp_row_bytes(unsigned type,unsigned cols) {
+    return type==8 ? cols/32*34 : type==13 ? cols/256*176 : cols;
+}
 size_t qx_dsp_expert_heap_bytes(const qx_dsp_context *ctx) { (void)ctx; return 0; }
 unsigned qx_dsp_workspace_bytes(const qx_dsp_context *ctx) { (void)ctx; return 0; }
 int qx_dsp_compact_expert(qx_dsp_context *ctx,unsigned rows,const uint16_t *input,
@@ -98,12 +100,14 @@ int qx_dsp_dense_panel_matmul(qx_dsp_context *c,const qx_activation_panel *p,uns
 int qx_dsp_compact_panel_matmul(qx_dsp_context *c,const qx_activation_panel *p,unsigned t,unsigned n,const void *w,float *o) {
     (void)c; (void)p; (void)t; (void)n; (void)w; (void)o; return -7;
 }
+#ifndef QX_TEST_HEAD_DISPATCH
 int qx_dsp_q5_head_matmul(qx_dsp_context *ctx,const qx_q5_head_window *window,unsigned m,
                           const uint16_t *input,const void *weights,size_t bytes,float *out,size_t count,
                           qx_activation_panel *panel,qx_q5_head_pick *pick) {
     (void)window; (void)bytes; (void)count; (void)panel; (void)pick;
     return qx_dsp_compact_matmul(ctx,13,m,0,0,input,weights,out);
 }
+#endif
 static const uint8_t *acquire_data;
 int qx_bank_acquire(const qx_bank_span *span,qx_bank_lease *lease) {
     (void)span;
