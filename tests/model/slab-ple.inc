@@ -98,6 +98,43 @@ static void check_slab_ple(void) {
         slab_ple_finish(m);
         assert(!ple_active && !m->readers->ple);
     }
+    /* A six-row verification with a repeated prefix after EOS. Read
+       distinct IDs in parallel, then return the original request order
+       even for partial hits, fallback and a worker read error. */
+    const uint32_t input[6]={17,23,QG_EOS,17,23,QG_EOS};
+    qg_reply reply={.kind=QG_NEED_PLE_PANEL,.count=96,.value={QG_EOS,QG_EOS}};
+    for (unsigned i=0;i<6;++i) reply.value[2+i]=65535;
+    uint8_t data[96*136];
+    unsigned before=ple_rows_read;
+    ple_hold=1;
+    assert(!read_resident_ple(m,&reply,input,6,data));
+    assert(!ple_hold && !ple_active && ple_rows_read==before+48);
+    for (unsigned i=0;i<96;++i) for (unsigned j=0;j<136;++j)
+        assert(data[136*i+j]==row_byte(keys[i%48],j));
+    reply.value[2]=0x0001;reply.value[3]=0x4000;reply.value[4]=0;
+    reply.value[5]=0x8001;reply.value[6]=0;reply.value[7]=0x8080;
+    reply.count=6;
+    static const unsigned indices[]={0,30,0,15,39,47};
+    for (unsigned run=0;run<3;++run) {
+        if (run==1) ple_fail=1;
+        if (run==2) { close_routed_pool(m);m->readers_disabled=1; }
+        memset(data,0,sizeof(data));
+        unsigned sync=ple_sync;
+        assert(!read_resident_ple(m,&reply,input,6,data));
+        assert(!ple_fail && !ple_active && ple_sync==sync+(run!=0));
+        for (unsigned i=0;i<6;++i) for (unsigned j=0;j<136;++j)
+            assert(data[136*i+j]==row_byte(keys[indices[i]],j));
+    }
+    /* Missing or excess bits, a mask past the end, invalid history
+       and counts larger than the resident scratch must fail before I/O. */
+    unsigned sync=ple_sync;
+    --reply.count;assert(read_resident_ple(m,&reply,input,6,data));++reply.count;
+    assert(read_resident_ple(m,&reply,input,5,data));
+    reply.value[2]|=1u<<16;assert(read_resident_ple(m,&reply,input,6,data));reply.value[2]=1;
+    reply.value[1]=QG_VOCAB;assert(read_resident_ple(m,&reply,input,6,data));reply.value[1]=QG_EOS;
+    assert(read_resident_ple(m,&reply,input,7,data));
+    assert(ple_sync==sync);
+    puts("PASS resident PLE parallel reads, duplicates, ordering, validation, retry and serial fallback");
     close_routed_pool(m);
     free(m);
     puts("PASS slab PLE overlap, EOS, deduplication, reordered replies, retry and cancellation");

@@ -27,7 +27,12 @@ static void *count_malloc(size_t n) {
 unsigned qx_dsp_row_bytes(unsigned type,unsigned cols) { return cols/256; }
 size_t qx_dsp_expert_heap_bytes(const qx_dsp_context *c) { return 0; }
 unsigned qx_dsp_workspace_bytes(const qx_dsp_context *c) { return 0; }
-int qx_dsp_decode_f32(unsigned t,const void *in,unsigned n,float *out) { abort(); }
+int qx_dsp_decode_f32(unsigned t,const void *in,unsigned n,float *out) {
+    assert(t==8 && n==128);
+    uint32_t id;memcpy(&id,in,sizeof(id));
+    for (unsigned i=0;i<n;++i) out[i]=(float)(id%100000+i);
+    return 0;
+}
 int qx_dsp_matmul(qx_dsp_context *c,uint32_t m,uint32_t n,uint32_t k,const uint16_t *a,const uint16_t *b,float *o) { abort(); }
 int qx_dsp_compact_matmul(qx_dsp_context *c,unsigned t,unsigned m,unsigned n,unsigned k,const uint16_t *a,const void *w,float *o) { abort(); }
 int qx_dsp_dense_matmul(qx_dsp_context *c,unsigned v,unsigned t,unsigned m,unsigned n,unsigned k,const uint16_t *a,const void *w,size_t z,float *o) { abort(); }
@@ -120,7 +125,7 @@ static void close_graph(graph *g) {
     assert(!qx_dsp_graph_close(g));
 }
 static int command(graph *g,unsigned op,qg_request p,const void *data,size_t bytes,void *out,size_t no) {
-    static uint8_t packet[sizeof(qg_request)+4+sizeof(qg_bank_spec)+RECORD];
+    static uint8_t packet[sizeof(qg_request)+QX_DF_VERIFY*16*136+128];
     assert(bytes<=sizeof(packet)-sizeof(p));
     memcpy(packet,&p,sizeof(p));
     if (bytes) memcpy(packet+sizeof(p),data,bytes);
@@ -273,7 +278,59 @@ static void check_expert_work(void) {
     close_graph(g);
 }
 
+/* At most one embedding wait per resident block. Exercise all widths,
+   history other than EOS, a reset mid-block, scattered cache hits,
+   a completely warm replay, and rejection of malformed resumes. */
+static void resident_embeddings(unsigned n,unsigned warm) {
+    graph *g=open_graph();
+    plan[0]=(qg_instruction){.op=QG_PLE_ROWS};
+    if (n>1) g->running=QG_REPLAY_START;
+    g->trunk_count=1;
+    assert(!prepare_rows(g,n));
+    g->count=n;g->indexed[0]=n;
+    memset(g->rows,0,n*sizeof(*g->rows));
+    uint32_t prev=73,older=11,keys[QX_DF_VERIFY*16],masks[QX_DF_VERIFY]={0};
+    g->previous[0]=prev;g->previous[1]=older;
+    uint8_t raw[QX_DF_VERIFY*16*136]={0};
+    unsigned missing=0;
+    for (unsigned j=0;j<n;++j) {
+        uint32_t token=j==2?QG_EOS:10+j;
+        g->rows[j].token=token;
+        qg_ple_keys(token,prev,older,keys+16*j);
+        older=token==QG_EOS?QG_EOS:prev;prev=token;
+        for (unsigned h=0;h<16;++h) {
+            uint32_t id=keys[16*j+h];
+            if (warm==2 || (warm && (j+h)%3==0)) {
+                uint8_t v[136]={0};memcpy(v,&id,4);remember_ple(g,id,v);
+            } else {
+                masks[j]|=1u<<h;
+                memcpy(raw+136*missing++,&id,4);
+            }
+        }
+    }
+    qg_reply r;
+    unsigned op=g->running+1;
+    assert(!command(g,op,resume(&g->wait),NULL,0,&r,sizeof(r)));
+    if (missing) {
+        assert(r.kind==QG_NEED_PLE_PANEL && r.count==missing && r.ticket==2);
+        assert(r.value[0]==73 && r.value[1]==11 && !memcmp(r.value+2,masks,4*n));
+        qg_request p=resume(&r);
+        --p.id;assert(command(g,op,p,raw,136*missing,&r,sizeof(r)));
+        ++p.id;assert(command(g,op,p,raw,136*missing-1,&r,sizeof(r)));
+        assert(!command(g,op,p,raw,136*missing,&r,sizeof(r)));
+    }
+    assert(r.kind==QG_DONE && g->pos==n && g->previous[0]==prev && g->previous[1]==older);
+    for (unsigned i=0;i<16*n;++i) {
+        assert(cached_ple(g,keys[i]));
+        for (unsigned k=0;k<128;++k)
+            assert(g->rows[i/16].mixed[128*(i%16)+k]==(float)(keys[i]%100000+k));
+    }
+    close_graph(g);
+}
 int main(void) {
+    for (unsigned n=1;n<=QX_DF_VERIFY;++n) for (unsigned warm=0;warm<3;++warm)
+        resident_embeddings(n,warm);
+    puts("PASS one resident PLE wait for 1..6 rows, scattered hits, EOS, stale tickets and short replies");
     for (unsigned i=0;i<sizeof(weights);++i) weights[i]=(uint8_t)(i*37+5);
     qg_bank_spec s=miss_spec();
     uint32_t n=RECORD;
