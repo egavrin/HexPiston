@@ -10,6 +10,16 @@ extern "C" {
 #endif
 
 typedef struct qx_dsp_context qx_dsp_context;
+/* Private compute descriptor. The pack and wire validators still accept
+   only individual v1 windows. A run never uses the one-window pick buffer. */
+enum { QX_DSP_Q5_RUN=0x51585231, QX_DSP_Q5_WINDOWS=8 };
+static inline size_t qx_dsp_q5_bytes(const qx_q5_head_window *w) {
+    if (!w || w->version!=QX_DSP_Q5_RUN) return qx_q5_head_bytes(w);
+    if (w->first_row%QX_Q5_HEAD_WINDOW || w->first_row>=QX_Q5_HEAD_ROWS ||
+        w->rows<2*QX_Q5_HEAD_WINDOW || w->rows>QX_DSP_Q5_WINDOWS*QX_Q5_HEAD_WINDOW ||
+        w->rows%QX_Q5_HEAD_WINDOW || w->rows>QX_Q5_HEAD_ROWS-w->first_row) return 0;
+    return (size_t)w->rows*QX_Q5_HEAD_ROW_BYTES;
+}
 /* Read immediately after a successful expert call. Excludes VTCM and session worker buffers. */
 size_t qx_dsp_expert_heap_bytes(const qx_dsp_context *ctx);
 unsigned qx_dsp_workspace_bytes(const qx_dsp_context *ctx);

@@ -740,8 +740,9 @@ int qx_dsp_q5_head_matmul(qx_dsp_context *ctx, const qx_q5_head_window *window,
                           unsigned m, const uint16_t *input, const void *encoded,
                           size_t encoded_bytes, float *logits, size_t logit_count,
                           qx_activation_panel *panel,qx_q5_head_pick *pick) {
-    size_t bytes = qx_q5_head_bytes(window);
+    size_t bytes = qx_dsp_q5_bytes(window);
     if (!ctx || !input || !encoded || !m || m>WIDTH || !bytes || encoded_bytes!=bytes ||
+        (window->version==QX_DSP_Q5_RUN && (pick || m>QX_INT_MAX_ROWS)) ||
         (pick ? m!=1 || logits || logit_count : !logits || logit_count<(size_t)m*window->rows)) return AEE_EBADPARM;
 
     /* One to QX_INT_MAX_ROWS rows take the integer HVX path. Its logits are not bit-equal to the HMX path.

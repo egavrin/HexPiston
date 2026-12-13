@@ -152,7 +152,8 @@ typedef struct {
        retain the converted input until the next router resets prepared. */
     union {
         /* The final head runs after every routed group has finished. */
-        struct { uint16_t head_input[QG_MTP_RESIDENT_ROWS*QG_H]; float logits[QG_MTP_RESIDENT_ROWS*QG_HEAD_ROWS]; };
+        /* Fit the head into the same bytes as converted + gathered + output. */
+        struct { uint16_t head_input[QG_MTP_RESIDENT_ROWS*QG_H]; float logits[3*QG_MTP_RESIDENT_ROWS*QG_HEAD_ROWS]; };
         struct { float ready[QG_TOP+1][QG_H],single[QG_H]; uint16_t input[QG_H]; };
         struct {
             uint16_t converted[QG_MTP_RESIDENT_ROWS*QG_H],gathered[QG_MTP_RESIDENT_ROWS*QG_H];
@@ -651,11 +652,12 @@ static int matrix(qx_dsp_context *ctx,graph *g,const qg_request *p,const void *w
                         g->slab->stage==SLAB_OUTPUT ? g->slab : NULL;
     int verify=batch && g->df && g->running==QG_VERIFY_START;
     if (verify && g->mtp->head_rows) m=g->mtp->head_rows;
-    routed_batch *scratch=head && p->flag && p->src==MIXED && k==QG_H && n<=QG_HEAD_ROWS &&
+    routed_batch *scratch=head && p->flag && p->src==MIXED && k==QG_H &&
+                         m*n<=sizeof(g->batch->logits)/sizeof(float) &&
                          (g->running==QG_DECODE_START || g->running==QG_VERIFY_START)?g->batch:NULL;
     int reuse_input=(slab && slab->head_next_pc && slab->head_next_pc==g->pc) ||
                     (scratch && p->start && scratch->head_next_pc==g->pc);
-    int reduce_head=head && p->flag==2 && !batch && !(g->mtp && g->mtp->drafting);
+    int reduce_head=head && head->version!=QX_DSP_Q5_RUN && p->flag==2 && !batch && !(g->mtp && g->mtp->drafting);
 #ifdef QX_PREFILL_PROFILE
     if (g->capture && slab) reduce_head=0;
 #endif
@@ -700,7 +702,10 @@ static int matrix(qx_dsp_context *ctx,graph *g,const qg_request *p,const void *w
             } else for (unsigned r=0;r<m && !rc;++r) {
                 float *best=batch?&g->mtp->best[r]:&g->best_logit;
                 uint32_t *pick=batch?&g->mtp->picks[r]:&g->next_token;
-                rc=qx_vocab_argmax(best,pick,p->start,y+r*n,n);
+                for (unsigned i=0;i<n && !rc;i+=QG_HEAD_ROWS) {
+                    unsigned size=n-i<QG_HEAD_ROWS?n-i:QG_HEAD_ROWS;
+                    rc=qx_vocab_argmax(best,pick,p->start+i,y+r*n+i,size);
+                }
             }
             if (!rc) {
 #ifdef QX_PREFILL_PROFILE
@@ -1380,6 +1385,31 @@ static void advance_previous(uint32_t previous[2],uint32_t token) {
 }
 
 #include "mtp_dsp.inc"
+/* A run stays inside one immutable mapped bank. Only complete adjacent
+   windows with consecutive token IDs can share a job. A missing mapping,
+   masked band, upload, short tail or incompatible plan ends the run. */
+static unsigned head_run(const graph *g,unsigned pc,unsigned limit,uint32_t mask) {
+    if (!g->plan || pc>=g->plan_count) return 1;
+    unsigned n=0,first=g->plan[pc].p.start;
+    const compact_bank *previous=NULL;
+    while (n<limit && n<QX_DSP_Q5_WINDOWS && pc+n<g->plan_count) {
+        const qg_instruction *ins=g->plan+pc+n;
+        const qg_request *p=&ins->p;
+        if (ins->op!=QG_COMPACT_MATRIX || p->flag!=2 || p->id>=QG_FIXED_SLOTS ||
+            p->src!=MIXED || p->cols!=QG_H || p->rows!=QG_HEAD_ROWS ||
+            p->start!=first+n*QG_HEAD_ROWS || !qg_df_head_selected(mask,p->start)) break;
+        const compact_bank *b=g->bank+p->id;
+        if (!b->window || !b->data || b->spec.kind!=QG_BANK_HEAD || b->spec.key!=p->layer ||
+            b->spec.type[0]!=13 || b->spec.cols!=QG_H || b->spec.rows!=QG_HEAD_ROWS ||
+            b->head.first_row!=p->start || b->head.rows!=QG_HEAD_ROWS ||
+            !b->bytes || b->bytes!=qx_q5_head_bytes(&b->head) ||
+            (previous && (b->window!=previous->window || b->data!=previous->data+previous->bytes))) break;
+        previous=b;
+        ++n;
+    }
+    return n?n:1;
+}
+
 #include "dflash_dsp.inc"
 
 #ifdef QX_PREFILL_PROFILE
@@ -1483,6 +1513,27 @@ static int command_impl(qx_dsp_context *ctx,void **state,uint32_t op,const void 
                 b->spec.cols!=p.cols || (p.flag && (p.src!=MIXED || p.cols!=QG_H ||
                 p.start>QG_VOCAB || p.rows>QG_VOCAB-p.start))) return -1;
             if (b->head.version && (!p.flag || p.start!=b->head.first_row)) return -1;
+            if (b->head.version && g->batch && g->plan && p.flag==2 &&
+                (g->running==QG_DECODE_START || (g->running==QG_VERIFY_START && g->mtp)) &&
+                g->pc<g->plan_count && p.id==g->plan[g->pc].p.id && p.start==g->plan[g->pc].p.start) {
+                unsigned m=g->running==QG_DECODE_START?1:g->count;
+                if (g->df && g->running==QG_VERIFY_START && g->mtp->head_rows) m=g->mtp->head_rows;
+                if (!m || m>QG_MTP_RESIDENT_ROWS) return -1;
+                unsigned limit=sizeof(g->batch->logits)/sizeof(float)/(m*QG_HEAD_ROWS);
+                unsigned run=head_run(g,g->pc,limit,0);
+                if (run>1) {
+                    p.rows*=run;
+                    qx_q5_head_window span={QX_DSP_Q5_RUN,p.start,p.rows};
+                    int rc=matrix(ctx,g,&p,b->data,b->bytes*run,13,&span,0,NULL);
+                    if (!rc) {
+                        /* The interpreter advances past the last entry.
+                           Count the whole run even on early rejection. */
+                        g->pc+=run-1;
+                        g->batch->head_next_pc=g->pc+1;
+                    }
+                    return rc;
+                }
+            }
             return matrix(ctx,g,&p,b->data,b->bytes,b->spec.type[0],b->head.version?&b->head:NULL,b->dense_version,shared_input);
         }
         if (op==QG_COMPACT_EXPERT) {

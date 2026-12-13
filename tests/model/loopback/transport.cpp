@@ -47,6 +47,7 @@ std::mutex gate;
 std::map<int, qx_hmx_bank *> banks;
 std::map<int, Extent> extents;
 int nextfd = 1;
+unsigned head_calls, head_windows;
 struct Matrix {
     unsigned n, k, type, version;
     uint64_t generation;
@@ -74,6 +75,7 @@ void *allocate(size_t len) {
 }
 } // namespace
 int qx_hmx_open(qx_hmx **s) {
+    head_calls = head_windows = 0;
     std::fputs("Linux CPU loopback. No FastRPC, HVX or HMX. Do not use timings for throughput.\n", stderr);
     *s = new qx_hmx;
     return 0;
@@ -96,6 +98,7 @@ int qx_hmx_close(qx_hmx **s) {
     int rc = qx_hmx_reset(*s);
     if (rc) return rc;
     assert(banks.empty() && extents.empty());
+    std::fprintf(stderr, "loopback_q5 windows=%u dispatches=%u\n", head_windows, head_calls);
     delete *s;
     *s = nullptr;
     return 0;
@@ -408,7 +411,25 @@ int qx_dsp_compact_panel_matmul(qx_dsp_context *c, const qx_activation_panel *p,
 int qx_dsp_q5_head_matmul(qx_dsp_context *, const qx_q5_head_window *w, unsigned m, const uint16_t *a,
                           const void *src, size_t bytes, float *y, size_t len, qx_activation_panel *,
                           qx_q5_head_pick *pick) {
-    assert(bytes == qx_q5_head_bytes(w) && (pick || len >= size_t(m) * w->rows));
+    assert(bytes == qx_dsp_q5_bytes(w) && (pick || len >= size_t(m) * w->rows));
+    ++head_calls;
+    head_windows += (w->rows + QX_Q5_HEAD_WINDOW - 1) / QX_Q5_HEAD_WINDOW;
+    if (w->version == QX_DSP_Q5_RUN) {
+        assert(!pick);
+        // Decode the original descriptors individually, preserving the
+        // per-window weight cache across different verification widths.
+        constexpr unsigned width = QX_Q5_HEAD_WINDOW;
+        std::vector<float> part(m * width);
+        for (unsigned i = 0; i < w->rows; i += width) {
+            qx_q5_head_window window{QX_Q5_HEAD_V1, w->first_row + i, width};
+            auto data = static_cast<const uint8_t *>(src) + i * QX_Q5_HEAD_ROW_BYTES;
+            int rc = gemm(13, 0, m, width, QX_Q5_HEAD_K, a, data, part.data(), &window);
+            if (rc) return rc;
+            for (unsigned r = 0; r < m; ++r)
+                std::memcpy(y + r * w->rows + i, part.data() + r * width, width * sizeof(float));
+        }
+        return 0;
+    }
     float tmp[QX_Q5_HEAD_WINDOW];
     if (pick) {
         assert(m == 1);

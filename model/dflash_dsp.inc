@@ -128,15 +128,21 @@ static int df_draft(qx_dsp_context *ctx,graph *g,unsigned m,uint32_t mask,const 
             if (!qg_df_head_selected(mask,done)) { done+=p->rows; continue; }
         }
         const compact_bank *b=g->bank+resident_slot(g,p->layer,p->id);
-        if (b->head.version)
-            rc=qx_dsp_q5_head_matmul(ctx,&b->head,n,w->input,b->data,b->bytes,w->tmp,n*p->rows,NULL,NULL);
-        else if (b->dense_version)
+        unsigned rows=p->rows;
+        if (b->head.version) {
+            unsigned limit=sizeof(w->tmp)/sizeof(float)/(n*QG_HEAD_ROWS);
+            unsigned run=head_run(g,i,limit,mask);
+            rows*=run;
+            qx_q5_head_window span={QX_DSP_Q5_RUN,done,rows};
+            rc=qx_dsp_q5_head_matmul(ctx,run>1?&span:&b->head,n,w->input,b->data,b->bytes*run,w->tmp,n*rows,NULL,NULL);
+            i+=run-1;
+        } else if (b->dense_version)
             rc=qx_dsp_dense_matmul(ctx,b->dense_version,b->spec.type[0],n,p->rows,QG_H,w->input,b->data,b->bytes,w->tmp);
         else rc=qx_dsp_compact_matmul(ctx,b->spec.type[0],n,p->rows,QG_H,w->input,b->data,w->tmp);
         if (rc) return rc;
         for (unsigned j=0;j<n;++j)
-            if (df_top(reply->row+j,done,w->tmp+j*p->rows,p->rows)) return -1;
-        done+=p->rows;
+            if (df_top(reply->row+j,done,w->tmp+j*rows,rows)) return -1;
+        done+=rows;
     }
     if (done!=QG_VOCAB) return -1;
     reply->count=n;
