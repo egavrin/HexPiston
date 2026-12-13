@@ -148,6 +148,10 @@ static int slab_save(qx_dsp_context *ctx,graph *g) {
     QX_PROFILE_END(ctx,start,QX_DSP_ACTIVATION);
     s->cursor+=g->count; s->stage=SLAB_PANELS; return 0;
 }
+static unsigned slab_integer_tail(unsigned rows) {
+    unsigned tail=rows%QG_CHUNK;
+    return tail<=QX_INT_MAX_ROWS?tail:0;
+}
 static int slab_groups(prefill_slab *s,void *output) {
     if (s->stage!=SLAB_PANELS || s->cursor!=s->count) return -1;
     unsigned next[QG_EXPERTS];
@@ -156,6 +160,16 @@ static int slab_groups(prefill_slab *s,void *output) {
     }
     if (s->starts[QG_EXPERTS]!=s->count*QG_TOP) return -1;
     for (unsigned row=0;row<s->count;++row) {
+        if (row==QG_SLAB_FALLBACK) {
+            /* An expert's last one to six rows use quantized activations.
+               Combining both halves must neither add nor remove such rows.
+               Keep one member list and one weight read in either case. */
+            for (unsigned e=0;e<QG_EXPERTS;++e) {
+                unsigned first=next[e]-s->starts[e],total=s->counts[e];
+                s->split[e]=(slab_integer_tail(first) ||
+                    slab_integer_tail(total-first)!=slab_integer_tail(total))?first:0;
+            }
+        }
         slab_row *r=slab_at(s,row);
         for (unsigned k=0;k<QG_TOP;++k) s->members[next[r->expert[k]]++]=row*QG_TOP+k;
     }
@@ -176,8 +190,7 @@ static unsigned slab_expert_width(unsigned rows,unsigned e,const uint32_t types[
     if (rows>QG_CHUNK+QX_INT_MAX_ROWS && qx_k_tile_base(types[0]) &&
         types[0]==types[1] && qx_k_tile_base(types[2])) {
         if (rows>=QX_PREFILL_MAX_ROWS) return QX_PREFILL_MAX_ROWS;
-        unsigned tail=rows%QG_CHUNK;
-        return tail<=QX_INT_MAX_ROWS ? rows-tail : rows;
+        return rows-slab_integer_tail(rows);
     }
     if (e==QG_EXPERTS) {
         if (rows>=SLAB_EXPERT_ROWS && types[0]==8 && types[1]==8 && types[2]==8) return SLAB_EXPERT_ROWS;
@@ -209,7 +222,9 @@ static int slab_apply_expert(qx_dsp_context *ctx,graph *g,unsigned e,const uint8
     if (!one_batch && end-s->expert_offset>limit) end=s->expert_offset+limit;
     while (s->expert_offset<end) {
         unsigned offset=s->expert_offset;
-        unsigned n=slab_expert_width(end-offset,e,types);
+        unsigned stop=end;
+        if (e<QG_EXPERTS && offset<s->split[e] && s->split[e]<stop) stop=s->split[e];
+        unsigned n=slab_expert_width(stop-offset,e,types);
         if (n>SLAB_EXPERT_ROWS && !s->wide) n=SLAB_EXPERT_ROWS;
         uint16_t *input=n>SLAB_EXPERT_ROWS ? s->wide : s->input;
         float *output=n>SLAB_EXPERT_ROWS ? (float *)(s->wide+n*QG_H) : s->output;

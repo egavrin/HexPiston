@@ -102,6 +102,7 @@ typedef struct {
     uint16_t ple_slots[QG_CHUNK*16];
     uint32_t ple_keys[QG_CHUNK*16];
     unsigned starts[QG_EXPERTS+1];
+    uint16_t split[QG_EXPERTS]; /* Preserve integer activation tails of the fallback slabs. */
     uint16_t input[SLAB_EXPERT_ROWS*QG_H];
     float output[SLAB_EXPERT_ROWS*QG_H];
     uint16_t *wide; /* Optional shared FP16 input + FP32 output for projections and experts. */
