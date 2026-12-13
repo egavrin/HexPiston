@@ -1054,14 +1054,17 @@ int qx_dsp_record_stream(qx_dsp_context *ctx,const uint64_t *sources,unsigned n,
     *handled=0;
     unsigned grant=ctx->vtcm_bytes;
     qx_dma *dma=ctx->expert_dma,*stream=ctx->stream_dma;
-    if (n<2 || !bytes || (bytes&127) || !ctx->locked || !dma || !ctx->stream_dma ||
-        grant<=MAX_WORKSPACE || bytes>(grant-MAX_WORKSPACE)/2 || dma_busy(ctx) || qx_dma_open(dma)) return 0;
+    /* A lone prefill record still spans several panels and a possible
+       integer tail. Keep it resident until the consumer finishes them. */
+    unsigned slots=n==1?1:2;
+    if (!n || (n==1 && !prefill_rows) || !bytes || (bytes&127) || !ctx->locked || !dma || !ctx->stream_dma ||
+        grant<=MAX_WORKSPACE || bytes>(grant-MAX_WORKSPACE)/slots || dma_busy(ctx) || qx_dma_open(dma)) return 0;
     /* Two complete 128-row experts already amortize the 65,536-entry
        table. Compute it once while the first compressed record is in flight. */
     HVX_Vector *table=prefill_rows>=256?
-        activation_region(ctx,ctx->vtcm+MAX_WORKSPACE+2*bytes,PREFILL_STRIPES):NULL;
+        activation_region(ctx,ctx->vtcm+MAX_WORKSPACE+slots*bytes,PREFILL_STRIPES):NULL;
     unsigned top=table?(unsigned)((uint8_t *)(table-GATE_SCRATCH_VECTORS*QX_WORKER_MAX)-ctx->vtcm):grant;
-    unsigned off=(top-2*bytes)&~127u;
+    unsigned off=(top-slots*bytes)&~127u;
     *handled=1;
     int rc=qx_dma_start64(dma,sources[0],ctx->vtcm,grant,off,bytes);
     if (rc) return rc;

@@ -182,7 +182,7 @@ static int slab_step(qx_dsp_context *ctx,graph *g,qg_slab_reply *reply) {
                 QX_PROFILE_COMPUTE_BEGIN(ctx,1,details);
                 int handled=0;
 #ifdef __hexagon__
-                if (staged && staged->source && g->batch->stage_remaining>1 && !g->stage_lease.held)
+                if (staged && staged->source && !g->stage_lease.held)
                     rc=stream_stage(ctx,g,staged,e,&handled);
 #endif
                 if (staged && !handled) {
