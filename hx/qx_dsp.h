@@ -80,6 +80,11 @@ int qx_dsp_tiled_prefill(qx_dsp_context *ctx,unsigned type,unsigned m,unsigned n
    intervening workspace users. */
 int qx_dsp_tiled_rows(qx_dsp_context *ctx,unsigned type,unsigned m,unsigned n,unsigned k,
                       const float *const *input,const uint8_t *weights,float *const *output,int packed);
+/* Complete RMS, 8192 x 260 projection and activated gates for full graph
+   panels. All three row buffers are disjoint and 128-byte aligned. */
+typedef struct { const float *hyper; float *norm,*down; } qx_hyper_row;
+int qx_dsp_hyper_down(qx_dsp_context *ctx,unsigned type,unsigned m,const qx_hyper_row *rows,
+                      const float *gain,const uint8_t *weights);
 /* Complete 256-to-8192 expansion for up to QX_GRAPH_MAX_ROWS. Consume the four
    2048-channel streams in order and write only the final mixed rows.
    Normalized inputs, outputs and weights must be disjoint. */

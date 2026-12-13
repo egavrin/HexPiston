@@ -73,6 +73,56 @@ static int slab_group_suffix(const qg_instruction *ins) {
     }
 }
 
+#if defined(__HVX__)
+/* Consume norm, down projection and its gates only if both banks are
+   resident. A miss must still stop at the original instruction. */
+static int slab_norm_down(qx_dsp_context *ctx,graph *g,unsigned id) {
+    _Static_assert(!(offsetof(token_row,norm)%128 || offsetof(token_row,down)%128),
+                   "unaligned hyperconnection rows");
+    prefill_slab *s=g->slab;
+    unsigned m=s->group_panels*QG_CHUNK;
+    if (!s->direct_rows || m<=QX_PREFILL_MAX_ROWS || m>QX_GRAPH_MAX_ROWS ||
+        (s->phase!=SLAB_PREFIX && s->phase!=SLAB_SUFFIX) || s->panel || g->pc+2>=g->plan_count) return 0;
+    qg_instruction *next=g->plan+g->pc+1;
+    qg_request *p=&next->p;
+    if (next->op!=QG_COMPACT_MATRIX || next[1].op!=QG_HC_DOWN || p->flag || p->start || p->cols!=QG_X ||
+        p->rows!=260 || p->src!=NORMAL || p->dst!=DOWN) return 0;
+    unsigned slot=resident_slot(g,p->layer,p->id);
+    if (slot==QG_BANKS) return 0;
+    compact_bank *a=g->bank+id,*b=g->bank+slot;
+    unsigned type=b->spec.type[0];
+    if (a->spec.kind!=QG_BANK_PARAM || a->spec.type[0]!=QG_HC_NORM || a->bytes!=QG_X*4 ||
+        b->spec.kind!=QG_BANK_MATRIX || b->spec.rows!=260 || b->spec.cols!=QG_X || b->head.version ||
+        b->bytes!=260*qx_dsp_row_bytes(type,QG_X) ||
+        (b->dense_version && (b->dense_version!=QX_DENSE_V1 || type!=8))) return 0;
+    qx_hyper_row input[QX_GRAPH_MAX_ROWS];
+    for (unsigned i=0;i<s->group_panels;++i) {
+        token_row *rows=slab_group_rows(g,i);
+        slab_row *raw=s->pages[s->cursor/QG_CHUNK+i];
+        for (unsigned j=0;j<QG_CHUNK;++j)
+            input[i*QG_CHUNK+j]=(qx_hyper_row){raw[j].hyper,rows[j].norm,rows[j].down};
+    }
+    uint64_t start=QG_CLOCK_US();
+    QX_PROFILE_COMPUTE_BEGIN(ctx,1,details);
+    int rc=qx_dsp_hyper_down(ctx,b->dense_version?QX_TYPE_Q8_0_TILED:type,m,input,
+                             (const float *)a->data,b->data);
+    if (rc>0) {
+        uint64_t elapsed=QG_CLOCK_US()-start;
+        g->service_us[QG_TIME_DENSE]+=elapsed;
+        QX_PROFILE_COMPUTE_END(ctx,details,elapsed);
+        unsigned workspace=qx_dsp_workspace_bytes(ctx);
+        if (workspace>g->peak_vtcm) g->peak_vtcm=workspace;
+        a->used=++g->bank_clock;
+        b->used=++g->bank_clock;
+        p->id=slot;
+#ifdef QX_PREFILL_PROFILE
+        ++s->dense_staged;
+#endif
+    }
+    return rc;
+}
+#endif
+
 static int slab_instruction(qx_dsp_context *ctx,graph *g,unsigned op,const qg_request *p,token_row *rows) {
     token_row *saved=g->rows;
     g->rows=rows;
@@ -238,6 +288,13 @@ static int slab_step(qx_dsp_context *ctx,graph *g,qg_slab_reply *reply) {
                     p.id=resident_slot(g,key,p.id);
                     if (p.id==QG_BANKS) return suspend_decode(g,QG_NEED_BANK,&key,1,&reply->step);
                     ins->p.id=p.id;
+#if defined(__HVX__)
+                    if (ins->op==QG_COMPACT_PARAM && p.src==QG_HC_NORM) {
+                        rc=slab_norm_down(ctx,g,p.id);
+                        if (rc<0) return rc;
+                        if (rc) { g->pc+=3;continue; }
+                    }
+#endif
                 }
                 s->group_done=0;
                 rc=slab_instruction(ctx,g,ins->op,&p,slab_rows(g));

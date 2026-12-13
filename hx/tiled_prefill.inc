@@ -349,6 +349,118 @@ static void prefill_worker(void *arg,unsigned index,unsigned workers) {
     if (job->previous.columns) finish_prefill_rows(&job->previous,index,workers);
 }
 
+/* A 512 x 8192 activation alone fills VTCM. Keep all nine weight
+   stripes instead and alternate two banks of up to three input panels. */
+typedef struct {
+    const qx_hyper_row *rows;
+    const float *gain;
+    HVX_Vector *tiles;
+    unsigned m;
+    prefill_job *expand;
+} hyper_block;
+
+static void pack_hyper(void *arg,unsigned index,unsigned workers) {
+    const hyper_block *job=arg;
+    unsigned pairs=job->m/2;
+    for (unsigned i=pairs*index/workers;i<pairs*(index+1)/workers;++i) {
+        const qx_hyper_row *r=job->rows+2*i;
+        const HVX_Vector *x=(const HVX_Vector *)r[0].hyper,*y=(const HVX_Vector *)r[1].hyper;
+        HVX_Vector *a=(HVX_Vector *)r[0].norm,*b=(HVX_Vector *)r[1].norm;
+        HVX_Vector *dst=job->tiles+(2*i/WIDTH)*(8192/2)+i%(WIDTH/2);
+        /* The mix still consumes FP32. Convert each pair to HMX order
+           before it leaves the registers, preserving both multiplies. */
+        for (unsigned h=0;h<256;h+=64) {
+            HVX_Vector sx=Q6_V_vzero(),sy=Q6_V_vzero();
+            for (unsigned j=h;j<h+64;++j) {
+                sx=Q6_Vsf_vadd_VsfVsf(sx,Q6_Vsf_vmpy_VsfVsf(x[j],x[j]));
+                sy=Q6_Vsf_vadd_VsfVsf(sy,Q6_Vsf_vmpy_VsfVsf(y[j],y[j]));
+            }
+            HVX_Vector ax=qx_hvx_float(1.0f/sqrtf(qx_int_total(sx)/2048+1e-6f));
+            HVX_Vector ay=qx_hvx_float(1.0f/sqrtf(qx_int_total(sy)/2048+1e-6f));
+            for (unsigned j=h;j<h+64;++j) {
+                HVX_Vector w=qx_hvx_load(job->gain+32*j);
+                HVX_Vector u=Q6_Vsf_vmpy_VsfVsf(Q6_Vsf_vmpy_VsfVsf(x[j],ax),w);
+                HVX_Vector v=Q6_Vsf_vmpy_VsfVsf(Q6_Vsf_vmpy_VsfVsf(y[j],ay),w);
+                a[j]=u; b[j]=v;
+                dst[16*j]=Q6_Vhf_vcvt_VsfVsf(u,v);
+            }
+        }
+    }
+    if (job->expand) expand_prefill_bank(job->expand,index,workers);
+}
+
+static void finish_hyper(void *arg,unsigned index,unsigned workers) {
+    const hyper_block *job=arg;
+    unsigned pairs=job->m/2;
+    HVX_Vector quarter=qx_hvx_float(0.25f);
+    for (unsigned i=pairs*index/workers;i<pairs*(index+1)/workers;++i) {
+        float *a=job->rows[2*i].down,*b=job->rows[2*i+1].down;
+        for (unsigned j=0;j<8;++j) {
+            HVX_VectorPair v=Q6_Wsf_vcvt_Vhf(job->tiles[j*pairs+i]);
+            ((HVX_Vector *)a)[j]=qx_silu_hvx(Q6_Vsf_vmpy_VsfVsf(Q6_V_lo_W(v),quarter));
+            ((HVX_Vector *)b)[j]=qx_silu_hvx(Q6_Vsf_vmpy_VsfVsf(Q6_V_hi_W(v),quarter));
+        }
+        HVX_VectorPair pair=Q6_Wsf_vcvt_Vhf(job->tiles[8*pairs+i]);
+        HVX_Vector x=Q6_V_lo_W(pair),y=Q6_V_hi_W(pair);
+        memcpy(a+256,&x,4*sizeof(float));
+        memcpy(b+256,&y,4*sizeof(float));
+        for (unsigned j=256;j<260;++j) {
+            a[j]=2*qx_sigmoid(a[j]*0.25f);
+            b[j]=2*qx_sigmoid(b[j]*0.25f);
+        }
+    }
+}
+
+int qx_dsp_hyper_down(qx_dsp_context *ctx,unsigned type,unsigned m,const qx_hyper_row *rows,
+                      const float *gain,const uint8_t *weights) {
+    enum { K=8192,D=K/WIDTH,C=9,CAP=3,S=WIDTH*K,ALIGN=DEEP_MAX*TILE };
+    if (!ctx || !rows || !gain || !weights || m<=QX_PREFILL_MAX_ROWS || m>QX_GRAPH_MAX_ROWS || m%WIDTH ||
+        (type!=30 && type!=QX_TYPE_Q8_0_TILED)) return 0;
+    if (acquire(ctx,D,HMX_WORKSPACE)) return -1;
+    if (ctx->vtcm_bytes<STREAM_WORKSPACE || ctx->vtcm_page<ALIGN) return 0;
+    _Static_assert(3*TILE+ALIGN+2*(C+2*CAP)*S+2*C*WIDTH*QX_GRAPH_MAX_ROWS<=STREAM_WORKSPACE,
+                   "hyper projection fits in the wide grant");
+    uint16_t *w=(uint16_t *)(((uintptr_t)ctx->vtcm+3*TILE+ALIGN-1)&~(uintptr_t)(ALIGN-1));
+    uint16_t *a=w+C*S,*out=a+2*CAP*S;
+    unsigned panels=m/WIDTH,bytes=WIDTH*qx_dsp_row_bytes(type,K);
+    prefill_job expand={.src=weights,.dst=w,.base=type==30?30:8,.k=K,.panels=C,
+                        .last_lanes=4,.panel_bytes=bytes,.block_bytes=bytes/(K/256)};
+    qx_compact_workers *workers=qx_workers_for_dense(ctx);
+    hyper_block job={rows,gain,(HVX_Vector *)a,CAP*WIDTH,&expand};
+    QX_PROFILE_START(ctx,first);
+    qx_workers_run(ctx,pack_hyper,&job);
+    QX_PROFILE_END(ctx,first,QX_DSP_WORKER_WAIT);
+    Q6_bias_mxmem2_A(ctx->vtcm+2*TILE);
+    for (unsigned p=0,bank=0;p<panels;p+=CAP,bank^=1) {
+        unsigned end=p+CAP<panels?p+CAP:panels;
+        if (end<panels) {
+            unsigned n=panels-end>CAP?CAP:panels-end;
+            job=(hyper_block){rows+end*WIDTH,gain,(HVX_Vector *)(a+(bank^1)*CAP*S),n*WIDTH,NULL};
+            if (workers) qx_workers_start_job(workers,pack_hyper,&job);
+            else pack_hyper(&job,0,1);
+        }
+        for (unsigned j=0;j<C;++j) for (unsigned i=p;i<end;++i) {
+            const uint16_t *act=a+(bank*CAP+i-p)*S;
+            Q6_mxclracc_hf();
+            for (unsigned t=0;t<D;t+=DEEP_MAX)
+                hmx_mac_span(act+t*(TILE/2),w+j*S+t*(TILE/2),DEEP_MAX);
+            Q6_mxmem_AR_after_hf(out+(j*panels+i)*(TILE/2),0);
+            __asm__ volatile("" ::: "memory");
+        }
+        if (end<panels && workers) {
+            QX_PROFILE_START(ctx,wait);
+            qx_workers_join_job(workers);
+            QX_PROFILE_END(ctx,wait,QX_DSP_WORKER_WAIT);
+        }
+    }
+    ctx->tiles+=panels*C*D;
+    job=(hyper_block){rows,NULL,(HVX_Vector *)out,m,NULL};
+    QX_PROFILE_START(ctx,drain);
+    qx_workers_run(ctx,finish_hyper,&job);
+    QX_PROFILE_END(ctx,drain,QX_DSP_PROJECTION_IO);
+    return 1;
+}
+
 static int project_tiled(qx_dsp_context *ctx,unsigned type,unsigned m,unsigned n,unsigned k,
                          const uint16_t *input,const uint8_t *weights,float *out,enum prefill_stage stage,const prefill_rows *rows) {
     unsigned base=type==30?30:qx_k_tile_base(type);
