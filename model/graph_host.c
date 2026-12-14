@@ -1,4 +1,5 @@
 #define _POSIX_C_SOURCE 200809L
+#include "qx_k_panel.h"
 #include "qx_model.h"
 #include "qx_pack.h"
 #include "routed_cache.h"
@@ -37,20 +38,24 @@ struct qx_model {
     int failed, recording;
     unsigned plan_count, epoch, mtp, draft_pos, verifying;
     unsigned mtp_target_only_at;
+    const qx_df_pack *df;
+    qx_hmx_bank *df_windows[QX_DF_SECTIONS];
+    unsigned df_pos,df_disabled,df_target_logits;
     unsigned fixed_prepared;
     fixed_catalog *catalog;
+    struct fixed_load *loading;
     qx_hmx_bank *windows[QG_WINDOWS], *route_stage;
     int stage_disabled,mtp_map_staging,route_stage_pending;
     routed_pool *readers;
     int readers_disabled;
-    uint32_t mtp_ids[QG_CONTEXT];
+    uint32_t draft_ids[QG_CONTEXT];
     qg_instruction *plan;
     unsigned param_ordinals[QG_TENSORS][4];
     uint32_t *next;
     qx_pack *pack;
     routed_cache cache;
     /* Cache slots that the DSP may read until the reply to the last resume. */
-    struct { routed_slot *slot; uint32_t generation; } pins[QG_TOP];
+    struct { routed_slot *slot; uint32_t generation; } pins[QG_RESUME_REFS];
     unsigned pin_count;
     host_bank bank[QG_BANKS];
     uint64_t bank_bytes[2], copy_bytes[QG_COPY_GROUPS];
@@ -74,12 +79,98 @@ static double now(void) {
 }
 static void *payload(qx_model *m) { return m->packet+sizeof(qg_request); }
 static int free_cache(qx_model *m) {
+    int failed=0;
     for (unsigned l=0;l<40;++l) if (m->cache.arena[l]) {
-        int rc=qx_hmx_extended_free(m->cache.arena[l],m->cache.fd[l],(uint32_t)routed_cache_share(&m->cache));
-        if (rc) return rc;
-        m->cache.arena[l]=NULL;
+        int rc=qx_hmx_extended_free(m->cache.arena[l],m->cache.fd[l],routed_cache_extent(&m->cache,l));
+        if (rc) { if (!failed) failed=rc; }
+        else m->cache.arena[l]=NULL;
     }
-    return 0;
+    return failed;
+}
+/* One extent per layer, fixed for the lifetime of the DSP graph. Reserve
+   4 GiB for fixed windows, the optional draft, state, slabs and Android.
+   The default ceiling holds about 102 v5 records per layer on average. */
+static unsigned cache_layer_mib(void) {
+    const char *setting=getenv("QX_EXPERT_CACHE_MIB");
+    if (setting && *setting) {
+        size_t len=strlen(setting);
+        if (len>4 || strspn(setting,"0123456789")!=len) return 0;
+        unsigned mib=(unsigned)strtoul(setting,NULL,10);
+        return mib>=720 && mib<=5760 && !(mib%40)?mib/40:0;
+    }
+    FILE *f=fopen("/proc/meminfo","r");
+    if (!f) return 51;
+    char line[160];
+    unsigned long long kib=0;
+    int found=0;
+    while (fgets(line,sizeof(line),f))
+        if (sscanf(line,"MemAvailable: %llu kB",&kib)==1) { found=1;break; }
+    fclose(f);
+    if (!found) return 51;
+    unsigned long long available=kib/1024;
+    if (available<=4096+720) return 18;
+    if (available>=4096+4480) return 112;
+    return (unsigned)(available-4096)/40;
+}
+/* A larger working set benefits more from an extra slot at some layers
+   than at others. tests/model/loopback/cache-profile.py generates these
+   two v5 allocations from target-only reuse distances. Interpolate between
+   them and the equal splits at 26 and 144 MiB. Carry the remainder so
+   every intermediate budget sums to exactly 40*mean MiB. */
+static void size_cache_extents(routed_cache *c,unsigned mean,int balanced) {
+    static const uint8_t medium[40]={
+        118,94,94,70,94,78,58,70,82,70,70,70,70,82,106,58,58,70,94,58,
+        58,70,66,70,46,70,82,70,58,70,70,66,58,66,58,70,58,58,70,82};
+    static const uint8_t large[40]={
+        144,130,130,106,126,114,94,102,110,102,90,102,114,118,144,94,94,106,142,78,
+        82,106,106,106,82,106,130,102,110,118,118,106,94,118,122,130,118,112,130,144};
+    c->budget=(size_t)40*mean<<20;
+    memset(c->extent,0,sizeof(c->extent));
+    if (!balanced) return;
+    unsigned lo=mean<=72?26:mean<=112?72:112;
+    unsigned hi=mean<=72?72:mean<=112?112:144;
+    unsigned carry=0;
+    for (unsigned l=0;l<40;++l) {
+        unsigned a=lo==26?26:lo==72?medium[l]:large[l];
+        unsigned b=hi==144?144:hi==112?large[l]:medium[l];
+        carry+=(hi-mean)*a+(mean-lo)*b;
+        c->extent[l]=(carry/(hi-lo))<<20;
+        carry%=hi-lo;
+    }
+}
+static int open_cache(qx_model *m) {
+    unsigned share=cache_layer_mib();
+    if (!share) {
+        fprintf(stderr,"QX_EXPERT_CACHE_MIB must be a multiple of 40 from 720 to 5760\n");
+        return -1;
+    }
+    int balanced=share>26 && share<144 && !strcmp(qx_pack_variant(m->pack),"dense-q3k");
+    for (;;) {
+        size_cache_extents(&m->cache,share,balanced);
+        unsigned layer=0;
+        int rc=0;
+        for (;layer<40;++layer) {
+            void *arena=NULL;
+            rc=qx_hmx_extended_alloc(m->hmx,routed_cache_extent(&m->cache,layer),&arena,&m->cache.fd[layer]);
+            if (rc) break;
+            m->cache.arena[layer]=arena;
+        }
+        if (!rc) {
+            fprintf(stderr,"expert_cache_mib=%u mean_layer_mib=%u split=%s\n",
+                    40*share,share,balanced?"profiled":"equal");
+            return 0;
+        }
+        fprintf(stderr,"expert_cache_map_failed layer=%u layer_mib=%u rc=0x%x\n",
+                layer,routed_cache_extent(&m->cache,layer)>>20,rc);
+        /* No reference has been sent to the DSP yet. A later retry must
+           unmap every partial extent at its original size first. */
+        if (free_cache(m) || share==18) return -2;
+        /* A per-FD limit may allow the same budget with equal extents. */
+        if (balanced) { balanced=0;continue; }
+        static const unsigned fallback[]={112,80,64,51,26,18};
+        for (unsigned i=0;i<sizeof(fallback)/sizeof(*fallback);++i)
+            if (fallback[i]<share) { share=fallback[i];break; }
+    }
 }
 static int send_rpc(qx_model *m,unsigned op,const void *in,size_t bytes,void *out,size_t size) {
     double start=now();
@@ -492,7 +583,14 @@ static int mixer(qx_model *m,const char *kind,int final) {
     TRY(projection(m,down,global,NORMAL,DOWN,final ? 256 : 260,QG_X));
     TRY(rpc(m,QG_HC_DOWN,(qg_request){0},0,NULL,0));
     TRY(projection(m,up,global,DOWN,MIX_UP,QG_X,256));
-    return rpc(m,QG_HC_MIX,(qg_request){0},0,NULL,0);
+    /* The checkpoint names outputs 19,23,...,35. Capture the next layer's
+       2048-wide attention input after mixing its four residual streams. */
+    qg_request mix={0};
+    if (m->df && m->layer>=20 && m->layer<=36 && !(m->layer%4) && !strcmp(kind,"hc_attn")) {
+        mix.layer=m->layer;
+        mix.flag=1+(m->layer-20)/4;
+    }
+    return rpc(m,QG_HC_MIX,mix,0,NULL,0);
 }
 static int linear_attention(qx_model *m) {
     static const part weights[]={ {"ssm_conv1d.weight",8192,4},{"ssm_a",1,32},{"ssm_dt.bias",1,32},{"ssm_norm.weight",1,128} };
@@ -566,19 +664,8 @@ int qx_model_open(qx_model **out,qx_pack *pack,qx_hmx *hmx,unsigned context,unsi
     m->trunk=trunk; m->hmx=hmx; m->context=context; m->first=first; m->last=last;
     m->embedding=embedding; m->ple_table=ple_table; m->pack=pack;
     fprintf(stderr,"compact_expert_source=pack pack_variant=%s\n",qx_pack_variant(pack));
-    /* 51 MiB per layer (2040 MiB): each extended buffer is a whole number of MiB. */
-    m->cache.budget=(size_t)40*51<<20;
-    int rc=0;
-    unsigned l=0;
-    for (;l<40 && !rc;++l) {
-        void *arena=NULL;
-        rc=qx_hmx_extended_alloc(hmx,(uint32_t)routed_cache_share(&m->cache),&arena,&m->cache.fd[l]);
-        m->cache.arena[l]=arena;
-    }
-    if (rc) {
-        fprintf(stderr,"cannot allocate the extended expert cache: layer=%u rc=0x%x\n",l-1,rc);
-        free_cache(m); free(m->packet); free(m); return -2;
-    }
+    int rc=open_cache(m);
+    if (rc) { free(m->packet); free(m); return rc; }
     rc=qx_hmx_reset(hmx);
     if (!rc) rc=rpc(m,QG_INIT,(qg_request){.rows=context,.layer=first,.id=last,.flag=1},0,NULL,0);
     if (rc) { free_cache(m); free(m->packet); free(m); return rc; }
@@ -599,6 +686,10 @@ int qx_model_close(qx_model *m) {
         closed=qx_hmx_bank_close(&m->windows[i]);
         if (!rc) rc=closed;
     }
+    for (unsigned i=0;i<QX_DF_SECTIONS;++i) {
+        closed=qx_hmx_bank_close(&m->df_windows[i]);
+        if (!rc) rc=closed;
+    }
     /* A caller retries a failed close with the same model. */
     if (rc) return rc;
     /* The reset above closed the DSP graph, which unmapped the extended arenas. */
@@ -615,7 +706,12 @@ int qx_model_dsp_vtcm(qx_model *m,uint64_t *peak) {
     if (!m || !peak) return -1;
     return rpc(m,QG_MEMORY,(qg_request){0},0,peak,sizeof(*peak));
 }
-qx_model_stats qx_model_get_stats(const qx_model *m) { return m ? m->stats : (qx_model_stats){0}; }
+qx_model_stats qx_model_get_stats(const qx_model *m) {
+    if (!m) return (qx_model_stats){0};
+    qx_model_stats stats=m->stats;
+    stats.routed_source_bytes=m->cache.read_bytes;
+    return stats;
+}
 
 static int layer_prefix(qx_model *m) {
     if (m->layer==1) TRY(per_layer_embedding(m));
@@ -659,7 +755,7 @@ static int compact_embeddings(qx_model *m,const uint32_t *ids,unsigned count) {
     return 0;
 }
 static int forward(qx_model *m,const uint32_t *ids) {
-    TRY(prepare_fixed(m));
+    TRY(prepare_fixed(m,0));
     unsigned count=m->count;
     TRY(compact_embeddings(m,ids,count));
     TRY(rpc(m,QG_BEGIN,(qg_request){.rows=count,.flag=2},count*(4+QG_EMBED_BYTES),NULL,0));
@@ -676,7 +772,7 @@ int qx_model_forward(qx_model *m,const uint32_t *ids,unsigned count,const float 
     if (!m || m->failed || !ids || !count || count>QG_CHUNK || count>m->context-m->position) return -1;
     for (unsigned i=0; i<count; ++i) if (ids[i]>=QG_VOCAB) return -1;
     m->count=count;
-    if (m->mtp) memcpy(m->mtp_ids+m->position,ids,count*4);
+    if (m->mtp || m->df) memcpy(m->draft_ids+m->position,ids,count*4);
     int rc=forward(m,ids);
     if (rc) m->failed=1; else m->position+=count;
     return rc;
@@ -704,7 +800,7 @@ int qx_model_predict(qx_model *m,const uint32_t *ids,unsigned count,float *trace
         count>QG_CHUNK || count>m->context-m->position) return -1;
     if (m->epoch && count==1) {
         if (*ids>=QG_VOCAB) return -1;
-        if (m->mtp) m->mtp_ids[m->position]=*ids;
+        if (m->mtp || m->df) m->draft_ids[m->position]=*ids;
         uint64_t hits=m->cache.hits,misses=m->cache.misses,hit_bytes=m->cache.hit_bytes,read_bytes=m->cache.read_bytes;
         int rc=resident_plan(m,QG_DECODE_START,ids,1,next,NULL);
         fprintf(stderr,"expert_cache_pos=%u budget_bytes=%zu hits=%llu misses=%llu hit_bytes=%llu source_read_bytes=%llu rc=%d\n",
@@ -722,6 +818,8 @@ int qx_model_predict(qx_model *m,const uint32_t *ids,unsigned count,float *trace
 }
 
 
+static int df_project_committed(qx_model *m);
 #include "slab_host.inc"
 
 #include "mtp_host.inc"
+#include "dflash_host.inc"

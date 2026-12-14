@@ -6,7 +6,12 @@ static int fixed_dense(qg_bank_spec s) {
 /* One held lease covers every record in a published window. Only reset releases it. */
 static int fixed_window(qx_dsp_context *ctx,graph *g,qg_request p,const uint8_t *data,size_t bytes,uint32_t *accepted) {
     unsigned n=p.rows,first=p.start;
-    if (g->active || g->pos || g->running || p.id!=g->nwindow || p.id>=QG_WINDOWS ||
+    /* During a slab only the outstanding bank miss can admit another window. */
+    if (g->running) {
+        if (g->running!=QG_SLAB_START || !g->slab || !g->active || g->wait.kind!=QG_NEED_BANK ||
+            g->wait.count!=1 || p.src!=g->wait.ticket) return -1;
+    } else if (g->active || g->pos || p.src) return -1;
+    if (p.id!=g->nwindow || p.id>=QG_WINDOWS ||
         first!=g->window_records || !n || n>QG_FIXED_SLOTS-first ||
         bytes!=sizeof(qx_bank_span)+n*sizeof(qg_fixed_entry)) return -1;
     if (g->bank_bytes[1]) return -1;
@@ -14,7 +19,7 @@ static int fixed_window(qx_dsp_context *ctx,graph *g,qg_request p,const uint8_t 
     qx_bank_span span;memcpy(&span,data,sizeof(span));
     if (span.offset || !span.length || span.length>QX_HMX_BANK_MAX_PAYLOAD) return -1;
     const qg_fixed_entry *entry=(const qg_fixed_entry *)(data+sizeof(span));
-    unsigned end=0,expanded=0,alloc=0;
+    unsigned end=0,expanded=0,alloc=0,requested=!g->running;
     for (unsigned i=0;i<n;++i) {
         const qg_fixed_entry *e=entry+i;unsigned size;
         if (g->bank[first+i].data || e->offset%QG_WINDOW_ALIGN || e->offset<end ||
@@ -30,10 +35,11 @@ static int fixed_window(qx_dsp_context *ctx,graph *g,qg_request p,const uint8_t 
         } else if (e->head.first_row || e->head.rows) return -1;
         for (unsigned j=0;j<first;++j) if (g->bank[j].spec.key==e->spec.key) return -1;
         for (unsigned j=0;j<i;++j) if (entry[j].spec.key==e->spec.key) return -1;
+        if (e->spec.key==g->wait.value[0]) requested=1;
         if (size!=e->bytes) expanded+=size;
         alloc+=size;end=e->offset+e->bytes;
     }
-    if (end!=span.length || g->window_expanded+expanded>(1u<<20)) return -1;
+    if (!requested || end!=span.length || g->window_expanded+expanded>(1u<<20)) return -1;
     *accepted=0;
     qx_bank_lease *lease=g->window+p.id;
     QX_PROFILE_START(ctx,start);

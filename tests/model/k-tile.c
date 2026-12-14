@@ -15,7 +15,10 @@
 /* The host writes raw and tiled Q2_K, Q4_K and Q3_K rows, FP16 rows and a double-precision reference from the
    vendor decoder (qx_q3_k_decode for Q3_K). The v81 simulator runs the tiled kernel on all rows, and times it
    against the row-major kernel (Q3_K has none). */
-enum { N=64, K=512, INPUTS=INT_INPUTS, TYPES=3, Q2_BYTES=N*(K/256)*84, Q4_BYTES=N*(K/256)*144, Q3_BYTES=N*(K/256)*110 };
+#ifndef QX_K_TILE_K
+#define QX_K_TILE_K 512
+#endif
+enum { N=64, K=QX_K_TILE_K, INPUTS=INT_INPUTS, TYPES=3, Q2_BYTES=N*(K/256)*84, Q4_BYTES=N*(K/256)*144, Q3_BYTES=N*(K/256)*110 };
 
 typedef struct {
     uint8_t q2[Q2_BYTES], q4[Q4_BYTES], q3[Q3_BYTES], tiled2[Q2_BYTES], tiled4[Q4_BYTES], tiled3[Q3_BYTES];
@@ -74,7 +77,8 @@ int main(int argc,char **argv) {
     if (!file || fread(&f,sizeof(f),1,file)!=1) return 1;
     fclose(file);
     unsigned failures=0;
-    qx_int_row *rows=memalign(128,INPUTS*sizeof(*rows));
+    enum { WIDE=4*INT_INPUTS+1, STRIDE=N+3 };
+    qx_int_row *rows=memalign(128,WIDE*sizeof(*rows));
     qx_k_int_row *prepared=memalign(128,TYPES*INPUTS*sizeof(*prepared));
     static float actual[INPUTS*N];
     if (!rows || !prepared) return 1;
@@ -101,6 +105,23 @@ int main(int argc,char **argv) {
             for (unsigned m=1;m<=INPUTS;++m) {
                 k_tile_matmul(types[t],N,K,copy+skew,rows,m,part,N);
                 same&=!memcmp(part,actual,m*N*sizeof(float));
+            }
+            if (types[t]==11) {
+                /* Q3_K shares unpacked weights across up to 24 rows. Give each
+                   six-row group a different scale and check the fallback at 25. */
+                static float single[WIDE*STRIDE],wide[WIDE*STRIDE];
+                memset(single,0x5a,sizeof(single));
+                for (unsigned j=0;j<WIDE;++j) {
+                    if (j>=INPUTS) {
+                        rows[j]=rows[j%INPUTS];
+                        for (unsigned b=0;b<K/256;++b) rows[j].scale[b]*=1+j/INPUTS;
+                    }
+                    k_tile_matmul(11,N,K,copy+skew,rows+j,1,single+j*STRIDE,STRIDE);
+                    if (j<INPUTS) continue;
+                    memset(wide,0x5a,sizeof(wide));
+                    k_tile_matmul(11,N,K,copy+skew,rows,j+1,wide,STRIDE);
+                    same&=!memcmp(single,wide,sizeof(wide));
+                }
             }
         }
         free(copy);

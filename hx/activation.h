@@ -42,11 +42,10 @@ static inline HVX_Vector qx_hvx_float(float x) {
 static inline HVX_Vector qx_hvx_load(const void *p) { HVX_Vector v; memcpy(&v, p, sizeof(v)); return v; }
 static inline void qx_hvx_store(void *p, HVX_Vector v) { memcpy(p, &v, sizeof(v)); }
 
-/* The sigmoid of 32 floats. HVX has no division or exp: e = exp(-|x|) is 2^n times a degree-7 polynomial on
-   [-ln2/2, ln2/2], and 1/(1+e) takes three Newton steps from a linear guess. |x| is clamped to 86, so that
-   2^n stays normal: beyond it the result differs from qx_sigmoid by less than 5e-38. NaN stays NaN. */
-static inline HVX_Vector qx_sigmoid_hvx(HVX_Vector x) {
-    const HVX_Vector magnitude = Q6_V_vsplat_R(0x7fffffff), one = qx_hvx_float(1.0f), two = qx_hvx_float(2.0f);
+/* exp(-|x|) in 32 lanes. Reduce to [-ln2/2, ln2/2] and scale a degree-7
+   polynomial by 2^n. Clamp the magnitude at 86 to keep 2^n normal. */
+static inline HVX_Vector qx_exp_neg_hvx(HVX_Vector x) {
+    const HVX_Vector magnitude = Q6_V_vsplat_R(0x7fffffff);
     HVX_Vector a = Q6_Vsf_vmin_VsfVsf(Q6_V_vand_VV(x, magnitude), qx_hvx_float(86.0f));
     HVX_Vector t = Q6_Vsf_vmpy_VsfVsf(a, qx_hvx_float(-1.44269504f));
     /* t <= 0: truncating t - 0.5 rounds t to the nearest integer n, so f = t - n is in [-0.5, 0.5]. */
@@ -55,7 +54,13 @@ static inline HVX_Vector qx_sigmoid_hvx(HVX_Vector x) {
     static const float taylor[8] = {1.0f/5040, 1.0f/720, 1.0f/120, 1.0f/24, 1.0f/6, 0.5f, 1.0f, 1.0f};
     HVX_Vector p = qx_hvx_float(taylor[0]);
     for (unsigned i = 1; i < 8; ++i) p = Q6_Vsf_vadd_VsfVsf(Q6_Vsf_vmpy_VsfVsf(p, g), qx_hvx_float(taylor[i]));
-    HVX_Vector e = Q6_Vw_vadd_VwVw(p, Q6_Vw_vasl_VwR(n, 23));
+    return Q6_Vw_vadd_VwVw(p, Q6_Vw_vasl_VwR(n, 23));
+}
+
+/* The clamp changes the sigmoid by less than 5e-38. NaN stays NaN. */
+static inline HVX_Vector qx_sigmoid_hvx(HVX_Vector x) {
+    const HVX_Vector magnitude = Q6_V_vsplat_R(0x7fffffff), one = qx_hvx_float(1.0f), two = qx_hvx_float(2.0f);
+    HVX_Vector e = qx_exp_neg_hvx(x);
     HVX_Vector d = Q6_Vsf_vadd_VsfVsf(one, e);
     /* 1/d for d in [1, 2]: the linear guess has an error below 1/17, and each step squares it. */
     HVX_Vector r = Q6_Vsf_vsub_VsfVsf(qx_hvx_float(24.0f/17), Q6_Vsf_vmpy_VsfVsf(d, qx_hvx_float(8.0f/17)));
@@ -76,6 +81,24 @@ static inline HVX_Vector qx_half_hvx(HVX_Vector low, HVX_Vector high) {
     return Q6_Vh_vdeal_Vh(Q6_Vhf_vcvt_VsfVsf(low, high));
 }
 #endif
+
+/* Unaligned, non-overlapping activation and state buffers. Keep every
+   vector access within the requested span, including on short rows. */
+static inline void qx_copy_bytes(void *dest,const void *source,size_t bytes) {
+    unsigned char *dst=(unsigned char *)dest;
+    const unsigned char *src=(const unsigned char *)source;
+#if defined(__HVX__)
+    for (;bytes>=512;bytes-=512,src+=512,dst+=512) {
+        HVX_Vector a=qx_hvx_load(src),b=qx_hvx_load(src+128);
+        HVX_Vector c=qx_hvx_load(src+256),d=qx_hvx_load(src+384);
+        qx_hvx_store(dst,a); qx_hvx_store(dst+128,b);
+        qx_hvx_store(dst+256,c); qx_hvx_store(dst+384,d);
+    }
+    for (;bytes>=128;bytes-=128,src+=128,dst+=128)
+        qx_hvx_store(dst,qx_hvx_load(src));
+#endif
+    if (bytes) memcpy(dst,src,bytes);
+}
 
 /* out[i] = binary16 of x[i], for n values. */
 static inline void qx_half_rows(const float *x, unsigned n, uint16_t *out) {

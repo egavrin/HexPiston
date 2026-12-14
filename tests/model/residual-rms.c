@@ -33,10 +33,29 @@ int qx_dsp_dense_matmul64(qx_dsp_context *c,unsigned v,unsigned t,unsigned m,uns
 int qx_dsp_staged_expert(qx_dsp_context *c,unsigned m,const uint16_t *a,const uint8_t *w,const uint32_t t[3],float *o,qx_expert_dma_counts *p) { abort(); }
 int qx_dsp_slab_expert(qx_dsp_context *c,unsigned m,int shared,const uint16_t *a,const uint8_t *w,const uint32_t t[3],float *o,qx_expert_dma_counts *p,uint32_t *tiles) { abort(); }
 #ifdef __hexagon__
+int qx_dsp_expert_union(qx_dsp_context *c,const uint64_t *s,unsigned n,unsigned b,
+                        const qx_expert_route *r,const void *p,float *const *o,unsigned *d) { abort(); }
+int qx_dsp_accumulate_expert(qx_dsp_context *c,unsigned m,const qx_expert_row *r,
+                             const uint8_t *w,const uint32_t t[3]) { abort(); }
+int qx_dsp_record_stream(qx_dsp_context *c,const uint64_t *s,unsigned n,unsigned b,unsigned rows,
+                         qx_record_consumer f,void *o,int *h) { abort(); }
+int HAP_mem_request(HAP_mem_req_payload_t *p) { abort(); }
+int qurt_mem_cache_clean(qurt_addr_t a,qurt_size_t n,qurt_mem_cache_op_t op,qurt_mem_cache_type_t t) {
+    assert(a && n && op==QURT_MEM_CACHE_FLUSH && t==QURT_MEM_DCACHE);
+    return 0;
+}
+int qx_dsp_qsa_prefill(qx_dsp_context *c,const uint16_t *kv,const qx_qsa_row *r,unsigned n) { abort(); }
+int qx_dsp_tiled_prefill(qx_dsp_context *c,unsigned type,unsigned m,unsigned n,unsigned k,const uint16_t *a,const uint8_t *w,float *o) { abort(); }
+int qx_dsp_tiled_rows(qx_dsp_context *c,unsigned type,unsigned m,unsigned n,unsigned k,
+                      const float *const *input,const uint8_t *weights,float *const *output,int packed) { abort(); }
 int qx_dsp_gdn_workspace(qx_dsp_context *c,int *enabled) { abort(); }
-void qx_dsp_gdn_matmul(qx_dsp_context *c,unsigned m,unsigned n,unsigned k,const uint16_t *a,const uint16_t *w,uint16_t *o) { abort(); }
-void qx_dsp_gdn_matmul_pair(qx_dsp_context *c,unsigned m,unsigned n,unsigned k,const uint16_t *a,const uint16_t *b,const uint16_t *w,uint16_t *o,uint16_t *p) { abort(); }
-void qx_workers_run(qx_dsp_context *c,qx_worker_job job,void *arg) { abort(); }
+void qx_dsp_gdn_matmul(qx_dsp_context *c,unsigned m,unsigned n,unsigned k,const float *a,const float *w,float *o) { abort(); }
+void qx_dsp_gdn_matmul_pair(qx_dsp_context *c,unsigned m,unsigned n,unsigned k,const float *a,const float *b,const float *w,float *o,float *p) { abort(); }
+static unsigned launches,workers=8;
+void qx_workers_run(qx_dsp_context *c,qx_worker_job job,void *arg) {
+    ++launches;
+    for (unsigned i=workers;i;--i) job(arg,i-1,workers);
+}
 #endif
 int qx_dsp_q5_head_matmul(qx_dsp_context *c,const qx_q5_head_window *w,unsigned m,const uint16_t *a,const void *b,size_t bytes,float *out,size_t count,qx_activation_panel *p,qx_q5_head_pick *pick) { abort(); }
 int qx_dsp_expert(qx_dsp_context *c,uint32_t m,uint32_t h,uint32_t n,const uint16_t *a,const uint16_t *g,const uint16_t *u,const uint16_t *d,float *out) { abort(); }
@@ -117,7 +136,13 @@ static int command(graph *g,unsigned op,qg_request p) {
 
 static int run_plan(qg_reply *reply) {
     qsa_input input={0};
-    int rc=step_plan(NULL,&resident,reply,&input);
+    qx_dsp_context *ctx=NULL;
+#ifdef __hexagon__
+    qx_dsp_context parallel={0};
+    if (resident.count<=QX_DF_VERIFY) ctx=&parallel;
+    launches=0;
+#endif
+    int rc=step_plan(ctx,&resident,reply,&input);
     free(input.input);
     return rc;
 }
@@ -132,6 +157,31 @@ static void same_rows(void) {
     }
     assert(control.bank_clock==resident.bank_clock && control.bank[SLOT].used==resident.bank[SLOT].used);
 }
+
+#ifdef __hexagon__
+static void check_mix(unsigned count,unsigned threads) {
+    init(count,0);
+    for (unsigned i=0;i<count;++i) {
+        for (unsigned d=0;d<QG_X;++d) {
+            reference[i].norm[d]=reference[i].hyper[d];
+            if (d%3) reference[i].up[d]=sample()*5.0f;
+        }
+        memset(reference[i].mixed,0xad,sizeof(reference[i].mixed));
+        memcpy(candidate+i,reference+i,sizeof(*reference));
+        hyper_mix(reference[i].up,reference[i].norm,reference[i].mixed,QG_H);
+    }
+    qx_dsp_context ctx={0};
+    void *state=&resident;
+    qg_request req={0};
+    launches=0;workers=threads;resident.running=0;
+    assert(!qx_dsp_graph_command(&ctx,&state,QG_HC_MIX,&req,sizeof(req),NULL,0));
+    same_rows();
+    assert(launches==1);
+    workers=8;
+    free(reference);free(candidate);
+    printf("PASS mixer rows=%u workers=%u\n",count,threads);
+}
+#endif
 
 static void check(unsigned count,enum bank_case mode,int adjacent) {
     printf("rows=%u bank_case=%u adjacent=%d\n",count,(unsigned)mode,adjacent);
@@ -170,6 +220,9 @@ static void check(unsigned count,enum bank_case mode,int adjacent) {
     } else {
         assert(run_plan(&reply)==(mode==HIT?0:-1));
     }
+#ifdef __hexagon__
+    if (adjacent && mode==HIT && count<=QX_DF_VERIFY) assert(launches);
+#endif
     assert(command(&control,QG_COMPACT_PARAM,norm)==(mode<=MISS?0:-1));
     if (mode>MISS) {
         assert(resident.pc==1 && resident.active);
@@ -247,7 +300,11 @@ int main(int argc,char **argv) {
         return 0;
     }
     assert(argc==1);
-    static const unsigned counts[]={1,2,3,32};
+#ifdef __hexagon__
+    for (unsigned i=1;i<=7;++i) check_mix(i,i%2?8:5);
+    check_mix(24,7);
+#endif
+    static const unsigned counts[]={1,2,3,4,5,6,32};
     for (unsigned i=0;i<sizeof(counts)/sizeof(*counts);++i) check(counts[i],HIT,1);
     check(1,HIT,0);
     check(1,MISS,1);

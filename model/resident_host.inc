@@ -65,7 +65,14 @@ static int resident_plan(qx_model *m,unsigned start,const uint32_t *ids,unsigned
             /* Each layer runs at least eight routed experts and one shared expert. */
             enum { MIN_EXPERTS=40*(QG_TOP+1) };
             unsigned picks=start==QG_REPLAY_START?0:count;
-            if (reply.count!=picks) return -1;
+            if (reply.count!=picks) {
+                /* The proof also guarantees verified_prefix stops before
+                   reading the unscored suffix of the output array. */
+                if (start!=QG_VERIFY_START || !m->df || !reply.count || reply.count>=picks ||
+                    reply.value[reply.count-1]==ids[reply.count]) return -1;
+                picks=reply.count;
+            }
+            if (start==QG_VERIFY_START && m->df) m->df_target_logits=reply.value[QG_VERIFY_LOGITS];
             unsigned experts=ordinary?MIN_EXPERTS:reply.value[picks+2*QG_TIME_COUNT];
             if (experts<MIN_EXPERTS) return -1;
             for (unsigned i=0;i<picks;++i) if (reply.value[i]>=QG_VOCAB) return -1;
@@ -83,7 +90,8 @@ static int resident_plan(qx_model *m,unsigned start,const uint32_t *ids,unsigned
                 *can_commit_prefix=(reply.value[QG_VERIFY_CAPABILITIES]&QG_VERIFY_CAN_COMMIT_PREFIX)!=0;
             return 0;
         }
-        if (!reply.ticket || reply.ticket<=ticket || reply.pc<last_pc || reply.pc>=m->plan_count || reply.count>16 ||
+        if (!reply.ticket || reply.ticket<=ticket || reply.pc<last_pc || reply.pc>=m->plan_count ||
+            (reply.kind!=QG_NEED_PLE_PANEL && reply.count>16) ||
             (reply.kind==QG_YIELD ? reply.count!=0 : reply.count==0)) return -1;
         ticket=reply.ticket;
         last_pc=reply.pc;
@@ -91,13 +99,11 @@ static int resident_plan(qx_model *m,unsigned start,const uint32_t *ids,unsigned
         op=start+1; bytes=0;
         if (reply.kind==QG_YIELD) { ++m->stats.resident_yields; continue; }
         ++m->stats.resident_misses;
-        if (reply.kind==QG_NEED_TOKEN || reply.kind==QG_NEED_PLE) {
-            int embedding=reply.kind==QG_NEED_TOKEN;
-            if (!embedding) {
-                bytes=136*reply.count;
-                TRY(read_ple(m,m->ple_table,reply.value,reply.count,payload(m)));
-                continue;
-            }
+        if (reply.kind==QG_NEED_PLE_PANEL) {
+            if (m->plan[reply.pc].op!=QG_PLE_ROWS) return -1;
+            TRY(read_resident_ple(m,&reply,ids,count,payload(m)));
+            bytes=PLE_BYTES*reply.count;
+        } else if (reply.kind==QG_NEED_TOKEN) {
             uint32_t token=ids[0];
             if (!ordinary || reply.count!=1 || reply.value[0]!=token) return -1;
             bytes=QG_EMBED_BYTES;
@@ -107,7 +113,8 @@ static int resident_plan(qx_model *m,unsigned start,const uint32_t *ids,unsigned
             double start=now();
             settle_ahead(m,&reply);
             TRY(refill_layer(m,&reply,ordinary,publish,NULL,NULL,&bytes));
-            queue_ahead(m,&reply);
+            /* A direct reference refill already queued its exact suffix. */
+            if (!bytes || !exact_suffix(&reply)) queue_ahead(m,&reply);
             m->stats.routed_refill_us+=(uint64_t)((now()-start)*1e6);
         } else if (reply.kind==QG_NEED_BANK) {
             unsigned key=reply.value[0];

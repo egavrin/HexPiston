@@ -3,6 +3,7 @@
 #include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
+#include "activation.h"
 
 /* Prepared activation rows of the integer kernels, keyed by format, shape and the full FP16 input.
    Consecutive matrices with one input (the head windows, Q/K/V, the gate and up of each expert)
@@ -17,6 +18,7 @@ typedef struct {
 } qx_row_entry;
 typedef struct {
     qx_row_entry entry[QX_ROW_CACHE_ENTRIES];
+    struct expert_activations *expert;
     uint64_t clock, hits, misses;
 } qx_row_cache;
 
@@ -48,6 +50,8 @@ static inline void qx_row_entry_clear(qx_row_entry *e) {
 
 static inline void qx_row_cache_free(qx_row_cache *cache) {
     for (unsigned i = 0; i < QX_ROW_CACHE_ENTRIES; ++i) qx_row_entry_clear(cache->entry + i);
+    free(cache->expert);
+    cache->expert = NULL;
     cache->clock = cache->hits = cache->misses = 0;
 }
 
@@ -80,7 +84,7 @@ static inline void *qx_rows_acquire(qx_row_cache *cache, unsigned format, unsign
             return NULL;
         }
     }
-    memcpy(victim->input, input, input_bytes);
+    qx_copy_bytes(victim->input, input, input_bytes);
     victim->format = format; victim->m = m; victim->k = k; victim->ready = 0;
     victim->used = ++cache->clock;
     return victim->rows;

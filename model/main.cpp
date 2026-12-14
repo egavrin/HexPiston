@@ -57,6 +57,7 @@ struct Phase {
 };
 struct Session {
     qx_pack *pack=nullptr;
+    qx_df_pack *draft=nullptr;
     qx_weights *trunk=nullptr;
     qx_hmx *hmx=nullptr;
     qx_model *model=nullptr;
@@ -188,14 +189,15 @@ struct Session {
                          " routed_requests=%" PRIu64 " loaded_experts=%" PRIu64 " routed_groups=%" PRIu64
                          " ready_experts=%" PRIu64 " reader_wall_us=%" PRIu64 " ready_rpc_us=%" PRIu64
                          " reader_ready_overlap_us=%" PRIu64 " session_peak_batch_bytes=%" PRIu64 " staged_bytes=%" PRIu64
-                         " routed_rpc_weight_bytes=%" PRIu64 " map_fallbacks=%" PRIu64 "\n",
+                         " routed_rpc_weight_bytes=%" PRIu64 " map_fallbacks=%" PRIu64
+                         " routed_source_bytes=%" PRIu64 "\n",
                          step,a.resident_head_us-b.resident_head_us,a.resident_dense_us-b.resident_dense_us,
                          a.resident_moe_us-b.resident_moe_us,a.resident_gdn_us-b.resident_gdn_us,a.resident_qsa_us-b.resident_qsa_us,
                          a.routed_batches-b.routed_batches,a.routed_reads-b.routed_reads,a.routed_groups-b.routed_groups,
                          a.routed_ready_experts-b.routed_ready_experts,a.routed_read_wall_us-b.routed_read_wall_us,
                          a.routed_ready_rpc_us-b.routed_ready_rpc_us,a.routed_overlap_us-b.routed_overlap_us,a.routed_peak_batch,
                          a.routed_staged_bytes-b.routed_staged_bytes,a.routed_rpc_bytes-b.routed_rpc_bytes,
-                         a.routed_map_fallbacks-b.routed_map_fallbacks);
+                         a.routed_map_fallbacks-b.routed_map_fallbacks,a.routed_source_bytes-b.routed_source_bytes);
             std::fprintf(stderr,"prefetch_profile step=%u reads=%" PRIu64 " used=%" PRIu64 " wasted=%" PRIu64
                          " joined=%" PRIu64 " dropped=%" PRIu64 " join_us=%" PRIu64 " refill_us=%" PRIu64 "\n",
                          step,a.prefetch_reads-b.prefetch_reads,a.prefetch_used-b.prefetch_used,
@@ -264,6 +266,7 @@ struct Session {
         model=nullptr;
         closed=true;
         int hrc=close_session(&hmx);
+        qx_df_close(draft);draft=nullptr;
         qx_pack_close(pack);
         pack=nullptr;trunk=nullptr;
         return rc ? rc : hrc;
@@ -329,7 +332,7 @@ void write_prefill_capture(qx_model *model,const char *path,unsigned layer) {
 void generate(char **args,bool fixed_count) {
     auto start=Clock::now();
     /* PACK TIKTOKEN_MODEL CONTEXT PANEL COUNT TEXT */
-    constexpr unsigned context=QG_CONTEXT,panel=QG_CHUNK,draft_width=QX_OPPO_MTP_WIDTH;
+    constexpr unsigned context=QG_CONTEXT,panel=QG_CHUNK;
     if (integer(args[2],1,QG_CONTEXT)!=context || integer(args[3],1,QG_SLAB_MAX)!=panel)
         throw std::runtime_error("production requires context 4096 and panel 32");
     unsigned cap=integer(args[4],1,context);
@@ -369,17 +372,24 @@ void generate(char **args,bool fixed_count) {
         if (const char *layer=std::getenv("QX_PREFILL_CAPTURE_LAYER")) capture_layer=integer(layer,0,39);
     } else capture_path=nullptr;
 #endif
-    std::fprintf(stderr,"mode=%s pack=v%u pack_variant=%s mtp_width=%u\n",fixed_count ? "fixed-count-benchmark" : "generate",
-                 (unsigned)QX_PACK_VERSION,s.pack?qx_pack_variant(s.pack):"none",draft_width);
+    std::fprintf(stderr,"mode=%s pack=v%u pack_variant=%s mtp_width=0\n",fixed_count ? "fixed-count-benchmark" : "generate",
+                 (unsigned)QX_PACK_VERSION,s.pack?qx_pack_variant(s.pack):"none");
     std::fprintf(stderr,"prompt_ids=");
     for (size_t j=0; j<ids.size(); ++j) std::fprintf(stderr,"%s%u",j ? "," : "",ids[j]);
     std::fputc('\n',stderr);
     if (transport_error) std::rethrow_exception(transport_error);
     auto graph_start=Clock::now();
     s.open_graph(context,0,39);
+    if (const char *path=std::getenv("QX_DFLASH_PACK"); path && *path) {
+        char error[256]={};
+        if (qx_df_open(path,&s.draft,error,sizeof(error))) throw std::runtime_error(error);
+        check(qx_model_dflash_enable(s.model,s.draft),"install DFlash2 weights");
+        const char *format=qx_df_layer_bytes(s.draft)==QX_DF_Q4_LAYER_BYTES?"q4k":"q8";
+        std::fprintf(stderr,"draft=dflash2_%s max_verify_rows=%u\n",format,(unsigned)QX_DF_VERIFY);
+    }
     std::fprintf(stderr,"model_open_s=%.6f startup_s=%.6f\n",transport_s+seconds(graph_start),seconds(start));
-    check(qx_model_mtp_enable(s.model),"enable MTP");
-    uint32_t verified[5]; unsigned verified_count=0, verified_at=0;
+    /* The shipping MTP policy always selects one target row. Do not upload
+       block 40 or retain a full FP32 anchor per position for unused drafts. */
     uint32_t next=0;
 #ifdef QX_PREFILL_PROFILE
     const char *replay=std::getenv("QX_PREFILL_READAHEAD_REPLAY");
@@ -397,34 +407,38 @@ void generate(char **args,bool fixed_count) {
     qx_model_set_prefill_profile(s.model,&s.prefill_profile);
 #endif
     auto prefill=s.begin_phase(true);
-    bool use_slabs=ids.size()>QG_CHUNK;
-    unsigned slab=use_slabs?QG_SLAB_MAX:panel;
-    for (size_t i=0;i<ids.size();i+=slab) {
-        size_t count=std::min<size_t>(slab,ids.size()-i);
+    for (size_t i=0;i<ids.size();i+=QG_SLAB_MAX) {
+        size_t count=std::min<size_t>(QG_SLAB_MAX,ids.size()-i);
         bool final_chunk=i+count==ids.size();
-        if (use_slabs)
-            check(qx_model_prefill_slab(s.model,ids.data()+i,count,panel,nullptr,final_chunk?&next:nullptr),"prefill slab");
-        else check(qx_model_predict(s.model,ids.data()+i,count,nullptr,&next),"prefill");
+        check(qx_model_prefill_slab(s.model,ids.data()+i,count,panel,nullptr,final_chunk?&next:nullptr),"prefill slab");
     }
     s.phase("prefill",0,prefill);
 #ifdef QX_PREFILL_PROFILE
     qx_model_set_prefill_profile(s.model,nullptr);
     if (capture_path) write_prefill_capture(s.model,capture_path,capture_layer);
 #endif
-    for (unsigned j=0; j<cap; ++j) {
-        std::fprintf(stderr,"generated[%u]=%u elapsed_s=%.6f\n",j,next,seconds(start));
-        if (qx_tokenizer_is_eos(next)) {
-            if (!fixed_count) break;
-        } else emit_token(tok.get(),next);
-        if (j+1<cap) {
-            if (verified_at==verified_count) {
-                auto decode=s.begin_phase();
-                check(qx_model_mtp_step(s.model,next,draft_width,cap-j-1,!fixed_count,verified,&verified_count),"verified MTP");
-                verified_at=0;
-                s.phase("verified_decode",j+1,decode);
-            }
-            next=verified[verified_at++];
+    uint32_t predictions[QX_DF_VERIFY]={next};
+    unsigned emitted=1,total=0;
+    for (;;) {
+        bool stop=false;
+        for (unsigned j=0;j<emitted;++j) {
+            next=predictions[j];
+            std::fprintf(stderr,"generated[%u]=%u elapsed_s=%.6f\n",total++,next,seconds(start));
+            if (qx_tokenizer_is_eos(next)) {
+                if (!fixed_count) { stop=true;break; }
+            } else emit_token(tok.get(),next);
         }
+        if (stop || total==cap) break;
+        auto decode=s.begin_phase();
+        if (s.draft) {
+            check(qx_model_dflash_step(s.model,next,cap-total,!fixed_count,predictions,&emitted),"DFlash2 verification");
+            if (!emitted || emitted>QX_DF_VERIFY || emitted>cap-total)
+                throw std::runtime_error("invalid verified token count");
+        } else {
+            check(qx_model_predict(s.model,&next,1,nullptr,predictions),"target decode");
+            emitted=1;
+        }
+        s.phase("verified_decode",total,decode);
     }
     s.report(); check(s.close(),"close");
 }

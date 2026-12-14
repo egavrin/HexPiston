@@ -6,6 +6,7 @@
 #include <HAP_perf.h>
 #include "qx_hmx.h"
 #include "row_cache.h"
+#include "int_row.h"
 #ifdef QX_PREFILL_PROFILE
 #include "prefill_profile.h"
 #include <HAP_perf.h>
@@ -30,10 +31,22 @@ static inline uint64_t qx_profile_details(const uint64_t *profile) {
 #define QX_PROFILE_COMPUTE_BEGIN(ctx, enabled, name) ((void)(ctx))
 #define QX_PROFILE_COMPUTE_END(ctx, name, elapsed) ((void)(ctx))
 #endif
+enum { QX_HMX_TILE_BYTES=32*32*2 };
+/* Hexagon v81 HMX manual §4.2.1. The deep instruction accepts 1..32
+   adjacent activation tiles. The weight range must end at the same depth. */
+static inline void hmx_mac_span(const void *act,const void *weight,unsigned count) {
+    unsigned activation_control=((count-1)<<11)|(14u<<7)|(31u<<2);
+    unsigned weight_range=count*QX_HMX_TILE_BYTES-1;
+    __asm__ volatile("{ activation.hf = mxmem(%0,%2):deep\n\t"
+                     "  weight.hf = mxmem(%1,%3) }"
+                     : : "r"((uintptr_t)act),"r"((uintptr_t)weight),
+                         "r"(activation_control),"r"(weight_range) : "memory");
+}
+
 enum { QX_EXPERT_AUTO, QX_EXPERT_REFERENCE, QX_EXPERT_FORCE };
 struct qx_dsp_context {
     compute_res_attr_t res;
-    unsigned resource, vtcm_bytes;
+    unsigned resource, vtcm_bytes, vtcm_page;
 #ifdef QX_PREFILL_PROFILE
     uint64_t *profile;
 #endif
@@ -49,7 +62,11 @@ struct qx_dsp_context {
     qx_row_cache *row_cache;
     /* Null or QX_Q5_HEAD_WINDOW session floats, 128-byte aligned, for the logits of one head window. */
     float *head_logits;
-    int stream_expert;
+    int stream_expert,staged_expert;
+    /* Borrowed only for the current routed Q2_K gate/up call. */
+    const void *expert_gate_rows;
+    /* Reserved above both DMA slots until the ordered prefill stream drains. */
+    void *expert_silu;
     /* Nonzero during qx_dsp_extended_expert: the 40-bit DSP address of QX_EXTENDED_BASE. */
     uint64_t extended;
     size_t expert_heap_peak;
@@ -59,7 +76,7 @@ struct qx_dsp_context {
     void *heap_owner;
     int (*release_optional_heap)(void *);
     /* A command sets this to keep the VTCM and HMX resource for the next command of the session. */
-    int keep_workspace;
+    int keep_workspace, verifying;
 };
 static inline int qx_dsp_release_optional_heap(qx_dsp_context *ctx) {
     return ctx->release_optional_heap && ctx->release_optional_heap(ctx->heap_owner);
@@ -80,6 +97,26 @@ static inline void qx_dsp_count_total(qx_dsp_context *ctx,unsigned kind,uint64_t
 #ifdef __cplusplus
 extern "C" {
 #endif
+/* Run ordered consumers on two alternating packed records. An unsupported
+   grant leaves handled clear and the caller can stream individual panels. */
+typedef int (*qx_record_consumer)(void *owner,unsigned index,const uint8_t *data);
+int qx_dsp_record_stream(qx_dsp_context *ctx,const uint64_t *sources,unsigned n,unsigned bytes,unsigned prefill_rows,
+                         qx_record_consumer consume,void *owner,int *handled);
+enum { QX_EXPERT_INPUTS=QX_INT_VERIFY_ROWS };
+/* Verification and replay must use the arithmetic of a single decode,
+   including a partial final group. Prefill keeps its existing cutover. */
+static inline unsigned qx_int_limit(const qx_dsp_context *ctx) {
+    return ctx && ctx->verifying ? QX_EXPERT_INPUTS : QX_INT_MAX_ROWS;
+}
+/* Strictly increasing token indices and their matching router weights.
+   A successful call can consume a prefix. Resume at the first unused ID. */
+typedef struct {
+    unsigned count;
+    uint8_t pick[QX_EXPERT_INPUTS];
+    float scale[QX_EXPERT_INPUTS];
+} qx_expert_route;
+int qx_dsp_expert_union(qx_dsp_context *ctx,const uint64_t *sources,unsigned n,unsigned bytes,
+                        const qx_expert_route *routes,const void *prepared,float *const *output,unsigned *done);
 /* Each decoder requires 32 lanes and a 128-byte aligned VTCM destination. */
 void qx_dsp_q8_narrow_tile(const uint8_t *block,uint16_t *out);
 void qx_dsp_dense_iq4_block(const uint8_t *block,uint16_t *out);

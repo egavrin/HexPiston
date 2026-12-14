@@ -1,6 +1,6 @@
 /* qx_int_quantize (HVX) against qx_int_quantize_scalar, bit for bit, on random, edge and non-finite rows.
    qx_rows_same against memcmp with one changed byte at each position.
-   Also prints the simulator packets of both for k=512 and k=2048. */
+   Also prints the simulator packets of both for k=512, k=2048 and the draft FFN width. */
 #include <assert.h>
 #include <stdio.h>
 #include <string.h>
@@ -45,8 +45,58 @@ static uint16_t finite_bits(void) {
     }
 }
 
+/* Every denominator the v81 common scale can encounter, including
+   half subnormals and all eight units. Use scalar division as oracle. */
+static void check_inverses(void) {
+    unsigned checked=0;
+    for (unsigned u=1;u<=8;++u) for (unsigned base=0;base<0x7c00;base+=32) {
+        float d[32],ref[32],out[32];
+        for (unsigned i=0;i<32;++i) {
+            uint16_t bits=base+i;
+            __fp16 h;
+            memcpy(&h,&bits,2);
+            d[i]=(float)h*(float)u;
+            ref[i]=bits?1016.0f/d[i]:0.0f;
+        }
+        HVX_Vector v=qx_int_inverse_hvx(qx_int_load(d));
+        memcpy(out,&v,sizeof(out));
+        if (memcmp(ref,out,sizeof(out))) {
+            if (!failures) printf("FAIL inverse base=0x%04x unit=%u\n",base,u);
+            ++failures;
+        }
+        checked+=32;
+    }
+    printf("inverse denominators=%u failures=%u\n",checked,failures);
+}
+static void check_units(void) {
+    /* The last group sets the peak. Seven preceding groups sit exactly
+       on, one half step below or one half step above an eighth of it. */
+    for (unsigned e=0;e<=30;++e) for (int shift=-1;shift<=1;++shift) {
+        for (unsigned b=0;b<4;++b) {
+            uint16_t peak=(e<<10)+(e==0?8:8*33*b);
+            __fp16 h;
+            memcpy(&h,&peak,2);
+            for (unsigned g=0;g<8;++g) {
+                __fp16 x=(__fp16)((float)h*((g+1)*0.125f));
+                uint16_t v;
+                memcpy(&v,&x,2);
+                if (g!=7) v=(uint16_t)(v+shift);
+                for (unsigned i=0;i<32;++i) input[256*b+32*g+i]=(i&1)?v:(v|0x8000u);
+            }
+        }
+        check(input,1024,"eighth boundary");
+    }
+    for (unsigned groups=1;groups<=32;++groups) {
+        for (unsigned i=0;i<32*groups;++i) input[1+i]=(i*73+groups*17)%0x7c00;
+        input[1+32*groups]=0x7c00;
+        check(input+1,32*groups,"unaligned tail");
+    }
+}
+
 int main(void) {
-    static const unsigned ks[] = {32, 64, 96, 512, 992, 1024, 1056, 2048, 3072, 4096, 8192};
+    check_inverses();
+    check_units();
+    static const unsigned ks[] = {32, 64, 96, 512, 992, 1024, 1056, 2048, 3072, 4096, 8192, 6144};
     unsigned rows = 0;
     for (unsigned t = 0; t < sizeof(ks)/sizeof(ks[0]); ++t) {
         unsigned k = ks[t];
@@ -91,8 +141,14 @@ int main(void) {
             check(input, 4096, "non-finite");
         }
     }
-    for (unsigned t = 0; t < 2; ++t) {
-        unsigned k = t ? 2048 : 512;
+    // Collapse, saturation and a zero block in the draft down projection.
+    for (unsigned i=0; i<6144; ++i)
+        input[i]=i<256 ? 0 : i<512 ? 0x8000 : (i&1) ? 1 : 0x7bff;
+    check(input, 6144, "draft");
+    input[6143]=0x7c00;
+    check(input, 6144, "draft non-finite");
+    for (unsigned t = 0; t < 3; ++t) {
+        unsigned k = t==0 ? 512 : t==1 ? 2048 : 6144;
         for (unsigned i = 0; i < k; ++i) input[i] = (finite_bits() & 0x83ff) | 0x3400;
         uint64_t s0 = packets();
         qx_int_quantize_scalar(input, k, &expected);

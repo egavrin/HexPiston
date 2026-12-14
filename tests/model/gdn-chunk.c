@@ -4,6 +4,7 @@
 #include <stdio.h>
 #include <string.h>
 #include "qx_dsp.h"
+#include "compact_workers.h"
 
 struct qx_dsp_context {
     unsigned vtcm_bytes;
@@ -30,7 +31,9 @@ static void gdn_hmx_store(qx_dsp_context *ctx,unsigned out_tile,unsigned bias_ti
     if (!retain) gdn_hmx_clear();
 }
 
+#define QG_ROW_WORKERS 1
 #define QG_GDN_CHUNK 1
+#define QG_QSA_BATCH 1
 #define main slab_graph_fixture_main
 #include "slab-graph.c"
 #undef main
@@ -174,9 +177,11 @@ static void check_schedule(unsigned rows,unsigned vtcm,unsigned expect_hmx,unsig
     qg_slab_reply reply={.layer=LAYER};
     assert(slab_wait(g,QG_YIELD,0,&reply)==0);
     unsigned cursor=0,pc=0,waits=0,misses=0,suffix_misses=0,ple_reads=0,prior_ticket=0,prior_ple_ticket=0;
-    float expected_hyper[129];
+    float expected_hyper[513];
+    assert(rows<=513);
+    const unsigned first_span=rows>=512?512:rows/64*64;
     while (slab->stage!=SLAB_GROUPED) {
-        assert(++waits<100 && reply.layer==LAYER);
+        assert(++waits<200 && reply.layer==LAYER);
         assert(reply.cursor>cursor || (reply.cursor==cursor && reply.step.pc>=pc));
         cursor=reply.cursor; pc=reply.step.pc;
         unsigned ple_bytes=0;
@@ -190,9 +195,12 @@ static void check_schedule(unsigned rows,unsigned vtcm,unsigned expect_hmx,unsig
                 assert(++suffix_misses==1 && pc==NORM_PC && reply.step.value[0]==NORM_KEY);
                 assert(g->pos==BASE && !slab->panels);
                 if (rows>=GDN_TOKENS) {
-                    assert(slab->pair==SLAB_PAIR_SUFFIX && g->indexed[LAYER]==BASE+GDN_TOKENS);
+                    assert(slab->phase==SLAB_SUFFIX && g->indexed[LAYER]==BASE+first_span);
+                    assert(slab->group_panels==first_span/QG_CHUNK);
+                    for (unsigned i=1;i<slab->group_panels;++i)
+                        assert(slab->extra_rows[(i-1)*QG_CHUNK].hyper[0]==expected_hyper[i*QG_CHUNK]);
                     assert(g->rows[0].hyper[0]==expected_hyper[0]);
-                    assert(slab->pair_rows[0].hyper[0]==expected_hyper[QG_CHUNK]);
+                    assert(slab->extra_rows[0].hyper[0]==expected_hyper[QG_CHUNK]);
                 }
                 g->bank[3]=(compact_bank){.spec={.key=NORM_KEY,.kind=QG_BANK_PARAM,.type={QG_HC_NORM}},
                                           .data=calloc(QG_X,sizeof(float)),
@@ -201,7 +209,8 @@ static void check_schedule(unsigned rows,unsigned vtcm,unsigned expect_hmx,unsig
         } else if (reply.step.kind==QG_NEED_PLE) {
             assert(pc==0 && reply.step.count==g->count*16);
             unsigned offset=QG_CHUNK*ple_reads++;
-            unsigned expected_cursor=slab->pair==SLAB_PAIR_PREFIX?(offset/GDN_TOKENS)*GDN_TOKENS:offset;
+            unsigned first=offset/512*512,full=(rows-first)/64*64;
+            unsigned expected_cursor=offset-first<full?first:offset;
             assert(cursor==expected_cursor);
             ple_bytes=reply.step.count*136;
             reference->pos=BASE+offset; reference->count=g->count;
@@ -215,7 +224,7 @@ static void check_schedule(unsigned rows,unsigned vtcm,unsigned expect_hmx,unsig
                 expected_hyper[offset+j]=reference->rows[j].hyper[0];
                 advance_previous(reference->previous,reference->rows[j].token);
             }
-            token_row *active=cursor==offset?g->rows:slab->pair_rows;
+            token_row *active=cursor==offset?g->rows:slab->extra_rows+offset-cursor-QG_CHUNK;
             assert(active && active[0].token==20+offset);
             seed_ple(active,g->count);
             if (prior_ticket) {
@@ -240,22 +249,23 @@ static void check_schedule(unsigned rows,unsigned vtcm,unsigned expect_hmx,unsig
                     slab_rows(g)[j].result[0]=1;
                     expected_hyper[cursor+j]+=1;
                 }
-                if (g->indexed[LAYER]==BASE+cursor+GDN_TOKENS) {
-                    assert(slab->pair==SLAB_PAIR_SUFFIX);
-                    for (unsigned j=0;j<QG_CHUNK;++j) {
-                        slab->pair_rows[j].result[0]=2;
-                        expected_hyper[cursor+QG_CHUNK+j]+=2;
+                if (slab->phase==SLAB_SUFFIX) {
+                    assert(g->indexed[LAYER]==BASE+cursor+slab->group_panels*QG_CHUNK);
+                    for (unsigned i=1;i<slab->group_panels;++i) for (unsigned j=0;j<QG_CHUNK;++j) {
+                        slab->extra_rows[(i-1)*QG_CHUNK+j].result[0]=1+i;
+                        expected_hyper[cursor+i*QG_CHUNK+j]+=1+i;
                     }
                 }
             }
         }
-        if (slab->pair==SLAB_PAIR_PREFIX) {
+        if (slab->phase==SLAB_PREFIX) {
             assert(g->indexed[LAYER]==BASE+cursor && g->pos==BASE+cursor && g->count==QG_CHUNK);
-            assert(g->rows[0].token==20+cursor && slab->pair_rows[0].token==20+cursor+QG_CHUNK);
+            assert(g->rows[0].token==20+cursor && slab->extra_rows[0].token==20+cursor+QG_CHUNK);
         }
-        if (slab->pair==SLAB_PAIR_SECOND) {
+        if (slab->phase==SLAB_ROUTING && slab->panel) {
             assert(pc==ROUTER_PC+(slab->stage==SLAB_ROUTED));
-            assert(g->indexed[LAYER]==BASE+cursor+QG_CHUNK && g->previous[0]==19+cursor);
+            assert(g->indexed[LAYER]==BASE+cursor+(slab->group_panels-slab->panel)*QG_CHUNK);
+            assert(g->previous[0]==19+cursor);
         }
         prior_ticket=reply.step.ticket;
         packet.request.id=reply.step.ticket;
@@ -266,12 +276,12 @@ static void check_schedule(unsigned rows,unsigned vtcm,unsigned expect_hmx,unsig
         int rc=qx_dsp_graph_command(&ctx,&state,QG_SLAB_RESUME,&packet,bytes,&reply,sizeof(reply));
         if (fail_suffix && pc==NORM_PC && packet.request.src==QG_NEED_BANK) {
             assert(rc==-1 && g->poisoned && !slab->panels && g->pos==BASE && g->pc==NORM_PC);
-            assert(g->indexed[LAYER]==BASE+GDN_TOKENS && slab->cursor==0);
+            assert(g->indexed[LAYER]==BASE+first_span && slab->cursor==0);
             assert(qx_dsp_graph_command(&ctx,&state,QG_SLAB_RESUME,&packet,bytes,&reply,sizeof(reply))==-1);
             break;
         }
         if (fail_panel && fail_panel==ple_reads) {
-            token_row *active=fail_panel==1?g->rows:slab->pair_rows;
+            token_row *active=fail_panel==1?g->rows:slab->extra_rows+(fail_panel-2)*QG_CHUNK;
             assert(rc==-7 && g->poisoned && !g->delta[LAYER] && !g->ple_history && !ctx.tiles);
             assert(g->indexed[LAYER]==BASE && g->pos==BASE && active[0].mixed[0]==0 && active[0].mixed[128]==2);
             assert(qx_dsp_graph_command(&ctx,&state,QG_SLAB_RESUME,&packet,bytes,&reply,sizeof(reply))==-1);
@@ -280,7 +290,9 @@ static void check_schedule(unsigned rows,unsigned vtcm,unsigned expect_hmx,unsig
         assert(rc==0);
     }
     if (!fail_panel && !fail_suffix) {
-        assert(slab->gdn_hmx_chunks==expect_hmx && ctx.tiles==15360ull*expect_hmx);
+        /* Two Gram products per shared Q/K pair save 16 * (2 * 4 * 13)
+           tiles per chunk. Each value head keeps its separate state. */
+        assert(slab->gdn_hmx_chunks==expect_hmx && ctx.tiles==13696ull*expect_hmx);
         assert(g->indexed[LAYER]==BASE+rows && slab->panels==(rows+QG_CHUNK-1)/QG_CHUNK && ple_reads==slab->panels);
         assert(memcmp(reference->ple_history,g->ple_history,9*sizeof(*g->ple_history))==0);
         for (unsigned j=0;j<rows;++j) {
@@ -295,6 +307,100 @@ static void check_schedule(unsigned rows,unsigned vtcm,unsigned expect_hmx,unsig
 }
 
 enum { QSA_LAYER=3, QSA_KEY=256, QSA_ROUTER_KEY=512, QSA_PC=1, QSA_SUFFIX_PC, QSA_ROUTER_PC };
+
+/* Force out-of-order query preparation and exercise the last scratch slot. */
+static unsigned parallel_panels,row_jobs;
+void qx_workers_run(qx_dsp_context *ctx,qx_worker_job job,void *arg) {
+    assert(ctx);
+    if (job==qsa_prepare_queries) ++parallel_panels;
+    else ++row_jobs;
+    for (unsigned i=QX_WORKER_MAX;i;--i) job(arg,i-1,QX_WORKER_MAX);
+}
+/* Projection sizes, retry when a smaller grant is available, and no
+   partial scatter after a failing second batch. The fake backend checks
+   the first and last packed element of every row. */
+static void check_grouped_projection(void) {
+    graph *g=calloc(1,sizeof(*g));
+    assert(g && !prepare_rows(g,QG_CHUNK));
+    g->limit=QG_CONTEXT;g->last=39;
+    uint64_t bytes=0;
+    assert(!slab_open(g,&(qg_request){.rows=512},&bytes));
+    prefill_slab *s=g->slab;
+    assert(s->extra_rows && s->group_capacity==16);
+    g->running=QG_SLAB_START; g->count=QG_CHUNK;
+    qg_request q={.src=MIXED,.dst=QKV,.rows=64,.cols=QG_H,.start=32};
+    const uint8_t raw=1;
+    unsigned type=QX_TYPE_Q3_K_TILED;
+    for (unsigned panels=2;panels<=16;panels+=2) for (unsigned mode=0;mode<5;++mode) {
+        s->phase=mode%2?SLAB_PREFIX:SLAB_SUFFIX;
+        s->group_panels=panels; s->group_done=0;
+        for (unsigned p=0;p<panels;++p) {
+            token_row *a=p?s->extra_rows+(p-1)*QG_CHUNK:g->rows;
+            memset(a,0,QG_CHUNK*sizeof(*a));
+            for (unsigned j=0;j<QG_CHUNK;++j) {
+                a[j].mixed[0]=1+j+QG_CHUNK*p;
+                a[j].mixed[QG_H-1]=2+j+QG_CHUNK*p;
+                for (unsigned i=31;i<=96;++i) a[j].qkv[i]=-17;
+            }
+        }
+        group_next=group_calls=0;
+        group_limit=(unsigned[]){256,128,64,0,64}[mode];
+        group_failure=mode==4 && panels>2 ? 2:0;
+        int rc=matrix(NULL,g,&q,&raw,(size_t)q.rows*qx_dsp_row_bytes(type,QG_H),type,NULL,0,NULL);
+        assert(rc==(!group_limit?-7:group_failure?-13:0));
+        assert(s->group_done==!rc);
+        if (!rc) {
+            assert(group_next==QG_CHUNK*panels);
+            if (group_limit==256) assert(group_calls==(panels+7)/8);
+            if (group_limit==64) assert(group_calls==panels/2);
+        }
+        for (unsigned p=0;p<panels;++p) {
+            token_row *a=p?s->extra_rows+(p-1)*QG_CHUNK:g->rows;
+            for (unsigned j=0;j<QG_CHUNK;++j) {
+                assert(a[j].qkv[31]==-17 && a[j].qkv[96]==-17);
+                for (unsigned i=0;i<64;++i)
+                    assert(a[j].qkv[32+i]==(rc?-17.f:(float)(1000*(j+QG_CHUNK*p)+i)));
+            }
+        }
+    }
+    group_limit=group_failure=0;
+    assert(!qx_dsp_graph_close(g));
+    puts("PASS dense groups of 2 to 16 panels, reduced grant, zero grant and second batch failure");
+}
+
+static void check_index_projection(void) {
+    /* The fixture projection returns -7 on use. The first indexed query
+       needs 513 complete groups. No later row may consume an omitted key. */
+    graph *g=calloc(1,sizeof(*g));
+    assert(g);
+    g->limit=QG_CONTEXT; g->count=1; g->pos=2050;
+    assert(prepare_rows(g,QG_CHUNK)==0);
+    memset(g->rows,0,QG_CHUNK*sizeof(*g->rows));
+    qg_request q={.src=MIXED,.dst=INDEX_Q,.rows=512,.cols=QG_H};
+    uint8_t raw=0;
+    size_t bytes=q.rows*qx_dsp_row_bytes(8,QG_H);
+    g->running=QG_DECODE_START;
+    assert(matrix(NULL,g,&q,&raw,bytes,8,NULL,0,NULL)==0);
+    assert(matrix(NULL,g,&q,&raw,bytes-1,8,NULL,0,NULL)==-1);
+    q.dst=KEY;
+    assert(matrix(NULL,g,&q,&raw,bytes,8,NULL,0,NULL)==-7);
+    q.dst=INDEX_Q;
+    ++g->pos;
+    assert(matrix(NULL,g,&q,&raw,bytes,8,NULL,0,NULL)==-7);
+    g->slab=calloc(1,sizeof(*g->slab)); assert(g->slab);
+    g->running=QG_SLAB_START; g->count=QG_CHUNK; g->pos=1987;
+    g->slab->phase=SLAB_PREFIX;
+    for (unsigned panels=2;panels<=16;panels+=2) {
+        g->slab->group_panels=panels;
+        g->slab->base=g->pos=2051-panels*QG_CHUNK;
+        assert(matrix(NULL,g,&q,&raw,bytes,8,NULL,0,NULL)==0);
+        ++g->slab->base; ++g->pos;
+        assert(matrix(NULL,g,&q,&raw,bytes,8,NULL,0,NULL)==-7);
+    }
+    g->running=0;
+    assert(qx_dsp_graph_close(g)==0);
+    puts("PASS INDEX_Q skipped only before group 513, including groups of 2 to 16 panels");
+}
 
 static void seed_qsa_rows(token_row *rows,unsigned count) {
     for (unsigned j=0;j<count;++j) {
@@ -314,6 +420,39 @@ static void seed_qsa_rows(token_row *rows,unsigned count) {
         r->ik[0]=value;
         r->ik[1]=0.5f;
     }
+}
+
+/* The batch prepared all rows, but HMX declined (possibly after writing
+   its first KV head). Recompute from prepared queries, without appending KV
+   twice, normalizing twice or losing the mask at the 512-group boundary. */
+static unsigned declined,wide_calls,accepted_panels;
+static int accept_wide,small_scratch;
+int qx_dsp_qsa_prefill(qx_dsp_context *ctx,const uint16_t *kv,const qx_qsa_row *row,unsigned count) {
+    assert(ctx && kv && count>=4 && count<=512);
+    assert(count<=QG_CHUNK || !(count%64));
+    if (count>QG_CHUNK) ++wide_calls;
+    for (unsigned j=0;j<count;++j) {
+        assert(row[j].pos==row[0].pos+j);
+        unsigned n=0,full=(row[j].pos+1)/4;
+        for (unsigned i=0;i<full;++i) n+=row[j].keep[i];
+        assert(n==(full>512?512:full));
+        memset(row[j].out,0xff,4096*sizeof(float));
+    }
+    if (count>QG_CHUNK && accept_wide) {
+        float *scores=malloc(16*QG_CONTEXT*sizeof(float)); assert(scores);
+        attention_cache c={.kv=(uint16_t *)kv};
+        for (unsigned j=0;j<count;++j) {
+            token_row *r=(token_row *)((char *)row[j].q - offsetof(token_row,qkv));
+            assert(row[j].out==r->core);
+            qsa_query query={.row=r,.pos=row[j].pos,.keep=(uint8_t *)row[j].keep,.scores=scores};
+            qsa_reduce(NULL,&c,&query,1,NULL);
+        }
+        free(scores);
+        accepted_panels+=count/QG_CHUNK;
+        return 1;
+    }
+    if (count<=QG_CHUNK) ++declined;
+    return 0;
 }
 
 static graph *qsa_schedule(unsigned base,unsigned rows,int single,float *core) {
@@ -345,9 +484,10 @@ static graph *qsa_schedule(unsigned base,unsigned rows,int single,float *core) {
     uint64_t allocated;
     assert(slab_open(g,&(qg_request){.rows=rows,.start=base},&allocated)==0);
     prefill_slab *s=g->slab;
+    if (small_scratch) { free(s->wide); s->wide=NULL; s->wide_bytes=0; }
     if (single) {
-        free(s->pair_rows);
-        s->pair_rows=NULL;
+        free(s->extra_rows);
+        s->extra_rows=NULL;
     }
     for (unsigned j=0;j<rows;++j) slab_at(s,j)->token=100+j;
     s->layer=QSA_LAYER; s->stage=SLAB_PANELS;
@@ -359,7 +499,7 @@ static graph *qsa_schedule(unsigned base,unsigned rows,int single,float *core) {
     unsigned waits=0,misses=0,paired=0,computed=0;
     while (s->stage!=SLAB_GROUPED) {
         const unsigned cursor=s->cursor,pc=reply.step.pc;
-        assert(++waits<60);
+        assert(++waits<140);
         if (reply.step.kind==QG_NEED_BANK) {
             assert(++misses==1 && pc==QSA_PC && reply.step.value[0]==QSA_KEY);
             assert(g->indexed[QSA_LAYER]==base && cache->tail[0]==0.125f);
@@ -371,28 +511,32 @@ static graph *qsa_schedule(unsigned base,unsigned rows,int single,float *core) {
             assert(reply.step.kind==QG_YIELD);
             if (pc==QSA_PC) {
                 assert(g->indexed[QSA_LAYER]==base+cursor);
-                assert((s->pair==SLAB_PAIR_PREFIX)==(!single && rows-cursor>=2*QG_CHUNK));
+                assert((s->phase==SLAB_PREFIX)==(!single && rows-cursor>=2*QG_CHUNK));
                 seed_qsa_rows(g->rows,g->count);
-                if (s->pair==SLAB_PAIR_PREFIX) seed_qsa_rows(s->pair_rows,g->count);
+                if (s->phase==SLAB_PREFIX) {
+                    unsigned count=rows-cursor<512?(rows-cursor)/64*2:16;
+                    assert(s->group_panels==count);
+                    for (unsigned i=1;i<count;++i) seed_qsa_rows(s->extra_rows+(i-1)*QG_CHUNK,g->count);
+                }
             }
             if (pc==QSA_SUFFIX_PC) {
-                unsigned panels=s->pair==SLAB_PAIR_SUFFIX?2:1;
-                paired+=panels==2;
+                unsigned panels=s->phase==SLAB_SUFFIX?s->group_panels:1;
+                paired+=panels/2;
                 assert(g->indexed[QSA_LAYER]==base+cursor+panels*g->count);
                 assert(g->pos==base+cursor && g->previous[0]==(cursor?99+cursor:base-1));
                 assert(g->previous[1]==(cursor?98+cursor:base-2));
                 for (unsigned p=0;p<panels;++p) {
-                    token_row *panel=p?s->pair_rows:g->rows;
+                    token_row *panel=p?s->extra_rows+(p-1)*QG_CHUNK:g->rows;
                     for (unsigned j=0;j<g->count;++j)
                         memcpy(core+(cursor+p*g->count+j)*4096,panel[j].core,sizeof(panel[j].core));
                 }
                 computed+=panels*g->count;
             }
-            if (s->pair==SLAB_PAIR_SECOND) assert(pc==QSA_ROUTER_PC+(s->stage==SLAB_ROUTED));
+            if (s->phase==SLAB_ROUTING) assert(pc==QSA_ROUTER_PC+(s->stage==SLAB_ROUTED));
         }
         resume_packet packet={.request={.layer=7,.start=base,.rows=rows,.src=reply.step.kind,
                                         .dst=QSA_LAYER,.cols=cursor,.id=reply.step.ticket,.flag=pc}};
-        assert(qx_dsp_graph_command(&ctx,&state,QG_SLAB_RESUME,&packet,
+        assert(qx_dsp_graph_command(single?NULL:&ctx,&state,QG_SLAB_RESUME,&packet,
                    sizeof(packet.request)+sizeof(packet.generation),&reply,sizeof(reply))==0);
     }
     assert(misses==1 && computed==rows && paired==(single?0:rows/(2*QG_CHUNK)));
@@ -403,7 +547,15 @@ static graph *qsa_schedule(unsigned base,unsigned rows,int single,float *core) {
 static void check_qsa_schedule(unsigned base,unsigned rows) {
     size_t bytes=(size_t)rows*4096*sizeof(float);
     float *a=malloc(bytes),*b=malloc(bytes); assert(a && b);
+    declined=wide_calls=accepted_panels=parallel_panels=0;
+    accept_wide=rows==193 || rows==257 || rows==513;
+    small_scratch=rows==64;
     graph *paired=qsa_schedule(base,rows,0,a),*single=qsa_schedule(base,rows,1,b);
+    unsigned expected=small_scratch?0:rows/512+(rows%512>=64);
+    assert(wide_calls==expected);
+    assert(accepted_panels==(accept_wide?rows/64*2:0));
+    assert(declined+accepted_panels==rows/QG_CHUNK+(rows%QG_CHUNK>=4));
+    assert(parallel_panels==declined+accepted_panels);
     const attention_cache *p=paired->attn+QSA_LAYER,*s=single->attn+QSA_LAYER;
     assert(!memcmp(a,b,bytes) && !memcmp(p->tail,s->tail,sizeof(p->tail)));
     assert(!memcmp(p->kv,s->kv,(base+rows)*1024*sizeof(*p->kv)));
@@ -497,9 +649,25 @@ int main(void) {
     check_schedule(64,QX_GDN_HMX_WORKSPACE,1,0,0);
     check_schedule(65,8192,0,0,0);
     check_schedule(129,QX_GDN_HMX_WORKSPACE,2,0,0);
+    check_schedule(193,8192,0,0,0);
+    check_schedule(257,QX_GDN_HMX_WORKSPACE,4,0,0);
+    check_schedule(257,QX_GDN_HMX_WORKSPACE,0,8,0);
+    check_schedule(257,QX_GDN_HMX_WORKSPACE,0,0,1);
+    check_schedule(513,8192,0,0,0);
+    check_schedule(513,QX_GDN_HMX_WORKSPACE,8,0,0);
     check_schedule(64,QX_GDN_HMX_WORKSPACE,0,1,0);
     check_schedule(64,QX_GDN_HMX_WORKSPACE,0,2,0);
     check_schedule(64,QX_GDN_HMX_WORKSPACE,1,0,1);
+    check_grouped_projection();
+    check_index_projection();
     check_qsa_schedule(2019,66);
+    check_qsa_schedule(1921,129);
+    check_qsa_schedule(5,193);
+    check_qsa_schedule(3,257);
+    check_qsa_schedule(3,513);
+    check_qsa_schedule(3,64);
     check_qsa_schedule(3,34);
+    check_qsa_schedule(3,7);
+    assert(row_jobs>100);
+    printf("PASS %u row jobs under reverse worker scheduling and serial graph comparisons\n",row_jobs);
 }

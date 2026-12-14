@@ -5,7 +5,7 @@
 #include <stdlib.h>
 #include <string.h>
 
-/* Each of the 40 layers owns an equal share of the host cache, in its own arena.
+/* Each of the 40 layers owns a fixed extent of the host cache, in its own arena.
    A slot changes its generation each time it takes a new expert. pins counts DSP references in flight. */
 typedef struct {
     uint64_t batch;
@@ -16,6 +16,7 @@ typedef struct {
     uint8_t *arena[40];
     int32_t fd[40];     /* The FD of each arena, which the DSP maps in its extended address space. */
     size_t budget;
+    uint32_t extent[40];
     unsigned record_bytes[40];
     uint64_t batch,hits,misses,hit_bytes,read_bytes;
 } routed_cache;
@@ -27,10 +28,13 @@ static uint8_t *routed_cache_data(routed_slot *s) { return (uint8_t *)s+ROUTED_S
 /* Slot states besides empty (0) and valid (1). A slot that a prefetch reads is neither a hit nor a victim.
    A finished prefetch stays valid but unused until a layer asks for it. */
 enum { ROUTED_PREFETCHING=3, ROUTED_PREFETCHED=4 };
-/* The bytes of each layer arena. */
+/* A zero extent denotes the equal split, including independently supplied arenas. */
 static size_t routed_cache_share(const routed_cache *c) { return c->budget/40/ROUTED_SLOT_ALIGN*ROUTED_SLOT_ALIGN; }
+static uint32_t routed_cache_extent(const routed_cache *c,unsigned layer) {
+    return c->extent[layer]?c->extent[layer]:(uint32_t)routed_cache_share(c);
+}
 static uint8_t *routed_cache_layer(const routed_cache *c,unsigned layer,unsigned bytes,size_t *stride,unsigned *slots) {
-    size_t share=routed_cache_share(c);
+    size_t share=routed_cache_extent(c,layer);
     *stride=((size_t)ROUTED_SLOT_ALIGN+bytes+ROUTED_SLOT_ALIGN-1)/ROUTED_SLOT_ALIGN*ROUTED_SLOT_ALIGN;
     *slots=(unsigned)(share/ *stride);
     if (*slots>256) *slots=256;

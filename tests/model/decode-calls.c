@@ -1,9 +1,8 @@
 /* Count the RPC calls of one decode token without a FastRPC device. A scripted DSP gives each layer two routed misses.
-   Cache slot references go to the DSP in the resume: each layer takes READY and RESUME, and no PUBLISH or copy.
+   The first token overlaps READY with reads. A fully cached layer needs only RESUME.
    The slots stay pinned until the resume reply. A slot that changed meanwhile fails the token.
    Without cache slots, each layer publishes inline.
-   Run: clang -std=gnu11 -O2 -Iinclude -Ihx tests/model/decode-calls.c -lm -Wl,-undefined,dynamic_lookup -o decode-calls
-   (on Linux, use -Wl,--unresolved-symbols=ignore-all) && ./decode-calls */
+   Run with bash tests/model/decode-pipeline.sh. */
 #include "../../model/graph_host.c"
 #include <assert.h>
 
@@ -25,7 +24,7 @@ int qx_hmx_bank_slice(const qx_hmx_bank *b,uint32_t offset,uint32_t length,qx_ba
 int qx_hmx_bank_close(qx_hmx_bank **b) { free(*b); *b=NULL; return 0; }
 int qx_pack_get(const qx_pack *pack,unsigned layer,unsigned expert,qx_pack_record *out) {
     (void)pack; (void)layer; (void)expert;
-    *out=(qx_pack_record){.bytes=RECORD};
+    *out=(qx_pack_record){.bytes=RECORD,.projection={{.type=110},{.type=110},{.type=111}}};
     return 0;
 }
 int qx_pack_read(const qx_pack *pack,unsigned layer,unsigned expert,void *out,size_t bytes) {
@@ -49,7 +48,9 @@ static void expert_wait(qg_reply *r,unsigned flags) {
     for (unsigned i=0;i<MISSES;++i) r->value[i]=qg_expert_key(layer,10+i);
     r->value[QG_REPLY_READY]=flags?0:READY;
 }
+static int (*command_script)(uint32_t,const void *,size_t,void *,size_t);
 int qx_hmx_command(qx_hmx *hmx,uint32_t op,const void *in,size_t ni,void *out,size_t no) {
+    if (command_script) return command_script(op,in,ni,out,no);
     (void)hmx;
     qg_request p; memcpy(&p,in,sizeof(p));
     const uint8_t *data=(const uint8_t *)in+sizeof(p);
@@ -156,9 +157,39 @@ int main(void) {
     /* The second token hits every slot: no read, the same references, and all pins released. */
     uint64_t read=m->cache.read_bytes;
     total=token(m);
-    assert(total==1+2*LAYERS && m->cache.read_bytes==read && m->cache.hits==LAYERS*MISSES);
+    printf("warm calls per token: start=%u ready=%u resume=%u publish=%u total=%u\n",
+           calls[START],calls[READY_CALL],calls[RESUME],calls[PUBLISH],total);
+    assert(!calls[READY_CALL] && total==1+LAYERS && m->cache.read_bytes==read && m->cache.hits==LAYERS*MISSES);
     for (unsigned l=0;l<LAYERS;++l)
         for (unsigned i=0;i<4;++i) assert(!((routed_slot *)(m->cache.arena[l]+i*8192))->pins);
+    /* Evict one expert of one layer. Its sibling slot still hits. Only this
+       layer has useful read work to overlap with a READY command. */
+    routed_slot *slot=routed_cache_find(&m->cache,7,10);
+    assert(slot && !slot->pins);
+    slot->valid=0;
+    total=token(m);
+    assert(calls[READY_CALL]==1 && total==2+LAYERS && m->cache.read_bytes==read+RECORD);
+    close_model(m);
+
+    /* A slab reference follows its lease generation. It stays pinned during
+       the next prefetch, then unpins on the first non-yield reply. */
+    m=open_model(); layer=ticket=0;
+    qg_reply wait;
+    expert_wait(&wait,0);
+    wait.value[QG_REPLY_READY]=0;
+    uint64_t generation=0;
+    unsigned bytes=0;
+    memset(payload(m),0xa5,sizeof(generation));
+    assert(!refill_layer(m,&wait,0,(qg_request){0},&generation,NULL,&bytes));
+    assert(!generation && m->pin_count==MISSES && bytes==MISSES*sizeof(qg_expert_ref));
+    for (unsigned i=0;i<sizeof(generation);++i) assert(((uint8_t *)payload(m))[i]==0xa5);
+    qg_expert_ref refs[MISSES];
+    memcpy(refs,(const uint8_t *)payload(m)+sizeof(generation),bytes);
+    for (unsigned i=0;i<MISSES;++i) {
+        assert(refs[i].spec.key==qg_expert_key(0,10+i) && refs[i].length==RECORD && refs[i].fd==100);
+        assert(m->pins[i].slot->pins==1);
+    }
+    assert(!release_pins(m) && !m->pin_count);
     close_model(m);
 
     /* A referenced slot that changes before the reply fails the token, and its pin is released. */
@@ -188,6 +219,6 @@ int main(void) {
     start_flags=QG_REPLY_STAGE_REFUSED;
     assert(resident_plan(m,QG_DECODE_START,&id,1,&next,NULL)==-1);
     close_model(m);
-    puts("PASS decode token sends pinned slot references in READY and RESUME per layer, stale slot fails, no slot publishes inline");
+    puts("PASS decode overlaps READY only with work, sends pinned references in RESUME, stale slot fails, no slot publishes inline");
     return 0;
 }

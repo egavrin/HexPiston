@@ -1,5 +1,5 @@
 int qx_model_mtp_enable(qx_model *m) {
-    if (!m || m->failed || m->mtp || m->position) return -1;
+    if (!m || m->failed || m->mtp || m->df || m->position) return -1;
     int rc=rpc(m,QG_MTP_ENABLE,(qg_request){0},0,NULL,0);
     if (rc) m->failed=1; else m->mtp=1;
     return rc;
@@ -54,14 +54,14 @@ static int mtp_round(qx_model *m,uint32_t anchor,unsigned drafts,int stop,uint32
     unsigned base=m->position,catchup_start=m->draft_pos;
     int resident=m->epoch!=0;
     uint32_t inputs[5]={anchor};
-    unsigned copied=resident?lookup_drafts(m->mtp_ids,base,drafts,stop,inputs):0;
+    unsigned copied=resident?lookup_drafts(m->draft_ids,base,drafts,stop,inputs):0;
     unsigned n=1+copied;
     uint64_t draft_start=round_start,catchup_matrix_rpc=0;
     double catchup_seconds=0;
     if (!copied) {
         double catchup_start_time=now();
         while (m->draft_pos+1<base) {
-            TRY(draft_cell(m,m->mtp_ids[m->draft_pos+1],m->draft_pos,0,NULL));
+            TRY(draft_cell(m,m->draft_ids[m->draft_pos+1],m->draft_pos,0,NULL));
             ++m->draft_pos;
         }
         catchup_seconds=now()-catchup_start_time;
@@ -108,7 +108,7 @@ static int mtp_round(qx_model *m,uint32_t anchor,unsigned drafts,int stop,uint32
         }
     }
     if (resident) {
-        memcpy(m->mtp_ids+base,inputs,used*sizeof(*inputs));
+        memcpy(m->draft_ids+base,inputs,used*sizeof(*inputs));
         m->position=base+used;
         if (n==QX_OPPO_MTP_WIDTH+1 && used==1 && (!stop || !model_stop(picks[0])))
             m->mtp_target_only_at=m->position;

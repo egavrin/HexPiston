@@ -7,16 +7,14 @@ static int slab_wait(graph *g,unsigned kind,unsigned count,qg_slab_reply *reply)
 }
 
 static token_row *slab_ple_buffer(graph *g) {
-    return g->slab->pair_ple_second?g->slab->pair_rows:slab_rows(g);
+    return slab_group_rows(g,g->slab->ple_panel);
 }
 
 static void slab_ple_advance(graph *g) {
     prefill_slab *s=g->slab;
-    if (s->pair==SLAB_PAIR_PREFIX) {
-        /* Each panel has its own read ticket at the same cursor and PC. */
-        s->pair_ple_second=!s->pair_ple_second;
-        if (s->pair_ple_second) return;
-    }
+    /* Every panel has its own read ticket at the same group cursor and PC. */
+    if (s->phase==SLAB_PREFIX && ++s->ple_panel<s->group_panels) return;
+    s->ple_panel=0;
     ++g->pc;
 }
 
@@ -24,9 +22,9 @@ static int slab_ple(graph *g,qg_slab_reply *reply) {
     prefill_slab *s=g->slab;
     token_row *rows=slab_ple_buffer(g),*saved=g->rows;
     g->rows=rows;
-    if (s->pair_ple_second) slab_position(g,s->cursor+QG_CHUNK);
+    if (s->ple_panel) slab_position(g,s->cursor+s->ple_panel*QG_CHUNK);
     ple_rows(g,reply->ple_ids);
-    if (s->pair_ple_second) slab_position(g,s->cursor);
+    if (s->ple_panel) slab_position(g,s->cursor);
     g->rows=saved;
     unsigned missing=0;
     for (unsigned i=0;i<g->count*16;++i) {
@@ -46,9 +44,9 @@ static int slab_ple(graph *g,qg_slab_reply *reply) {
     return 0;
 }
 
-#ifdef QG_GDN_CHUNK
+#ifdef QG_WIDE_PREFILL
 /* Before attention, run row-local instructions and advance PLE in token order. */
-static int slab_pair_prefix(const graph *g) {
+static int slab_group_prefix(const graph *g) {
     unsigned attention=g->slab->layer%4==3?QG_QSA:QG_GDN;
     for (unsigned pc=g->pc;pc<g->plan_count;++pc) {
         const qg_instruction *ins=g->plan+pc;
@@ -66,7 +64,7 @@ static int slab_pair_prefix(const graph *g) {
 }
 #endif
 
-static int slab_pair_suffix(const qg_instruction *ins) {
+static int slab_group_suffix(const qg_instruction *ins) {
     switch (ins->op) {
     case QG_INJECT: case QG_HC_DOWN: case QG_HC_MIX: return 1;
     case QG_COMPACT_MATRIX: return !ins->p.flag;
@@ -74,6 +72,56 @@ static int slab_pair_suffix(const qg_instruction *ins) {
     default: return 0;
     }
 }
+
+#if defined(__HVX__)
+/* Consume norm, down projection and its gates only if both banks are
+   resident. A miss must still stop at the original instruction. */
+static int slab_norm_down(qx_dsp_context *ctx,graph *g,unsigned id) {
+    _Static_assert(!(offsetof(token_row,norm)%128 || offsetof(token_row,down)%128),
+                   "unaligned hyperconnection rows");
+    prefill_slab *s=g->slab;
+    unsigned m=s->group_panels*QG_CHUNK;
+    if (!s->direct_rows || m<=QX_PREFILL_MAX_ROWS || m>QX_GRAPH_MAX_ROWS ||
+        (s->phase!=SLAB_PREFIX && s->phase!=SLAB_SUFFIX) || s->panel || g->pc+2>=g->plan_count) return 0;
+    qg_instruction *next=g->plan+g->pc+1;
+    qg_request *p=&next->p;
+    if (next->op!=QG_COMPACT_MATRIX || next[1].op!=QG_HC_DOWN || p->flag || p->start || p->cols!=QG_X ||
+        p->rows!=260 || p->src!=NORMAL || p->dst!=DOWN) return 0;
+    unsigned slot=resident_slot(g,p->layer,p->id);
+    if (slot==QG_BANKS) return 0;
+    compact_bank *a=g->bank+id,*b=g->bank+slot;
+    unsigned type=b->spec.type[0];
+    if (a->spec.kind!=QG_BANK_PARAM || a->spec.type[0]!=QG_HC_NORM || a->bytes!=QG_X*4 ||
+        b->spec.kind!=QG_BANK_MATRIX || b->spec.rows!=260 || b->spec.cols!=QG_X || b->head.version ||
+        b->bytes!=260*qx_dsp_row_bytes(type,QG_X) ||
+        (b->dense_version && (b->dense_version!=QX_DENSE_V1 || type!=8))) return 0;
+    qx_hyper_row input[QX_GRAPH_MAX_ROWS];
+    for (unsigned i=0;i<s->group_panels;++i) {
+        token_row *rows=slab_group_rows(g,i);
+        slab_row *raw=s->pages[s->cursor/QG_CHUNK+i];
+        for (unsigned j=0;j<QG_CHUNK;++j)
+            input[i*QG_CHUNK+j]=(qx_hyper_row){raw[j].hyper,rows[j].norm,rows[j].down};
+    }
+    uint64_t start=QG_CLOCK_US();
+    QX_PROFILE_COMPUTE_BEGIN(ctx,1,details);
+    int rc=qx_dsp_hyper_down(ctx,b->dense_version?QX_TYPE_Q8_0_TILED:type,m,input,
+                             (const float *)a->data,b->data);
+    if (rc>0) {
+        uint64_t elapsed=QG_CLOCK_US()-start;
+        g->service_us[QG_TIME_DENSE]+=elapsed;
+        QX_PROFILE_COMPUTE_END(ctx,details,elapsed);
+        unsigned workspace=qx_dsp_workspace_bytes(ctx);
+        if (workspace>g->peak_vtcm) g->peak_vtcm=workspace;
+        a->used=++g->bank_clock;
+        b->used=++g->bank_clock;
+        p->id=slot;
+#ifdef QX_PREFILL_PROFILE
+        ++s->dense_staged;
+#endif
+    }
+    return rc;
+}
+#endif
 
 static int slab_instruction(qx_dsp_context *ctx,graph *g,unsigned op,const qg_request *p,token_row *rows) {
     token_row *saved=g->rows;
@@ -106,6 +154,10 @@ static void capture_slab_groups(qg_prefill_capture *capture,prefill_slab *s) {
 static int slab_step(qx_dsp_context *ctx,graph *g,qg_slab_reply *reply) {
     prefill_slab *s=g->slab;
     uint64_t start=QG_CLOCK_US();
+#ifdef __HVX__
+    /* A wait or yield can return the VTCM grant to a different client. */
+    s->mixed_next_pc=0;
+#endif
     for (int progressed=0;;progressed=1) {
         if (progressed && QG_CLOCK_US()-start>=UINT64_C(4000000)) return slab_wait(g,QG_YIELD,0,reply);
         qg_request p={.layer=s->layer};
@@ -123,12 +175,14 @@ static int slab_step(qx_dsp_context *ctx,graph *g,qg_slab_reply *reply) {
                 p.rows=s->count-s->cursor;
                 if (p.rows>QG_CHUNK) p.rows=QG_CHUNK;
                 rc=slab_panel(ctx,g,&p);
-#ifdef QG_GDN_CHUNK
-                if (!rc && s->pair_rows && s->count-s->cursor>=GDN_TOKENS && slab_pair_prefix(g)) {
+#ifdef QG_WIDE_PREFILL
+                unsigned panels=(s->count-s->cursor)/(2*QG_CHUNK)*2;
+                if (panels>s->group_capacity) panels=s->group_capacity;
+                if (!rc && s->extra_rows && panels && slab_group_prefix(g)) {
                     QX_PROFILE_START(ctx,load);
-                    slab_load_rows(s,s->cursor+QG_CHUNK,QG_CHUNK,s->pair_rows);
+                    slab_load(ctx,s,s->cursor+QG_CHUNK,(panels-1)*QG_CHUNK,s->extra_rows);
                     QX_PROFILE_END(ctx,load,QX_DSP_ACTIVATION);
-                    s->pair=SLAB_PAIR_PREFIX;
+                    s->phase=SLAB_PREFIX; s->group_panels=panels;
                 }
 #endif
             }
@@ -136,14 +190,12 @@ static int slab_step(qx_dsp_context *ctx,graph *g,qg_slab_reply *reply) {
             rc=slab_save(ctx,g);
             if (!rc) {
                 ++s->panels;
-                if (s->pair==SLAB_PAIR_FIRST) {
-                    /* Resume the second panel at the first unpaired instruction. */
+                if (s->phase==SLAB_ROUTING && ++s->panel<s->group_panels) {
                     slab_position(g,s->cursor);
-                    s->pair=SLAB_PAIR_SECOND;
-                    s->stage=SLAB_PANEL_ACTIVE;
-                    g->pc=s->pair_next_pc;
+                    if (s->group_done) s->stage=SLAB_ROUTED;
+                    else { s->stage=SLAB_PANEL_ACTIVE; g->pc=s->route_pc; }
                 } else {
-                    s->pair=SLAB_SINGLE;
+                    s->phase=SLAB_SINGLE; s->panel=0;
                     if (s->cursor<s->count) g->pc=s->layer_pc;
                 }
             }
@@ -157,27 +209,40 @@ static int slab_step(qx_dsp_context *ctx,graph *g,qg_slab_reply *reply) {
                 uint32_t key=qg_expert_key(s->layer,e);
                 routed_stage_record *staged=stage_expert(g,key);
                 p.src=e;
-                p.id=resident_slot(g,key,QG_BANKS);
+                if (!staged) p.id=resident_slot(g,key,QG_BANKS);
                 if (!staged && p.id==QG_BANKS) {
                     if (g->stage_lease.held) return -1;
                     if (e==QG_EXPERTS) return suspend_decode(g,QG_NEED_BANK,&key,1,&reply->step);
                     g->expert_cursor=e;
                     rc=suspend_expert_group(g,s->layer,&reply->step);
-                    if (!rc) reply->prefetch_count=prefetch_expert_group(g,s->layer,reply->prefetch);
+                    if (!rc) {
+                        for (unsigned i=0;i<reply->step.count;++i) {
+                            unsigned id=reply->step.value[i]-qg_expert_key(s->layer,0);
+                            reply->priority[i]=slab_rank(s,id);
+                        }
+                        reply->prefetch_count=prefetch_expert_group(g,s->layer,reply->prefetch);
+#ifdef __hexagon__
+                        if (ctx && ctx->expert_dma && ctx->vtcm_bytes>=(4u<<20)) reply->step.value[QG_SLAB_CAN_REF]=1;
+#endif
+                    }
                     return rc;
                 }
                 uint64_t before=QG_CLOCK_US();
                 QX_PROFILE_COMPUTE_BEGIN(ctx,1,details);
-                if (staged && staged->source) rc=-1; /* Only a resident resume publishes extended records. */
-                else if (staged) {
-                    rc=slab_apply_expert(ctx,g,e,staged->data,staged->spec.type,QG_CHUNK,1);
+                int handled=0;
+#ifdef __hexagon__
+                if (staged && staged->source && !g->stage_lease.held)
+                    rc=stream_stage(ctx,g,staged,e,&handled);
+#endif
+                if (staged && !handled) {
+                    rc=slab_apply_expert(ctx,g,e,staged->data,staged->spec.type,QG_CHUNK,staged);
                     if (!rc && s->expert!=e) rc=stage_consumed(ctx,g,staged);
-                } else rc=slab_expert(ctx,g,&p,QG_CHUNK);
+                } else if (!staged) rc=slab_expert(ctx,g,&p,QG_CHUNK);
                 if (!rc) {
                     uint64_t elapsed=QG_CLOCK_US()-before;
                     g->service_us[QG_TIME_MOE]+=elapsed;
                     QX_PROFILE_COMPUTE_END(ctx,details,elapsed);
-                    g->resident_experts+=s->expert!=e;
+                    if (!handled) g->resident_experts+=s->expert!=e;
                 }
             }
         } else if ((s->stage==SLAB_COMPLETE && !s->want_head) ||
@@ -206,9 +271,9 @@ static int slab_step(qx_dsp_context *ctx,graph *g,qg_slab_reply *reply) {
         } else {
             if (g->pc>=g->plan_count) return -1;
             qg_instruction *ins=g->plan+g->pc;
-            if (s->pair==SLAB_PAIR_SUFFIX && !slab_pair_suffix(ins)) {
-                s->pair=SLAB_PAIR_FIRST;
-                s->pair_next_pc=g->pc;
+            if (s->phase==SLAB_SUFFIX && !slab_group_suffix(ins)) {
+                s->phase=SLAB_ROUTING;
+                s->route_pc=g->pc;
             }
             p=ins->p;
             if (ins->op==QG_PLE_ROWS) {
@@ -223,22 +288,32 @@ static int slab_step(qx_dsp_context *ctx,graph *g,qg_slab_reply *reply) {
                     p.id=resident_slot(g,key,p.id);
                     if (p.id==QG_BANKS) return suspend_decode(g,QG_NEED_BANK,&key,1,&reply->step);
                     ins->p.id=p.id;
-                }
-                s->dense_pair_done=0;
-                rc=slab_instruction(ctx,g,ins->op,&p,slab_rows(g));
-                if (!rc && (s->pair==SLAB_PAIR_PREFIX || s->pair==SLAB_PAIR_SUFFIX)) {
-                    unsigned param=ins->op==QG_COMPACT_PARAM?p.src:0;
-                    if (param==QG_GDN) {
-                        s->pair=SLAB_PAIR_SUFFIX;
-                    } else if (!s->dense_pair_done) {
-                        /* The second QSA panel reads the cache that the first panel updates. */
-                        int uses_position=param==QG_PLE || param==QG_QSA;
-                        if (uses_position) slab_position(g,s->cursor+QG_CHUNK);
-                        rc=slab_instruction(ctx,g,ins->op,&p,s->pair_rows);
-                        if (uses_position) slab_position(g,s->cursor);
-                        if (!rc && param==QG_QSA) s->pair=SLAB_PAIR_SUFFIX;
+#if defined(__HVX__)
+                    if (ins->op==QG_COMPACT_PARAM && p.src==QG_HC_NORM) {
+                        rc=slab_norm_down(ctx,g,p.id);
+                        if (rc<0) return rc;
+                        if (rc) { g->pc+=3;continue; }
                     }
+#endif
                 }
+                s->group_done=0;
+                rc=slab_instruction(ctx,g,ins->op,&p,slab_rows(g));
+                if (!rc && (s->phase==SLAB_PREFIX || s->phase==SLAB_SUFFIX)) {
+                    unsigned param=ins->op==QG_COMPACT_PARAM?p.src:0;
+                    if (!s->group_done && param!=QG_GDN) {
+                        /* PLE and ungrouped QSA need the position of each
+                           panel. GDN already advanced every full pair. */
+                        int positional=param==QG_PLE || param==QG_QSA;
+                        for (s->panel=1;s->panel<s->group_panels && !rc;++s->panel) {
+                            if (positional) slab_position(g,s->cursor+s->panel*QG_CHUNK);
+                            rc=slab_instruction(ctx,g,ins->op,&p,slab_rows(g));
+                        }
+                        s->panel=0;
+                        if (positional) slab_position(g,s->cursor);
+                    }
+                    if (!rc && (param==QG_GDN || param==QG_QSA)) s->phase=SLAB_SUFFIX;
+                }
+                if (ins->op==QG_HC_MIX) s->mix_done=0;
                 if (!rc) ++g->pc;
             }
         }
@@ -284,16 +359,17 @@ static int slab_graph_command(qx_dsp_context *ctx,graph *g,unsigned op,qg_reques
             slab_ple_advance(g);
             QX_PROFILE_END(ctx,ple,QX_DSP_PLE);
         } else {
-            if (bytes) return -1;
             if (w->kind==QG_NEED_EXPERTS) {
+                if (!g->batch || (bytes && (generation || resume_refs(g,data,bytes)))) return -1;
                 if (g->batch->filled!=w->count) return -1;
-            } else if (w->kind==QG_NEED_BANK) {
+            } else if (bytes) return -1;
+            else if (w->kind==QG_NEED_BANK) {
                 if (resident_slot(g,w->value[0],QG_BANKS)==QG_BANKS) return -1;
             } else if (w->kind!=QG_YIELD) return -1;
         }
     }
     g->wait.kind=0;
-    /* Each RPC acquires its own VTCM. Keep only the FP16 input across a wait. */
+    /* A wait may release VTCM. Recreate the head panel from its FP16 input. */
     s->head_panel.input=NULL;
     memset(reply,0,sizeof(*reply));
     int rc=slab_step(ctx,g,reply);

@@ -2,7 +2,9 @@
 
 HexPiston is an experimental open-source runtime for running large language models locally on Qualcomm Hexagon NPUs. It starts with Qwen4-35B-A3B on the OPPO Find N6. The idea is to tune the compute kernels, weight layout, and expert streaming together for one model and one chip, then measure what that buys us in speed and memory on a real phone.
 
-The Android arm64 host reads GGUF weights and calls a custom v81 compute DSP module through FastRPC. The module uses the Hexagon Matrix Extensions (HMX) for matrix products. The expert target runs one selected expert. The full target adds the tokenizer and the 40-layer text graph.
+The Android arm64 host loads a v5 device pack and calls a v81 cDSP module through FastRPC. The module uses Hexagon Matrix Extensions (HMX) for prefill and Hexagon Vector Extensions (HVX) for small matrix products. The expert target runs one selected expert. The full target adds the tokenizer, the 40-layer text graph and an optional [DFlash2 draft model](#optional-dflash2-decoding).
+
+See [OPPO benchmarking](#oppo-benchmarking) for a paired, fixed-count run with token-by-token comparison. The [validation notes](tests/model/throughput.md) include reproducible prompts, CPU checks with real weights and v81 simulator results.
 
 ## Weights
 
@@ -15,7 +17,7 @@ Use revision `a13293c9b6e09d4a3d767b3f5cad8e0b8491eb11` of `ggml-org/Qwen4-35B-A
 | `Qwen4-35B-A3B-Q2_K-00003-of-00003.gguf` | 4,393,913,760 | `92caba995e51efe9f9ccca4752f14d4cf753d893e7ed57d5d171483f66a86f8f` |
 | `mtp-Qwen4-35B-A3B-Q4_0.gguf` | 1,087,188,640 | `a0ffbc982c16e9a51d47a1cd71259ee1aef68bcf37f1435b1d6df23949e2ae57` |
 
-The shards hold 882 tensors: Q2_K gate and up and Q4_K down routed experts, Q8_0 attention, shared expert, head and token embedding, BF16 and F32 small tensors, and the IQ4_NL n-gram (PLE) table. The MTP file adds the 30 tensors of block 40. The runtime ignores its own head and token embedding. The reader serves the Q4_0 and IQ4_NL tensors as Q8_0 rows with the same values. The runtime reads the routed experts of blocks 0 to 39 from the expert pack, and every other weight from these four files.
+The three shards contain 882 tensors. The MTP file supplies the 30 block-40 tensors required by the v5 pack builder. The runtime can reuse an existing `Qwen4-35B-A3B-device-v5-q3k.qxpack`. The full target needs the pack and the [tokenizer](tokenizer/README.md) on the phone. It leaves block 40 unloaded.
 
 ## Build the expert target
 
@@ -73,6 +75,17 @@ For intermediate values, use `qx-expert` and its matching DSP module from `build
 
 ## Build and run the text graph
 
+Fetch the [pinned Qwen4 vocabulary](https://huggingface.co/Qwen/Qwen4-35B-A3B/tree/c93e56b88723044caa5fb44d752795e41f7a0cc8) from the project root. Git ignores this file. The Android binary and the Linux reference both check the same vocabulary.
+
+```sh
+tok=c93e56b88723044caa5fb44d752795e41f7a0cc8
+vocab=tokenizer/assets/tiktoken.model
+if [ ! -f "$vocab" ]; then
+    curl -fL --retry 3 "https://huggingface.co/Qwen/Qwen4-35B-A3B/resolve/$tok/tiktoken.model" -o "$vocab"
+fi
+printf '%s  %s\n' 0962a705e31bbe4a227efd28017240ad97378a5aeb16ea0fa0b818048dda7315 "$vocab" | sha256sum -c -
+```
+
 Build the tokenizer with Rust 1.93.1 and its Android arm64 target. Cargo uses the locked dependencies. [Tokenizer build instructions](tokenizer/README.md)
 
 ```sh
@@ -89,21 +102,23 @@ tools/build-android.sh full
 
 For an existing Android tokenizer archive, run `tools/build-android.sh full /absolute/path/to/libqx_tokenizer.a`. The full build checks for all three graph sources and the archive before compilation.
 
-The full build uses ARM64 Android API 31 and cDSP v81. It fixes context at 4,096 tokens, prefill panels at 32 rows, and slabs at up to 2,048 tokens. It uses greedy generation with block-40 MTP width two, mapped expert staging, and a 2,048 MiB routed expert cache. Eight reader threads read cache misses from the pack with direct I/O, and prefill expert reads fill the cache. It uses packed Q8_0 dense weights and head, BF16 token embedding rows rounded from the Q8_0 embedding, VTCM for single-row expert scratch, and HVX for gated delta recurrence.
+The full build targets Android API 31 and cDSP v81. The context holds 4,096 tokens including the requested output. Prefill uses 32-row panels and tries to group each layer's experts across the whole prompt. If the larger slab allocation fails it retries with 2,048 rows. Eight reader threads service routed expert cache misses. Greedy decoding runs the target alone by default.
 
-After prefill installs the resident cDSP plan, the plan verifies two or three rows with the full Q8_0 head. If verification accepts only a prefix, the plan replays that prefix. If the output or context limit leaves one row, the runtime uses ordinary decode.
+The automatic cache budget uses `MemAvailable` less 4 GiB, rounded down in 40 MiB steps and clamped to 720–4,480 MiB. It starts at 2,040 MiB if the kernel does not report available memory. Set `QX_EXPERT_CACHE_MIB` on the phone, or pass `--cache-mib` to the benchmark driver, to request 720–5,760 MiB in steps of 40. Larger caches can increase memory pressure and slow startup.
 
-Place the three Q2_K shards and the MTP file in `/data/local/tmp/qwen4-hexagon-weights/`. `qx-pack build` verifies their pinned hashes and writes one device pack (format v4). `qx-run` reads only the pack and the tokenizer. Use `qx-run`, `qx-pack` and the DSP module from the same build.
+The v5 runtime [divides the budget among layers](tests/model/throughput.md#expert-cache-calibration) according to measured reuse. If a mapping fails, it tries equal shares before reducing the total. Compare both `expert_cache_mib` and `split` in the logs.
+
+Use `qx-run` and `libqx_rpc_skel.so` from the **same build**. The host and DSP exchange new message types, expert hints and prefix state. The example reuses an existing v5 pack. Otherwise, place the three Q2_K shards and the MTP file in `/data/local/tmp/qwen4-hexagon-weights/`. The converter checks the pinned source hashes, writes a new pack and verifies it against a fresh conversion. You can also [build it on a host](#export-the-device-weights).
 
 ```sh
-adir=/data/local/tmp/qwen4-hexagon-runtime
+adir=/data/local/tmp/hexpiston-v81
 adb -t "$ANDROID_TRANSPORT_ID" shell mkdir -p "$adir"
 adb -t "$ANDROID_TRANSPORT_ID" push build/android-full/qx-run build/android-full/qx-pack build/android-full/libqx_rpc_skel.so \
     tokenizer/assets/tiktoken.model "$adir/"
-adb -t "$ANDROID_TRANSPORT_ID" shell 'cd /data/local/tmp/qwen4-hexagon-runtime && chmod 700 qx-run qx-pack &&
+adb -t "$ANDROID_TRANSPORT_ID" shell 'cd /data/local/tmp/hexpiston-v81 && chmod 700 qx-run qx-pack &&
     w=/data/local/tmp/qwen4-hexagon-weights && s="$w/Qwen4-35B-A3B-Q2_K" &&
     pack="$w/Qwen4-35B-A3B-device-v5-q3k.qxpack" &&
-    ./qx-pack build $s-00001-of-00003.gguf $s-00002-of-00003.gguf $s-00003-of-00003.gguf $w/mtp-Qwen4-35B-A3B-Q4_0.gguf $pack &&
+    { test -f "$pack" || ./qx-pack build "$s-00001-of-00003.gguf" "$s-00002-of-00003.gguf" "$s-00003-of-00003.gguf" "$w/mtp-Qwen4-35B-A3B-Q4_0.gguf" "$pack"; } &&
     ADSP_LIBRARY_PATH=$PWD ./qx-run generate $pack tiktoken.model 4096 32 8 "The capital of France is"'
 ```
 
@@ -113,19 +128,82 @@ The final arguments specify the required context and panel values, maximum new t
 qx-run benchmark PACK TIKTOKEN_MODEL 4096 32 33 RAW_TEXT
 ```
 
-The pack holds all 912 tensors in set order with one SHA-256 integrity record. Routed Q2_K and Q4_K projections and the Q8_0 shared expert keep their source values as 32-row tiles (`include/qx_k_panel.h`). The other Q8_0 projections become Q4_K tiles and the head becomes Q5_K, so the text can differ from the source GGUF set. Open rejects a pack older than v4. `qx-pack check` compares a pack with a fresh conversion of the sources.
+Converting the four pinned sources on Linux produced a 25,869,839,232-byte pack with SHA-256 `6cd51471d4562d116d8e6525f9afe29b3086a7cecf05c672042f71e642a73174`. The dense v5 pack contains all 912 tensors. It keeps Q2_K gate and up projections, converts routed down projections from Q4_K to Q3_K, and stores them as 32-row tiles. It retains Q8_0 shared experts. Selected attention and GDN matrices use Q3_K, other eligible matrices use Q4_K, and the vocabulary head uses Q5_K. See `qxp_layout` in [weights/qx_pack.cpp](weights/qx_pack.cpp). These conversions can change predictions relative to the source GGUF. `qx-pack check` compares the entire pack against a fresh conversion.
+
+### Optional DFlash2 decoding
+
+The [published draft packs](https://huggingface.co/egavrin/HexPiston-Qwen4-35B-A3B/tree/3599b2cb214603c75dcf290d7d4646b69da05b7b) use the same five-layer model. The smaller pack quantizes its 45 transformer matrices to Q4_K and keeps feature projection and candidate selection in Q8_0. Norms and the convolution base kernels stay in FP32. The [OPPO measurements](tests/model/throughput.md#oppo-find-n6-measurements) use the smaller pack.
+
+| File | Bytes | SHA-256 |
+|---|---:|---|
+| `Qwen4-35B-A3B-DFlash2-Q4_K-v2.qxdf` | 296,965,248 | `7587b40b64f8c69a0c107e793544dde9e51e87070700a0926cf56231c1606299` |
+| `Qwen4-35B-A3B-DFlash2-Q8-v1.qxdf` | 420,172,928 | `e3a669c7bf594dc125c5971a3258260c3e34ff47af6fabde25be0b00c06a1406` |
+
+Download on the host, verify the file and copy it into the remote directory containing the matched Android client and DSP library.
+
+```sh
+draft=Qwen4-35B-A3B-DFlash2-Q4_K-v2.qxdf
+checksum=7587b40b64f8c69a0c107e793544dde9e51e87070700a0926cf56231c1606299
+rev=3599b2cb214603c75dcf290d7d4646b69da05b7b
+curl -fL --retry 3 "https://huggingface.co/egavrin/HexPiston-Qwen4-35B-A3B/resolve/$rev/$draft" -o "$draft" &&
+printf '%s  %s\n' "$checksum" "$draft" | sha256sum -c - &&
+adb -t "$ANDROID_TRANSPORT_ID" push "$draft" "$adir/"
+```
+
+To rebuild from the original [RadixArk BF16 checkpoint](https://huggingface.co/RadixArk/Qwen4-35B-A3B-Dflash2/tree/162f0a55c9d0649a91eaf7d4514df15f6c5c95c8), use Python 3.11+ and NumPy with a new output path. The converter checks the source digest. The runtime checks the pack before use.
+
+```sh
+src=162f0a55c9d0649a91eaf7d4514df15f6c5c95c8
+curl -fL --retry 3 "https://huggingface.co/RadixArk/Qwen4-35B-A3B-Dflash2/resolve/$src/model.safetensors" -o draft.safetensors &&
+python3 tools/pack-dflash.py --q4-k draft.safetensors rebuilt.qxdf &&
+printf '%s  %s\n' 7587b40b64f8c69a0c107e793544dde9e51e87070700a0926cf56231c1606299 rebuilt.qxdf | sha256sum -c -
+```
+
+For the Q8_0 pack, omit `--q4-k` and use the second filename and checksum above.
+
+Set `QX_DFLASH_PACK` on the device to use speculative decoding. The neural draft reads five intermediate target features and proposes up to five tokens after the anchor. The target verifies every proposal and emits only its own predictions. A mismatch commits the verified prefix or rewinds and replays the accepted input rows. A one-token tail uses ordinary decode.
+
+When the last 24 tokens including the anchor match an earlier passage, the target can verify up to 24 rows at once. The earlier passage must contain the whole proposed continuation before the current position. A 12-token match can supply up to six rows. A six-token match can extend a short neural draft when the earlier passage agrees with the retained predictions, including at least the first one. Otherwise an uncertain first proposal triggers ordinary decode.
+
+In stderr, `dflash_round` reports emitted tokens and `lookup=1` marks a history match. Zero draft rows mean the round skipped the draft network and still ran the target. `dflash_unavailable` reports a fallback if the head could not stay resident. Deploy `qx-run` and `libqx_rpc_skel.so` from the same build. The wider target reply changes the wire layout.
+
+```sh
+adb -t "$ANDROID_TRANSPORT_ID" shell 'cd /data/local/tmp/hexpiston-v81 &&
+    export ADSP_LIBRARY_PATH=$PWD QX_DFLASH_PACK=$PWD/Qwen4-35B-A3B-DFlash2-Q4_K-v2.qxdf &&
+    ./qx-run generate /data/local/tmp/qwen4-hexagon-weights/Qwen4-35B-A3B-device-v5-q3k.qxpack tiktoken.model 4096 32 64 "The capital of France is"'
+```
+
+The draft scores frequent tokens and vocabulary ranges seen in the recent context. Confidence determines how many proposals reach verification. The target scores its full vocabulary.
+
+### OPPO benchmarking
+
+For an [automated three-way comparison](tests/model/throughput.md#real-device-comparison), deploy the baseline and the new build in separate directories. The comparison keeps their cache budgets equal by default and saves each repeat separately.
+
+Run from the checkout that built the deployed host and DSP, with the same tokenizer and v5 pack for each run. Use a new output directory every time. The runner checks the CPH2765 and SM8850 identifiers and records the binary hashes, revision, command, raw UTF-8 prompt, generated bytes, logs, timestamps and token IDs.
+
+```bash
+printf '%s' 'The capital of France is' > prompt.txt
+common=(--transport "$ANDROID_TRANSPORT_ID" --remote "$adir"
+        --pack /data/local/tmp/qwen4-hexagon-weights/Qwen4-35B-A3B-device-v5-q3k.qxpack
+        --prompt prompt.txt --count 33)
+python3 tests/model/oppo-bench.py "${common[@]}" --out evidence/target
+python3 tests/model/oppo-bench.py "${common[@]}" --out evidence/draft \
+    --draft "$adir/$draft" --golden evidence/target/result.json
+```
+
+The first prediction comes from prefill. Prefill speed divides the actual tokenized prompt length by `phase=prefill` wall time. Decode speed divides the remaining 32 predictions by the difference between the last and first prediction timestamps. This includes draft generation, verification, replay and storage waits. Startup and time to first prediction are separate. Repeat with short and long prompts, reporting their token counts and cache conditions. A run with `--golden` fails on any prompt or generated ID mismatch. An explicitly requested draft that falls back also fails the benchmark if there was room for a speculative step.
 
 ### Fixed weight windows
 
-The runtime maps the non-routed weights into the cDSP in windows of at most 64 MiB. A window that the cDSP cannot map stops publication, and the remaining records use heap copies. Up to 64 windows cover the 32-bit cDSP address space. There is no other fixed-weight byte limit. Each window maps 128 bytes after its last record, because the HVX kernels can read up to 127 bytes past a record. Without this tail, the last Q8_0 record of a window gave a cDSP TLB miss in `dense_int_matmul`.
+The runtime maps the non-routed weights into the cDSP in windows of at most 64 MiB. During the first ordinary prefill the host reads one window ahead in execution order. The DSP accepts a new window only at a matching weight request. MTP and an initial single-token forward load these weights synchronously. A window that the cDSP cannot map stops publication, and the remaining records use heap copies. Up to 64 windows cover the 32-bit cDSP address space. There is no other fixed-weight byte limit. Each window maps 128 bytes after its last record, because the HVX kernels can read up to 127 bytes past a record. Without this tail, the last Q8_0 record of a window gave a cDSP TLB miss in `dense_int_matmul`.
 
 ### Integer decode path
 
-A matrix command with one to six activation rows does not use HMX for these weights: the Q5_K vocabulary head, versioned Q8_0 and IQ4_XS matrices, the tiled Q2_K and Q4_K routed experts, and raw Q2_K, Q4_K, Q5_K, Q6_K, IQ2_XXS, IQ2_S, F32 and BF16 matrices. A tiled expert that the integer path declines (more than six rows or a non-finite row) is converted back to GGUF rows for the HMX path. This includes the expert projections with these types. The quantized kernels multiply the weight codes by two 8-bit passes of each activation row. The F32 and BF16 kernel uses float32 dot products. Each kernel reads the weights one time for all rows, on the worker threads. The output is not bit-equal to the HMX path. For the quantized weights, a non-finite activation row uses the HMX path.
+The integer decode kernels process up to six finite activation rows per group for the Q5_K vocabulary head, tiled Q8_0 and IQ4_XS matrices and tiled Q2_K, Q3_K and Q4_K projections. Verification and replay reuse each weight panel across as many as four groups. Aligned Q3_K projections unpack each code vector once for all 24 rows. F32 and BF16 kernels accumulate in float32. Prefill batches wider than six rows keep the HMX path for supported tiles. The integer and HMX paths can differ numerically. Use the same target path when checking draft acceptance.
 
 `tests/model/q5-head-int.sh`, `tests/model/dense-int.sh`, `tests/model/k-int.sh`, `tests/model/k-tile.sh`, `tests/model/iq2-int.sh`, and `tests/model/float-dot.sh` check the kernels in the v81 simulator. They need `QX_TOOLS_ROOT` and Docker.
 
-On the OPPO CPH2765, one decode step with one row took 6.70 s with this path and 14.27 s with the HMX path, with equal output text for a five-prediction benchmark. Prefill does not change.
+The v81 simulator provides kernel-level correctness and cycle counts. Compare end-to-end throughput on the phone with the benchmark above.
 
 ## Export the device weights
 

@@ -27,24 +27,52 @@ static inline void hyper_rms_finish(const float *in, float *out, const float *we
     for (; i < n; ++i) out[i] = in[i]*scale*weight[i];
 }
 
-/* The sum of squares of n values. */
-static inline float hyper_squares(const float *in, unsigned n) {
-    float sum = 0;
-    unsigned i = 0;
+/* Reductions over FP32 channels. Both inputs may refer to the same row. */
+static inline float hyper_dot(const float *a,const float *b,unsigned n) {
+    float sum=0;
+    unsigned i=0;
 #if defined(__HVX__)
-    HVX_Vector acc = Q6_V_vzero();
-    for (; i + 32 <= n; i += 32) {
-        HVX_Vector v = qx_hvx_load(in + i);
-        acc = Q6_Vsf_vadd_VsfVsf(acc, Q6_Vsf_vmpy_VsfVsf(v, v));
-    }
-    sum = hyper_total(acc);
+    HVX_Vector acc=Q6_V_vzero();
+    for (;i+32<=n;i+=32)
+        acc=Q6_Vsf_vadd_VsfVsf(acc,Q6_Vsf_vmpy_VsfVsf(qx_hvx_load(a+i),qx_hvx_load(b+i)));
+    sum=hyper_total(acc);
 #endif
-    for (; i < n; ++i) sum += in[i]*in[i];
+    for (;i<n;++i) sum+=a[i]*b[i];
     return sum;
+}
+static inline float hyper_squares(const float *in,unsigned n) {
+    return hyper_dot(in,in,n);
+}
+
+static inline void row_scale(float *out,const float *in,float scale,unsigned n) {
+    unsigned i=0;
+#if defined(__HVX__)
+    HVX_Vector weight=qx_hvx_float(scale);
+    for (;i+32<=n;i+=32)
+        qx_hvx_store(out+i,Q6_Vsf_vmpy_VsfVsf(weight,qx_hvx_load(in+i)));
+#endif
+    for (;i<n;++i) out[i]=scale*in[i];
+}
+
+/* RoPE rotates two contiguous halves, 32 lanes for QSA and 64 for the draft. */
+static inline void row_rotate(float *v,const float *cosine,const float *sine,unsigned half) {
+    unsigned i=0;
+#if defined(__HVX__)
+    for (;i+32<=half;i+=32) {
+        HVX_Vector x=qx_hvx_load(v+i),y=qx_hvx_load(v+half+i);
+        HVX_Vector c=qx_hvx_load(cosine+i),s=qx_hvx_load(sine+i);
+        qx_hvx_store(v+i,Q6_Vsf_vsub_VsfVsf(Q6_Vsf_vmpy_VsfVsf(c,x),Q6_Vsf_vmpy_VsfVsf(s,y)));
+        qx_hvx_store(v+half+i,Q6_Vsf_vadd_VsfVsf(Q6_Vsf_vmpy_VsfVsf(s,x),Q6_Vsf_vmpy_VsfVsf(c,y)));
+    }
+#endif
+    for (;i<half;++i) {
+        float x=v[i],y=v[i+half],c=cosine[i],s=sine[i];
+        v[i]=c*x-s*y;v[i+half]=s*x+c*y;
+    }
 }
 
 /* in += injection*result. Returns the sum of squares of the new in. */
-static inline float hyper_inject(float *in, float injection, const float *result, unsigned n) {
+static inline __attribute__((always_inline)) float hyper_inject(float *in, float injection, const float *result, unsigned n) {
     float sum = 0;
     unsigned i = 0;
 #if defined(__HVX__)
@@ -64,11 +92,11 @@ static inline float hyper_inject(float *in, float injection, const float *result
 }
 
 /* mixed[i] = sum over the 4 heads h of 0.25*sigmoid(up[h*n+i])*norm[h*n+i]. */
-static inline void hyper_mix(const float *up, const float *norm, float *mixed, unsigned n) {
-    unsigned i = 0;
+static inline void hyper_mix_range(const float *up, const float *norm, float *mixed, unsigned n,
+                                   unsigned i, unsigned end) {
 #if defined(__HVX__)
     HVX_Vector quarter = qx_hvx_float(0.25f);
-    for (; i + 32 <= n; i += 32) {
+    for (; i + 32 <= end; i += 32) {
         HVX_Vector acc = Q6_V_vzero();
         for (unsigned h = 0; h < 4; ++h) {
             HVX_Vector gate = Q6_Vsf_vmpy_VsfVsf(quarter, qx_sigmoid_hvx(qx_hvx_load(up + h*n + i)));
@@ -77,10 +105,14 @@ static inline void hyper_mix(const float *up, const float *norm, float *mixed, u
         qx_hvx_store(mixed + i, acc);
     }
 #endif
-    for (; i < n; ++i) {
+    for (; i < end; ++i) {
         mixed[i] = 0;
         for (unsigned h = 0; h < 4; ++h) mixed[i] += 0.25f*qx_sigmoid(up[h*n+i])*norm[h*n+i];
     }
+}
+
+static inline void hyper_mix(const float *up, const float *norm, float *mixed, unsigned n) {
+    hyper_mix_range(up, norm, mixed, n, 0, n);
 }
 
 /* x[i] = qx_silu(x[i]*0.25) for n values. */

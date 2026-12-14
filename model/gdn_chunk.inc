@@ -8,6 +8,7 @@ typedef struct {
     };
     float kt[GDN_WIDTH][GDN_TOKENS];
     float kk[GDN_TOKENS][GDN_TOKENS],qk[GDN_TOKENS][GDN_TOKENS];
+    float shared_qk[GDN_TOKENS][GDN_TOKENS];
     float delta[GDN_TOKENS][GDN_WIDTH],out[GDN_TOKENS][GDN_WIDTH];
 } gdn_chunk_scratch;
 
@@ -24,12 +25,14 @@ static void gdn_update_chunk(delta_cache *cache,const float *w,unsigned pos,toke
     for (unsigned j=0;j<QG_CHUNK;++j) { rows[j]=first+j; rows[QG_CHUNK+j]=second+j; }
     gdn_prepare(cache,w,pos,QG_CHUNK,first);
     gdn_prepare(cache,w,pos+QG_CHUNK,QG_CHUNK,second);
-    for (unsigned h=0;h<32;++h) {
+    /* Tiny grants cannot keep all heads resident. Reuse the Gram matrices
+       for both value heads and apply their different decay masks separately. */
+    for (unsigned g=0;g<16;++g) for (unsigned h=g;h<32;h+=16) {
         float beta[GDN_TOKENS],decay[GDN_TOKENS],prefix[GDN_TOKENS];
         float carry=1;
         for (unsigned j=0;j<GDN_TOKENS;++j) {
             token_row *r=rows[j];
-            const float *q=r->qkv+(h%16)*GDN_WIDTH,*k=q+2048;
+            const float *q=r->qkv+g*GDN_WIDTH,*k=q+2048;
             beta[j]=qx_sigmoid(r->ba[h]);
             decay[j]=gdn_decay(a[h],r->ba[32+h]+dt[h]);
             prefix[j]=(carry*=decay[j]);
@@ -38,7 +41,9 @@ static void gdn_update_chunk(delta_cache *cache,const float *w,unsigned pos,toke
             for (unsigned d=0;d<GDN_WIDTH;++d) s->kt[d][j]=k[d];
         }
         float *state=cache->memory[h][0];
-        qx_dsp_gdn_matmul_pair(ctx,GDN_TOKENS,GDN_TOKENS,GDN_WIDTH,s->k[0],s->q[0],s->kt[0],s->kk[0],s->qk[0]);
+        if (h==g)
+            qx_dsp_gdn_matmul_pair(ctx,GDN_TOKENS,GDN_TOKENS,GDN_WIDTH,s->k[0],s->q[0],s->kt[0],s->kk[0],s->shared_qk[0]);
+        memcpy(s->qk,s->shared_qk,sizeof(s->qk));
         qx_dsp_gdn_matmul_pair(ctx,GDN_TOKENS,GDN_WIDTH,GDN_WIDTH,s->k[0],s->q[0],state,s->delta[0],s->out[0]);
         for (unsigned j=0;j<GDN_TOKENS;++j) {
             const float *v=rows[j]->qkv+4096+h*GDN_WIDTH;
