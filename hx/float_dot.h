@@ -75,6 +75,12 @@ static inline __attribute__((always_inline)) void float_dot_matmul_rows(unsigned
                                     const float *x, unsigned m, float *out, size_t stride) {
     const unsigned row_bytes = type == 30 ? 2*k : 4*k;
     unsigned r = 0;
+    /* Skip prefetch for the short BF16 up projection. Its fixed depth
+       lets the compiler schedule all four vector pairs together. */
+    if (type == 30 && k == 256) {
+        for (; r+2 <= n; r += 2, raw += 2*row_bytes)
+            qx_float_dots(30, 2, 256, raw, x, m, out + r, stride);
+    }
     for (; r+2 <= n; r += 2, raw += 2*row_bytes) {
         if (r%8 == 0 && r+8 < n) qx_int_fetch(raw + 8*(size_t)row_bytes, (n-r-8 < 8 ? n-r-8 : 8)*(size_t)row_bytes);
         qx_float_dots(type, 2, k, raw, x, m, out + r, stride);
@@ -88,7 +94,19 @@ static inline void float_dot_matmul(unsigned type, unsigned n, unsigned k, const
 #define FLOAT_F32(M) float_dot_matmul_rows(0, n, k, raw, x, M, out, stride)
 #define FLOAT_BF16(M) float_dot_matmul_rows(30, n, k, raw, x, M, out, stride)
     if (type == 0) QX_INT_ROWS(m, FLOAT_F32, x, k, out, stride);
-    else QX_INT_ROWS(m, FLOAT_BF16, x, k, out, stride);
+    else {
+        /* Four rows keep long BF16 dots in registers. Leave the final
+           two to five rows to the existing fixed-size kernels. */
+        if (k >= 2048) {
+            while (m >= 6) {
+                FLOAT_BF16(4);
+                m -= 4;
+                x += 4*k;
+                out += 4*stride;
+            }
+        }
+        QX_INT_ROWS(m, FLOAT_BF16, x, k, out, stride);
+    }
 #undef FLOAT_F32
 #undef FLOAT_BF16
 }
