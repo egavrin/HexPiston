@@ -126,7 +126,7 @@ def main():
     ap.add_argument("--remote", required=True, help="directory containing the matching executable, skel and tokenizer")
     ap.add_argument("--pack", required=True)
     ap.add_argument("--cache-mib", type=int, help="routed expert budget in MiB, from 720 to 5760 in steps of 40")
-    ap.add_argument("--draft", help="remote QXDFL2 draft pack (Q8_0 v1 or Q4_K v2)")
+    ap.add_argument("--draft", help="remote QXDFL2 draft pack (Q8_0 v1 or Q4_K v2). Without it the target runs alone")
     ap.add_argument("--prompt", required=True, type=Path, help="raw UTF-8 file, including any trailing newline")
     ap.add_argument("--count", type=int, default=33, help="total predictions, including the one from prefill")
     ap.add_argument("--out", required=True, type=Path)
@@ -143,11 +143,10 @@ def main():
         sys.exit(f"expected the OPPO CPH2765 / SM8850, found {model}")
     prompt = args.prompt.read_bytes()
     cwd = shlex.quote(args.remote)
-    draft = f"export QX_DFLASH_PACK={shlex.quote(args.draft)} && " if args.draft else ""
-    cache = f"export QX_EXPERT_CACHE_MIB={args.cache_mib} && " if args.cache_mib else ""
-    command = (f"cd {cwd} && export ADSP_LIBRARY_PATH=$PWD && {draft}{cache}exec " +
-               shlex.join(["./qx-run", "benchmark", args.pack, "tiktoken.model",
-                           "4096", "32", str(args.count), prompt.decode("utf-8")]))
+    command = (f"cd {cwd} && export ADSP_LIBRARY_PATH=$PWD && exec " +
+               shlex.join(["./qx-run", "benchmark", args.pack, args.draft or "-", "tiktoken.model",
+                           "4096", "32", str(args.count), prompt.decode("utf-8")] +
+                          ([str(args.cache_mib)] if args.cache_mib else [])))
     args.out.mkdir(parents=True, exist_ok=False)
     (args.out / "prompt.txt").write_bytes(prompt)
     (args.out / "run.sh").write_text(command + "\n")

@@ -31,6 +31,9 @@ typedef struct {
 } qx_model_stats;
 /* The caller owns the device pack (qx_pack_open) and the exclusive DSP session, and closes the pack after
    the model. Layer range is inclusive. Context must be 4096. Layers must be 0..39. */
+/* Benchmarks only: request a routed expert budget of 720 to 5760 MiB in steps of 40 before open. 0 sizes it
+   from free memory. */
+void qx_model_cache_budget(unsigned mib);
 int qx_model_open(qx_model **out, qx_pack *pack, qx_hmx *hmx,
                   unsigned context, unsigned first_layer, unsigned last_layer);
 /* Optional DFlash2. The caller keeps the companion pack alive through

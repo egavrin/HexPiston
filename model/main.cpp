@@ -331,13 +331,16 @@ void write_prefill_capture(qx_model *model,const char *path,unsigned layer) {
 #endif
 void generate(char **args,bool fixed_count) {
     auto start=Clock::now();
-    /* PACK TIKTOKEN_MODEL CONTEXT PANEL COUNT TEXT */
+    /* PACK DRAFT_PACK TIKTOKEN_MODEL CONTEXT PANEL COUNT TEXT */
     constexpr unsigned context=QG_CONTEXT,panel=QG_CHUNK;
-    if (integer(args[2],1,QG_CONTEXT)!=context || integer(args[3],1,QG_SLAB_MAX)!=panel)
+    if (integer(args[3],1,QG_CONTEXT)!=context || integer(args[4],1,QG_SLAB_MAX)!=panel)
         throw std::runtime_error("production requires context 4096 and panel 32");
-    unsigned cap=integer(args[4],1,context);
+    unsigned cap=integer(args[5],1,context);
+    /* Only the fixed-count benchmark may run the target alone, as the reference for the draft output. */
+    const char *draft_path=std::strcmp(args[1],"-")?args[1]:nullptr;
+    if (!draft_path && !fixed_count) throw std::runtime_error("generate requires a DFlash2 draft pack");
     Session s;
-    std::packaged_task prepare_prompt([path=args[1],text=args[5],context,cap] {
+    std::packaged_task prepare_prompt([path=args[2],text=args[6],context,cap] {
         std::unique_ptr<qx_tokenizer,decltype(&qx_tokenizer_close)> tok(qx_tokenizer_open(path),&qx_tokenizer_close);
         if (!tok) throw std::runtime_error("cannot open released tokenizer");
         size_t bytes=std::strlen(text);
@@ -380,9 +383,9 @@ void generate(char **args,bool fixed_count) {
     if (transport_error) std::rethrow_exception(transport_error);
     auto graph_start=Clock::now();
     s.open_graph(context,0,39);
-    if (const char *path=std::getenv("QX_DFLASH_PACK"); path && *path) {
+    if (draft_path) {
         char error[256]={};
-        if (qx_df_open(path,&s.draft,error,sizeof(error))) throw std::runtime_error(error);
+        if (qx_df_open(draft_path,&s.draft,error,sizeof(error))) throw std::runtime_error(error);
         check(qx_model_dflash_enable(s.model,s.draft),"install DFlash2 weights");
         const char *format=qx_df_layer_bytes(s.draft)==QX_DF_Q4_LAYER_BYTES?"q4k":"q8";
         std::fprintf(stderr,"draft=dflash2_%s max_verify_rows=%u\n",format,(unsigned)QX_DF_VERIFY);
@@ -445,11 +448,13 @@ void generate(char **args,bool fixed_count) {
 }
 int main(int argc,char **argv) {
     try {
-        if (argc==8 && !std::strcmp(argv[1],"generate")) generate(argv+2,false);
-        else if (argc==8 && !std::strcmp(argv[1],"benchmark")) generate(argv+2,true);
-        else throw std::runtime_error("usage: qx-run generate PACK TIKTOKEN_MODEL 4096 32 MAX_NEW RAW_TEXT\n"
-                                     "       qx-run benchmark PACK TIKTOKEN_MODEL 4096 32 FIXED_COUNT RAW_TEXT\n"
-                                     "Write PACK with qx-pack build.");
+        if (argc==9 && !std::strcmp(argv[1],"generate")) generate(argv+2,false);
+        else if ((argc==9 || argc==10) && !std::strcmp(argv[1],"benchmark")) {
+            if (argc==10) qx_model_cache_budget(integer(argv[9],720,5760));
+            generate(argv+2,true);
+        } else throw std::runtime_error("usage: qx-run generate PACK DRAFT_PACK TIKTOKEN_MODEL 4096 32 MAX_NEW RAW_TEXT\n"
+                                       "       qx-run benchmark PACK DRAFT_PACK|- TIKTOKEN_MODEL 4096 32 FIXED_COUNT RAW_TEXT [CACHE_MIB]\n"
+                                       "Write PACK with qx-pack build. The benchmark runs the target alone with -.");
     } catch (const std::exception &e) { std::fprintf(stderr,"%s\n",e.what()); return 1; }
     return 0;
 }

@@ -52,8 +52,7 @@ int qx_hmx_command(qx_hmx *s,uint32_t op,const void *in,size_t ni,void *out,size
     ++init_calls;return init_error;
 }
 static void open_case(const char *limit,const char *meminfo,unsigned supported,unsigned expected,unsigned init) {
-    if (limit) assert(!setenv("QX_EXPERT_CACHE_MIB",limit,1));
-    else assert(!unsetenv("QX_EXPERT_CACHE_MIB"));
+    qx_model_cache_budget(limit?(unsigned)atoi(limit):0);
     init_error=init;memory=meminfo;threshold=supported;failures=init_calls=0;
     qx_model *model=NULL;
     int rc=qx_model_open(&model,(qx_pack *)&token,(qx_hmx *)&token,QG_CONTEXT,0,39);
@@ -82,9 +81,10 @@ static void open_case(const char *limit,const char *meminfo,unsigned supported,u
     if (supported<18 || (expected==51 && limit && !strcmp(limit,"4480"))) assert(failures);
 }
 int main(void) {
-    open_case(NULL,"MemTotal: 16225052 kB\nMemAvailable: 10485760 kB\n",144,112,0);
-    open_case(NULL,"MemAvailable: 6291456 kB\n",144,51,0);
-    open_case(NULL,"MemAvailable: 4194304 kB\n",144,18,0);
+    open_case(NULL,"MemTotal: 16225052 kB\nMemAvailable: 10485760 kB\n",144,144,0);
+    open_case(NULL,"MemAvailable: 6291456 kB\n",144,102,0);
+    open_case(NULL,"MemAvailable: 4194304 kB\n",144,51,0);
+    open_case(NULL,"MemAvailable: 2097152 kB\n",144,18,0);
     open_case(NULL,"MemTotal: 12000000 kB\n",144,51,0);
     open_case(NULL,NULL,144,51,0);
     open_case("2040",NULL,144,51,0);
@@ -99,7 +99,8 @@ int main(void) {
     open_case("4480",NULL,51,51,0);
     open_case("4480",NULL,17,0,0);
     open_case("2040",NULL,144,51,71);
-    const char *invalid[]={"-1","0","719","721","2040x","999999999999999999999","5800"};
+    /* The CLI rejects text that is not a number from 720 to 5760. */
+    const char *invalid[]={"719","721","5800"};
     for (unsigned i=0;i<sizeof(invalid)/sizeof(*invalid);++i) open_case(invalid[i],NULL,144,0,0);
     puts("PASS expert budgets, mapping fallbacks, exact unmap and graph initialization failure");
 }

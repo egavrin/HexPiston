@@ -36,14 +36,11 @@ def save(path, data):
 def run(args, binary, prompt, out, mode, golden, revision):
     out.mkdir()
     (out / "prompt.txt").write_bytes(prompt)
-    cmd = [str(binary), "benchmark", str(args.pack), str(args.tokenizer),
-           "4096", "32", str(args.count), prompt.decode("utf-8")]
-    settings = dict(OMP_NUM_THREADS=str(args.threads), OMP_WAIT_POLICY="ACTIVE",
-                    QX_EXPERT_CACHE_MIB=str(args.cache_mib))
+    cmd = [str(binary), "benchmark", str(args.pack), str(args.draft) if mode == "draft" else "-", str(args.tokenizer),
+           "4096", "32", str(args.count), prompt.decode("utf-8"), str(args.cache_mib)]
+    settings = dict(OMP_NUM_THREADS=str(args.threads), OMP_WAIT_POLICY="ACTIVE")
     if args.target_routes:
         settings["QX_LOOPBACK_ROUTES"] = str(out / "routes.txt")
-    if mode == "draft":
-        settings["QX_DFLASH_PACK"] = str(args.draft)
     env = {k: v for k, v in os.environ.items() if not k.startswith("QX_")}
     record = dict(revision=revision, mode=mode, command=shlex.join(cmd), environment=settings,
                   expected=dict(predictions=args.count, match=golden["mode"] if golden else None),

@@ -16,13 +16,13 @@ lines = Path(sys.argv[1]).read_text().splitlines()
 rows = [line for line in lines if line.startswith("generated[")]
 ids = [int(m[1]) for line in rows
        if (m := re.fullmatch(r"generated\[(\d+)\]=1 elapsed_s=\d+\.\d{6}", line))]
-# EOS, eleven fixed-count target runs, one verified batch, and draft EOS.
-expected = [0] + list(range(4)) * 12 + [0]
+# Eleven fixed-count target runs, one verified batch, and draft EOS.
+expected = list(range(4)) * 12 + [0]
 if len(rows) != len(expected) or ids != expected:
     sys.exit(f"expected {len(expected)} separate token records, saw {len(rows)} lines and {len(ids)} valid records")
 if any(lines.count(f"draft=dflash2_{kind} max_verify_rows=24") != 1 for kind in ("q8", "q4k")):
     sys.exit("missing draft header or merged records")
-print("PASS CLI emitted 50 complete token records")
+print("PASS CLI emitted 49 complete token records")
 PY
 python3 -B tests/dflash/rounds.py
 clang++ -std=c++17 "$@" "${flags[@]}" -c weights/qx_weights.cpp -o "$work/weights.o"

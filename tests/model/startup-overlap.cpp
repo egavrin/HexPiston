@@ -43,19 +43,20 @@ void meet_tokenizer() {
     assert(startup_changed.wait_for(lock,std::chrono::seconds(5),[]{ return tokenizer_entered; }));
 }
 
-void run_startup(Prompt prompt_input,Open open_result,const char *expected,unsigned tokens=1,bool fixed=false) {
+void run_startup(Prompt prompt_input,Open open_result,const char *expected,unsigned tokens=1,bool fixed=false,
+                 bool drafting=false) {
     prompt_tokens=tokens;
     slab_tokens=slabs=targets=draft_steps=draft_enabled=draft_closed=0;
     open_entered=transport_entered=tokenizer_entered=encode_finished=graph_entered=transport_closed=false;
     prompt_case=prompt_input;
     open_case=open_result;
     char pack[]="pack",vocab[]="vocab",context[]="4096",chunk[]="32",cap[]="4";
+    char draft[]="draft.qxdf",none[]="-";
     char prompt[]={prompt_case==Prompt::malformed ? '\xff' : 'x','\0'};
-    char *args[]={pack,vocab,context,chunk,cap,prompt};
+    char *args[]={pack,drafting?draft:none,vocab,context,chunk,cap,prompt};
     try {
         generate(args,fixed);
         assert(slabs==1 && slab_tokens==tokens);
-        bool drafting=std::getenv("QX_DFLASH_PACK")!=nullptr;
         assert(draft_enabled==drafting && draft_closed==drafting);
         assert(targets==(fixed && !drafting?3u:0u));
         assert(draft_steps==(fixed && drafting?1u:0u));
@@ -168,6 +169,7 @@ int qx_model_dflash_step(qx_model *m,uint32_t anchor,unsigned remaining,int stop
     for (unsigned i=0;i<3;++i) ids[i]=1;
     return 0;
 }
+void qx_model_cache_budget(unsigned) { std::abort(); }
 int qx_model_mtp_enable(qx_model *) { std::abort(); }
 int qx_model_mtp_step(qx_model *,uint32_t,unsigned,unsigned,int,uint32_t[5],unsigned *) { std::abort(); }
 int qx_model_forward(qx_model *,const uint32_t *,unsigned,const float *,float *,float *) { std::abort(); }
@@ -186,18 +188,14 @@ int qx_model_dsp_memory(qx_model *,uint64_t *,uint64_t *) { return 0; }
 int qx_model_dsp_vtcm(qx_model *,uint64_t *) { return 0; }
 
 int main() {
-    unsetenv("QX_DFLASH_PACK");
-    run_startup(Prompt::valid,Open::valid,nullptr);
     for (unsigned tokens:{1u,2u,6u,7u,31u,32u,33u,64u,2048u,2049u,4092u})
         run_startup(Prompt::valid,Open::valid,nullptr,tokens,true);
-    setenv("QX_DFLASH_PACK","draft.qxdf",1);
-    run_startup(Prompt::valid,Open::valid,nullptr,77,true);
-    run_startup(Prompt::valid,Open::valid,nullptr,1,false);
-    unsetenv("QX_DFLASH_PACK");
+    run_startup(Prompt::valid,Open::valid,nullptr,77,true,true);
+    run_startup(Prompt::valid,Open::valid,nullptr,1,false,true);
     const auto transport_error="cDSP session failed rc="+std::to_string(EIO);
-    run_startup(Prompt::valid,Open::fastrpc_failure,transport_error.c_str());
-    run_startup(Prompt::missing_tokenizer,Open::valid,"cannot open released tokenizer");
-    run_startup(Prompt::missing_tokenizer,Open::fastrpc_failure,"cannot open released tokenizer");
-    run_startup(Prompt::malformed,Open::weight_failure,"empty prompt or requested tokens exceed context");
+    run_startup(Prompt::valid,Open::fastrpc_failure,transport_error.c_str(),1,false,true);
+    run_startup(Prompt::missing_tokenizer,Open::valid,"cannot open released tokenizer",1,false,true);
+    run_startup(Prompt::missing_tokenizer,Open::fastrpc_failure,"cannot open released tokenizer",1,false,true);
+    run_startup(Prompt::malformed,Open::weight_failure,"empty prompt or requested tokens exceed context",1,false,true);
     std::puts("startup overlap checks passed");
 }

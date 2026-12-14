@@ -88,16 +88,13 @@ static int free_cache(qx_model *m) {
     return failed;
 }
 /* One extent per layer, fixed for the lifetime of the DSP graph. Reserve
-   4 GiB for fixed windows, the optional draft, state, slabs and Android.
-   The default ceiling holds about 102 v5 records per layer on average. */
+   2 GiB for fixed windows, the draft, state, slabs and Android. The
+   5,760 MiB ceiling holds about 131 v5 records per layer on average. */
+static unsigned cache_request;
+/* For benchmarks that compare runs at one budget. Generation always sizes the cache from free memory. */
+void qx_model_cache_budget(unsigned mib) { cache_request=mib; }
 static unsigned cache_layer_mib(void) {
-    const char *setting=getenv("QX_EXPERT_CACHE_MIB");
-    if (setting && *setting) {
-        size_t len=strlen(setting);
-        if (len>4 || strspn(setting,"0123456789")!=len) return 0;
-        unsigned mib=(unsigned)strtoul(setting,NULL,10);
-        return mib>=720 && mib<=5760 && !(mib%40)?mib/40:0;
-    }
+    if (cache_request) return cache_request>=720 && cache_request<=5760 && !(cache_request%40)?cache_request/40:0;
     FILE *f=fopen("/proc/meminfo","r");
     if (!f) return 51;
     char line[160];
@@ -108,9 +105,9 @@ static unsigned cache_layer_mib(void) {
     fclose(f);
     if (!found) return 51;
     unsigned long long available=kib/1024;
-    if (available<=4096+720) return 18;
-    if (available>=4096+4480) return 112;
-    return (unsigned)(available-4096)/40;
+    if (available<=2048+720) return 18;
+    if (available>=2048+5760) return 144;
+    return (unsigned)(available-2048)/40;
 }
 /* A larger working set benefits more from an extra slot at some layers
    than at others. tests/model/loopback/cache-profile.py generates these
@@ -141,7 +138,7 @@ static void size_cache_extents(routed_cache *c,unsigned mean,int balanced) {
 static int open_cache(qx_model *m) {
     unsigned share=cache_layer_mib();
     if (!share) {
-        fprintf(stderr,"QX_EXPERT_CACHE_MIB must be a multiple of 40 from 720 to 5760\n");
+        fprintf(stderr,"the cache budget must be a multiple of 40 from 720 to 5760 MiB\n");
         return -1;
     }
     int balanced=share>26 && share<144 && !strcmp(qx_pack_variant(m->pack),"dense-q3k");

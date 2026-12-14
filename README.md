@@ -102,9 +102,9 @@ tools/build-android.sh full
 
 For an existing Android tokenizer archive, run `tools/build-android.sh full /absolute/path/to/libqx_tokenizer.a`. The full build checks for all three graph sources and the archive before compilation.
 
-The full build targets Android API 31 and cDSP v81. The context holds 4,096 tokens including the requested output. Prefill uses 32-row panels and tries to group each layer's experts across the whole prompt. If the larger slab allocation fails it retries with 2,048 rows. Eight reader threads service routed expert cache misses. Greedy decoding runs the target alone by default.
+The full build targets Android API 31 and cDSP v81. The context holds 4,096 tokens including the requested output. Prefill uses 32-row panels and tries to group each layer's experts across the whole prompt. If the larger slab allocation fails it retries with 2,048 rows. Eight reader threads service routed expert cache misses. Greedy decoding verifies DFlash2 drafts with the target. Only the fixed-count benchmark can run the target alone.
 
-The automatic cache budget uses `MemAvailable` less 4 GiB, rounded down in 40 MiB steps and clamped to 720–4,480 MiB. It starts at 2,040 MiB if the kernel does not report available memory. Set `QX_EXPERT_CACHE_MIB` on the phone, or pass `--cache-mib` to the benchmark driver, to request 720–5,760 MiB in steps of 40. Larger caches can increase memory pressure and slow startup.
+The cache budget uses `MemAvailable` less 2 GiB, rounded down in 40 MiB steps and clamped to 720–5,760 MiB. It starts at 2,040 MiB if the kernel does not report available memory. Generation has no setting for it. Only the fixed-count benchmark accepts a budget, as its last argument or through `--cache-mib` of the benchmark driver, so that two runs compare at one size.
 
 The v5 runtime [divides the budget among layers](tests/model/throughput.md#expert-cache-calibration) according to measured reuse. If a mapping fails, it tries equal shares before reducing the total. Compare both `expert_cache_mib` and `split` in the logs.
 
@@ -119,13 +119,14 @@ adb -t "$ANDROID_TRANSPORT_ID" shell 'cd /data/local/tmp/hexpiston-v81 && chmod 
     w=/data/local/tmp/qwen4-hexagon-weights && s="$w/Qwen4-35B-A3B-Q2_K" &&
     pack="$w/Qwen4-35B-A3B-device-v5-q3k.qxpack" &&
     { test -f "$pack" || ./qx-pack build "$s-00001-of-00003.gguf" "$s-00002-of-00003.gguf" "$s-00003-of-00003.gguf" "$w/mtp-Qwen4-35B-A3B-Q4_0.gguf" "$pack"; } &&
-    ADSP_LIBRARY_PATH=$PWD ./qx-run generate $pack tiktoken.model 4096 32 8 "The capital of France is"'
+    draft=$PWD/Qwen4-35B-A3B-DFlash2-Q4_K-v2.qxdf &&
+    ADSP_LIBRARY_PATH=$PWD ./qx-run generate $pack $draft tiktoken.model 4096 32 8 "The capital of France is"'
 ```
 
 The final arguments specify the required context and panel values, maximum new tokens, and raw prompt text. Normal generation stops at either end-of-sequence (EOS) token. The benchmark includes EOS IDs and continues through them. The first prediction follows prefill.
 
 ```text
-qx-run benchmark PACK TIKTOKEN_MODEL 4096 32 33 RAW_TEXT
+qx-run benchmark PACK DRAFT_PACK|- TIKTOKEN_MODEL 4096 32 33 RAW_TEXT [CACHE_MIB]
 ```
 
 Converting the four pinned sources on Linux produced a 25,869,839,232-byte pack with SHA-256 `6cd51471d4562d116d8e6525f9afe29b3086a7cecf05c672042f71e642a73174`. The dense v5 pack contains all 912 tensors. It keeps Q2_K gate and up projections, converts routed down projections from Q4_K to Q3_K, and stores them as 32-row tiles. It retains Q8_0 shared experts. Selected attention and GDN matrices use Q3_K, other eligible matrices use Q4_K, and the vocabulary head uses Q5_K. See `qxp_layout` in [weights/qx_pack.cpp](weights/qx_pack.cpp). These conversions can change predictions relative to the source GGUF. `qx-pack check` compares the entire pack against a fresh conversion.
@@ -161,7 +162,7 @@ printf '%s  %s\n' 7587b40b64f8c69a0c107e793544dde9e51e87070700a0926cf56231c16062
 
 For the Q8_0 pack, omit `--q4-k` and use the second filename and checksum above.
 
-Set `QX_DFLASH_PACK` on the device to use speculative decoding. The neural draft reads five intermediate target features and proposes up to five tokens after the anchor. The target verifies every proposal and emits only its own predictions. A mismatch commits the verified prefix or rewinds and replays the accepted input rows. A one-token tail uses ordinary decode.
+`qx-run generate` takes the draft pack as its second argument and always uses speculative decoding. The neural draft reads five intermediate target features and proposes up to five tokens after the anchor. The target verifies every proposal and emits only its own predictions. A mismatch commits the verified prefix or rewinds and replays the accepted input rows. A one-token tail uses ordinary decode.
 
 When the last 24 tokens including the anchor match an earlier passage, the target can verify up to 24 rows at once. The earlier passage must contain the whole proposed continuation before the current position. A 12-token match can supply up to six rows. A six-token match can extend a short neural draft when the earlier passage agrees with the retained predictions, including at least the first one. Otherwise an uncertain first proposal triggers ordinary decode.
 
@@ -169,15 +170,13 @@ In stderr, `dflash_round` reports emitted tokens and `lookup=1` marks a history 
 
 ```sh
 adb -t "$ANDROID_TRANSPORT_ID" shell 'cd /data/local/tmp/hexpiston-v81 &&
-    export ADSP_LIBRARY_PATH=$PWD QX_DFLASH_PACK=$PWD/Qwen4-35B-A3B-DFlash2-Q4_K-v2.qxdf &&
-    ./qx-run generate /data/local/tmp/qwen4-hexagon-weights/Qwen4-35B-A3B-device-v5-q3k.qxpack tiktoken.model 4096 32 64 "The capital of France is"'
+    export ADSP_LIBRARY_PATH=$PWD &&
+    ./qx-run generate /data/local/tmp/qwen4-hexagon-weights/Qwen4-35B-A3B-device-v5-q3k.qxpack Qwen4-35B-A3B-DFlash2-Q4_K-v2.qxdf tiktoken.model 4096 32 64 "The capital of France is"'
 ```
 
 The draft scores frequent tokens and vocabulary ranges seen in the recent context. Confidence determines how many proposals reach verification. The target scores its full vocabulary.
 
 ### OPPO benchmarking
-
-For an [automated three-way comparison](tests/model/throughput.md#real-device-comparison), deploy the baseline and the new build in separate directories. The comparison keeps their cache budgets equal by default and saves each repeat separately.
 
 Run from the checkout that built the deployed host and DSP, with the same tokenizer and v5 pack for each run. Use a new output directory every time. The runner checks the CPH2765 and SM8850 identifiers and records the binary hashes, revision, command, raw UTF-8 prompt, generated bytes, logs, timestamps and token IDs.
 
