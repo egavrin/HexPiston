@@ -27,6 +27,8 @@ The phone ran each text with 3,340 input tokens and 129 predictions. Decode coun
 | README | `794d084` Q4_K | 308.63 / 301.98 / 315.84 / 301.67 | 28.14 / 27.88 / 28.19 / 27.34 |
 | README | `4775a6a` target alone | 316.26 | 9.02 |
 | README | `4775a6a` Q4_K | 312.09 / 300.75 | 28.33 / 26.86 |
+| README | `49434bd` target alone | 310.42 | 9.57 |
+| README | `49434bd` Q4_K | 315.65 | 29.65 |
 | Library log in Russian | `6b0dfd4` target alone | 292.32 | 9.31 |
 | Library log in Russian | `6b0dfd4` Q4_K | 298.38 / 300.04 | 11.19 / 11.45 |
 | Library log in Russian | `fa9c1af` Q4_K with lookup | 296.84 / 296.67 | 11.90 / 12.63 |
@@ -42,6 +44,8 @@ The phone ran each text with 3,340 input tokens and 129 predictions. Decode coun
 | Library log in Russian | `794d084` Q4_K | 312.46 / 306.27 / 303.92 | 13.88 / 12.90 / 12.80 |
 | Library log in Russian | `4775a6a` target alone | 311.18 | 9.60 |
 | Library log in Russian | `4775a6a` Q4_K | 306.47 / 308.56 | 13.13 / 13.31 |
+| Library log in Russian | `49434bd` target alone | 315.80 | 10.11 |
+| Library log in Russian | `49434bd` Q4_K | 298.06 | 12.63 |
 
 On `b21e858` the draft and lookup together sped up generation by **2.76–2.82× on the README** and **1.29–1.35× on the library log** relative to the target alone on that revision. The model continues the README instead of summarizing it. The last 122 predictions repeat a passage from the prompt. The library task produces an original report. Repeats are listed in chronological order. File cache and temperature varied.
 
@@ -58,9 +62,11 @@ At 5,200 MiB `b21e858` measured 286.44 / 28.50 on the README and 298.26 / 13.00 
 
 At 5,200 MiB, `794d084` reached 281.12 / 29.84 on the README and 304.08 / 13.74 on the Russian report. On the README, the larger cache reduced reads from 5.95 to 4.53 GB and time outside DSP calls from 746 to 494 ms. Minimum sampled `MemAvailable` fell from 2.89 to 2.22 GiB. The automatic cache limit remains 4,480 MiB.
 
-`4775a6a` schedules long BF16 dots in groups of four verifier rows. The 256-channel BF16 projection has a fixed inner loop. The reduction order stays the same. On the README, dense work per 24-row pass took 202.44 and 204.59 ms. The complete 128-token runs were 2.98–3.14× as fast as the target alone on the README and 1.37–1.39× as fast on the library log. The spread in I/O time exceeds the kernel gain. The 1,224-token case at 4,480 MiB measured 209.50 / 15.47. The short 77-token case at 2,040 MiB measured 33.15 / 11.39.
+`4775a6a` schedules long BF16 dots in groups of four verifier rows. The 256-channel BF16 projection has a fixed inner loop. The reduction order stays the same. On the README, dense work per 24-row pass took 202.44 and 204.59 ms. The first two 128-token runs were 2.98–3.14× as fast as the target alone on the README and 1.37–1.39× as fast on the library log. The spread in I/O time exceeds the kernel gain. The 1,224-token case at 4,480 MiB measured 209.50 / 15.47. The short 77-token case at 2,040 MiB measured 33.15 / 11.39.
 
-With 5,200 MiB, `4775a6a` measured **304.65 / 30.02** on the README and **307.41 / 13.34** on the library log. The README run took 4.263 s for 128 timed tokens. It read 4.53 GB during decode and left 2.14 GiB available at the lowest memory sample. The 30 tokens/s result is a single run with copied text and a manually increased cache.
+With 5,200 MiB, `4775a6a` measured **304.65 / 30.02** on the README and **307.41 / 13.34** on the library log. The README run took 4.263 s for 128 timed tokens. It read 4.53 GB during decode and left 2.14 GiB available at the lowest memory sample. That run used a manually increased cache and copied text.
+
+`49434bd` reuses the free space in the 164-byte expert wait to announce up to 104 future records in execution order for batches wider than six. A resume still pins at most 44 references. The host reserves space for demand before protecting the nearest future hits. On the README the first run read 5.42 GB during decode, down from 5.95 GB on `4775a6a`. The four 24-row passes averaged 904 MB and 424.5 RPCs each. The Russian run used only one to six rows per pass, so the longer list never applied. It read 6.34 GB and spent 1.30 s outside RPCs. The [CSV](results/oppo-prefill.csv) includes additional control runs on `4775a6a` to show the spread between processes.
 
 The 1,224-token case measured 205.06 / 14.30 tokens/s at `0efc936`, 207.76 / 15.27 at `bd78c2c` and 214.01 / 16.30 at `4ea1910`. The same 52 rounds spent 32.4, 27.7 and 23.4 ms per round outside DSP calls. All three runs read about 130 MB per round. Comparisons between individual runs include storage variability.
 
