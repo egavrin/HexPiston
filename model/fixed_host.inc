@@ -9,35 +9,14 @@ static int enumerate_fixed(qx_model *m) {
     }
     TRY(output_head(m));
     m->recording=0;
-    m->catalog->target_count=m->catalog->count;
-    if (m->mtp) {
-        const part norms[]={{"nextn.enorm.weight",1,QG_H},{"nextn.hnorm.weight",1,QG_X}};
-        TRY(parameters(m,QG_MTP_NORM,norms,2,0,NULL,0));
-        TRY(projection(m,"nextn.eh_proj.weight",0,QKV,RESULT,QG_H,2*QG_H));
-        TRY(mixer(m,"hc_attn",0));TRY(sparse_attention(m,0));TRY(mixer(m,"hc_ffn",0));
-        TRY(route_panel(m,NULL));
-        unsigned slot;TRY(ensure_expert(m,QG_EXPERTS,&slot));
-        TRY(mixer(m,"nextn.hc_head",1));
-    }
     return 0;
 }
-static int larger_record(const void *av,const void *bv) {
-    const fixed_record *a=av,*b=bv;
-    if (a->bytes!=b->bytes) return a->bytes>b->bytes?-1:1;
-    return (a->spec.key>b->spec.key)-(a->spec.key<b->spec.key);
-}
-static unsigned pack_windows(fixed_catalog *c,unsigned used[QG_WINDOWS],int reserve_stage) {
+static unsigned pack_windows(fixed_catalog *c,unsigned used[QG_WINDOWS]) {
     unsigned windows=0;
-    /* Keep first use in plan order for streaming. MTP must fit the target
-       before giving spare capacity to the optional draft. */
-    if (reserve_stage) {
-        unsigned first=c->target_count;
-        qsort(c->records,first,sizeof(c->records[0]),larger_record);
-        qsort(c->records+first,c->count-first,sizeof(c->records[0]),larger_record);
-    }
+    /* Keep first use in plan order for streaming. */
     for (unsigned i=0;i<c->count;++i) {
         fixed_record *r=c->records+i;r->window=QG_WINDOWS;
-        for (unsigned w=0;w<QG_WINDOWS-(unsigned)reserve_stage;++w) {
+        for (unsigned w=0;w<QG_WINDOWS;++w) {
             unsigned off=(used[w]+QG_WINDOW_ALIGN-1)&~(QG_WINDOW_ALIGN-1);
             if (r->bytes>QX_HMX_BANK_MAX_PAYLOAD-QG_WINDOW_TAIL-off) continue;
             r->offset=off;r->window=w;used[w]=off+r->bytes;
@@ -213,13 +192,6 @@ static int end_fixed(qx_model *m) {
         rc=qx_hmx_bank_close(&m->windows[m->stats.fixed_windows]);
     }
     const fixed_catalog *c=&load->catalog;
-    if (m->mtp_map_staging) {
-        uint64_t displaced[2]={0};
-        for (unsigned i=0;i<c->count;++i)
-            if (c->records[i].window>=m->stats.fixed_windows) displaced[i>=c->target_count]+=c->records[i].bytes;
-        fprintf(stderr,"mtp_stage_displaced_target_bytes=%llu mtp_stage_displaced_draft_bytes=%llu\n",
-                (unsigned long long)displaced[0],(unsigned long long)displaced[1]);
-    }
     for (unsigned i=0;i<2;++i) {
         free(load->scratch[i].dense);
         free(load->scratch[i].head);
@@ -241,15 +213,14 @@ static int prepare_fixed(qx_model *m,int stream) {
     m->loading=load;m->catalog=&load->catalog;m->recording=1;
     int rc=enumerate_fixed(m);
     m->stats=saved;m->catalog=NULL;m->recording=0;m->count=count;m->layer=layer;
-    m->mtp_map_staging=m->mtp!=0;
-    if (!rc) load->windows=pack_windows(&load->catalog,load->used,m->mtp_map_staging);
+    if (!rc) load->windows=pack_windows(&load->catalog,load->used);
     for (unsigned i=0;i<2 && load->windows;++i) {
         load->scratch[i].head=malloc(QX_Q5_HEAD_WINDOW*QX_Q5_HEAD_ROW_BYTES);
         load->scratch[i].dense=malloc(qx_dense_bytes(QX_DENSE_V1,8,QX_DENSE_PANEL,8192));
     }
     while (!rc) {
         rc=start_window(m,load);
-        if (rc || !load->count || (stream && !m->mtp)) break;
+        if (rc || !load->count || stream) break;
         rc=finish_window(m,load,0,0);
     }
     if (rc || !load->count) {

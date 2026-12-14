@@ -551,6 +551,7 @@ static int dense_int_route(qx_dsp_context *ctx,unsigned type,unsigned m,unsigned
     uint64_t start=qx_dsp_ticks();
     int ready;
     qx_int_row *rows=qx_rows_acquire(ctx->row_cache,QX_ROWS_INT,m,k,input,m*sizeof(*rows),&ready);
+    if (!rows && ctx->counters) ++ctx->counters->int_alloc_fallbacks;
     int prepared=rows && (ready || !qx_dsp_prepare_int_rows(ctx,input,m,k,rows));
     if (prepared) {
         int_panels job={type,n-tail,k,encoded,qx_dense_bytes(QX_DENSE_V1,type,WIDTH,k),rows,m,out,n,.dma=NULL,
@@ -808,6 +809,7 @@ int qx_dsp_q5_head_matmul(qx_dsp_context *ctx, const qx_q5_head_window *window,
     float *window_logits=integer && pick?(ctx->head_logits?ctx->head_logits:scratch):logits;
     qx_int_row *rows=integer && window_logits?qx_rows_acquire(ctx->row_cache,QX_ROWS_INT,m,QX_Q5_HEAD_K,input,
                                                               m*sizeof(qx_int_row),&ready):NULL;
+    if (integer && !rows && ctx->counters) ++ctx->counters->int_alloc_fallbacks;
     int prepared=rows && (ready || !qx_dsp_prepare_int_rows(ctx,input,m,QX_Q5_HEAD_K,rows));
     int rc=0;
     if (prepared) {

@@ -48,6 +48,10 @@ static void exercise(unsigned q4) {
     uint8_t *buf=calloc(1,QX_DF_LAYER_BYTES);
     assert(buf);
     acquire_data=buf;
+    // A failed verifier allocation must leave no partial session, so a retry starts clean.
+    slab_allocations_left=2;
+    assert(request(&state,QG_DF_WINDOW,(qg_request){0},&span,sizeof(span))==-2);
+    assert(!g->df && !g->mtp && !slab_allocations_left);
     assert(request(&state,QG_DF_WINDOW,(qg_request){.id=1},&span,sizeof(span)));
     unsigned layer=q4?QX_DF_Q4_LAYER_BYTES:QX_DF_LAYER_BYTES;
     unsigned other=q4?QX_DF_LAYER_BYTES:QX_DF_Q4_LAYER_BYTES;
@@ -67,7 +71,7 @@ static void exercise(unsigned q4) {
         assert(!request(&state,QG_DF_WINDOW,p,&span,sizeof(span)));
         assert(request(&state,QG_DF_WINDOW,p,&span,sizeof(span)));
     }
-    assert(g->df && g->df->state.q4==q4 && g->mtp && !g->attn[40].kv && !g->mtp->anchor_pages);
+    assert(g->df && g->df->state.q4==q4 && g->mtp);
     g->epoch=37; g->pos=30;g->active=1;g->count=QG_CHUNK;
     g->slab=calloc(1,sizeof(*g->slab));assert(g->slab);
     g->slab->extra_rows=calloc(7*QG_CHUNK,sizeof(token_row));assert(g->slab->extra_rows);
@@ -98,7 +102,7 @@ static void exercise(unsigned q4) {
     assert(request(&state,QG_DF_PROJECT,p,NULL,0)==-7);
     assert(g->df->state.projected==30);
     assert(!request(&state,QG_VERIFY_MARK,(qg_request){.rows=6},NULL,0));
-    assert(g->mtp->verifying==6 && !g->mtp->anchor_pages);
+    assert(g->mtp->verifying==6);
     assert(request(&state,QG_DF_PROJECT,p,NULL,0));
     assert(!qx_dsp_graph_close(state) && releases==QX_DF_SECTIONS);
     free(buf);

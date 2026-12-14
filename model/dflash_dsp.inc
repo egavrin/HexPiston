@@ -6,7 +6,7 @@ _Static_assert(QX_DF_LAYER_BYTES+QG_WINDOW_TAIL<=QX_HMX_BANK_MAX_PAYLOAD,"draft 
 _Static_assert(QG_DF_BANDS<=32,"draft head selection mask");
 _Static_assert(QX_DF_VERIFY<=QX_INT_VERIFY_ROWS,"preserve the target integer decode path");
 
-static int df_window(qx_dsp_context *ctx,graph *g,unsigned i,const uint8_t *data,size_t bytes) {
+static int df_window(graph *g,unsigned i,const uint8_t *data,size_t bytes) {
     if (i>=QX_DF_SECTIONS || g->pos || g->plan || bytes!=sizeof(qx_bank_span) ||
         i!=(g->df?g->df->windows:0) || (!g->df && g->mtp)) return -1;
     qx_bank_span span;
@@ -19,19 +19,28 @@ static int df_window(qx_dsp_context *ctx,graph *g,unsigned i,const uint8_t *data
         if ((!q4 && span.length!=QX_DF_LAYER_BYTES) || (i>1 && g->df->state.q4!=q4)) return -1;
     } else if (span.length!=QX_DF_GLOBAL_BYTES) return -1;
     if (!g->df) {
-        g->df=calloc(1,sizeof(*g->df));
-        if (!g->df) return -2;
-        qx_df_state *s=&g->df->state;
-        s->limit=g->limit;
-        s->work=malloc(sizeof(*s->work));
-        if (!s->work) return -2;
-        for (unsigned l=0;l<QX_DF_LAYERS;++l) {
-            s->kv[l]=malloc(g->limit*2*QX_DF_KV*sizeof(uint16_t));
-            if (!s->kv[l]) return -2;
+        /* All or nothing: a failure leaves neither a session nor a verifier. */
+        df_session *df=calloc(1,sizeof(*df));
+        int rc=df?0:-2;
+        if (df) {
+            qx_df_state *s=&df->state;
+            s->limit=g->limit;
+            s->work=malloc(sizeof(*s->work));
+            if (!s->work) rc=-2;
+            for (unsigned l=0;l<QX_DF_LAYERS && !rc;++l)
+                if (!(s->kv[l]=malloc(g->limit*2*QX_DF_KV*sizeof(uint16_t)))) rc=-2;
+            /* Reuse target marking/rewind without block-40 state. */
+            if (!rc) {
+                g->df=df;
+                rc=mtp_enable(g);
+            }
+            if (rc) {
+                for (unsigned l=0;l<QX_DF_LAYERS;++l) free(s->kv[l]);
+                free(s->work);
+                free(df);
+                g->df=NULL;
+            }
         }
-        /* Reuse target marking/rewind without allocating the embedded
-           draft's block-40 attention cache or full-width residual anchors. */
-        int rc=mtp_command(ctx,g,QG_MTP_ENABLE,&(qg_request){0},NULL,0,0);
         if (rc) return rc;
     }
     qx_bank_lease *lease=g->df->lease+i;
@@ -156,8 +165,8 @@ static int df_draft(qx_dsp_context *ctx,graph *g,unsigned m,uint32_t mask,const 
 
 static int df_command(qx_dsp_context *ctx,graph *g,unsigned op,qg_request p,const uint8_t *data,
                       size_t bytes,void *out,size_t no) {
-    if (g->running || g->active || g->slab || (g->mtp && (g->mtp->verifying || g->mtp->marked))) return -1;
-    if (op==QG_DF_WINDOW) return no?-1:df_window(ctx,g,p.id,data,bytes);
+    if (g->running || g->active || g->slab || (g->mtp && g->mtp->verifying)) return -1;
+    if (op==QG_DF_WINDOW) return no?-1:df_window(g,p.id,data,bytes);
     if (!g->df || g->df->windows!=QX_DF_SECTIONS || !g->epoch || p.layer!=g->epoch) return -1;
     if (op==QG_DF_PROJECT) return bytes || no?-1:df_project(ctx,g,p.start,p.rows);
     if (op!=QG_DF_DRAFT || p.start!=g->pos || bytes!=2*QG_EMBED_BYTES || no!=sizeof(qg_df_reply)) return -1;

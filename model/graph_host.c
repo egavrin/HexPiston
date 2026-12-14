@@ -26,7 +26,7 @@ typedef struct {
 } fixed_record;
 typedef struct {
     fixed_record pending,records[QG_FIXED_SLOTS];
-    unsigned count,target_count;
+    unsigned count;
 } fixed_catalog;
 static _Atomic unsigned next_epoch=1;
 struct qx_model {
@@ -36,8 +36,7 @@ struct qx_model {
     uint8_t *packet;
     unsigned context, first, last, layer, count, position;
     int failed, recording;
-    unsigned plan_count, epoch, mtp, draft_pos, verifying;
-    unsigned mtp_target_only_at;
+    unsigned plan_count, epoch;
     const qx_df_pack *df;
     qx_hmx_bank *df_windows[QX_DF_SECTIONS];
     unsigned df_pos,df_disabled,df_target_logits;
@@ -45,7 +44,7 @@ struct qx_model {
     fixed_catalog *catalog;
     struct fixed_load *loading;
     qx_hmx_bank *windows[QG_WINDOWS], *route_stage;
-    int stage_disabled,mtp_map_staging,route_stage_pending;
+    int stage_disabled,route_stage_pending;
     routed_pool *readers;
     int readers_disabled;
     uint32_t draft_ids[QG_CONTEXT];
@@ -342,27 +341,6 @@ static int disable_stage(qx_model *m) {
     ++m->stats.routed_map_fallbacks;m->stage_disabled=1;
     return 0;
 }
-static int stage_upload(qx_model *m,unsigned slot,qg_bank_spec spec,unsigned raw_bytes,uint32_t *accepted) {
-    qg_request p={.id=slot,.flag=1};
-    qx_bank_span span;
-    uint8_t cmd[sizeof(p)+sizeof(spec)+sizeof(span)];
-    unsigned bytes=sizeof(spec)+raw_bytes;
-    void *base=NULL;
-    if (!begin_stage(m,&base)) {
-        memcpy(base,payload(m),bytes);
-        if (!qx_hmx_bank_publish(m->route_stage,bytes) && !qx_hmx_bank_slice(m->route_stage,0,bytes,&span)) {
-            memcpy(cmd,&p,sizeof(p));memcpy(cmd+sizeof(p),&spec,sizeof(spec));
-            memcpy(cmd+sizeof(p)+sizeof(spec),&span,sizeof(span));
-            TRY(send_rpc(m,QG_COMPACT_UPLOAD,cmd,sizeof(cmd),accepted,sizeof(*accepted)));
-            if (*accepted!=QG_STAGE_UNAVAILABLE) {
-                if (*accepted==1) m->stats.routed_staged_bytes+=raw_bytes;
-                return 0;
-            }
-        }
-    }
-    *accepted=QG_STAGE_UNAVAILABLE;
-    return disable_stage(m);
-}
 static int upload(qx_model *m,qg_bank_spec spec,unsigned raw_bytes,unsigned *slot) {
     if (m->catalog) {
         fixed_catalog *c=m->catalog;fixed_record *pending=&c->pending;
@@ -386,15 +364,11 @@ static int upload(qx_model *m,qg_bank_spec spec,unsigned raw_bytes,unsigned *slo
     while (m->copy_bytes[group]+allocation>qg_copy_limit(group)) TRY(evict(m,2+group));
     memcpy(payload(m),&spec,sizeof(spec));
     for (;;) {
-        uint32_t accepted=QG_STAGE_UNAVAILABLE;
-        if (routed && m->mtp_map_staging && !m->stage_disabled && stage_fits(m,sizeof(spec)+raw_bytes))
-            TRY(stage_upload(m,i,spec,raw_bytes,&accepted));
-        if (accepted==QG_STAGE_UNAVAILABLE) {
-            TRY(rpc(m,QG_COMPACT_UPLOAD,(qg_request){.id=i},sizeof(spec)+raw_bytes,&accepted,sizeof(accepted)));
-            m->stats.compact_upload_bytes+=raw_bytes;
-            if (routed) m->stats.routed_rpc_bytes+=raw_bytes;
-            else m->stats.fixed_upload_bytes+=raw_bytes;
-        }
+        uint32_t accepted;
+        TRY(rpc(m,QG_COMPACT_UPLOAD,(qg_request){.id=i},sizeof(spec)+raw_bytes,&accepted,sizeof(accepted)));
+        m->stats.compact_upload_bytes+=raw_bytes;
+        if (routed) m->stats.routed_rpc_bytes+=raw_bytes;
+        else m->stats.fixed_upload_bytes+=raw_bytes;
         if (accepted==1) break;
         ++m->stats.compact_pressure_retries;
         if (accepted) return -1;
@@ -415,36 +389,13 @@ static int upload(qx_model *m,qg_bank_spec spec,unsigned raw_bytes,unsigned *slo
 }
 
 static int compact_matrix(qx_model *m,const qx_tensor *t,unsigned src,unsigned dst,unsigned rows,unsigned cols,
-                          int head,int draft_head) {
+                          int head) {
     if (!t->row_bytes || t->ordinal>=QG_TENSORS) return -1;
     unsigned cap=((QX_HMX_SLOT_BYTES-sizeof(qg_request)-sizeof(qg_bank_spec))/t->row_bytes)/32*32;
     if (head && cap>QG_HEAD_ROWS) cap=QG_HEAD_ROWS;
     if (!cap || (rows-1)/cap>=256) return -1;
-    unsigned batch_end=0;
     for (unsigned start=0;start<rows;) {
         unsigned n=rows-start<cap?rows-start:cap, key=t->ordinal*256+start/cap;
-        if (draft_head && matrix_type(t)==13 && t->row_bytes==QX_Q5_HEAD_ROW_BYTES &&
-            cap==QG_HEAD_ROWS && m->stats.fixed_records && start==batch_end) {
-            unsigned count=(rows-1-start)/cap+1;
-            if (count>QG_DRAFT_HEAD_WINDOWS) count=QG_DRAFT_HEAD_WINDOWS;
-            /* A missing mapping sends this full group through the legacy path. */
-            batch_end=start+count*cap;
-            uint32_t *slots=payload(m);
-            unsigned i=0;
-            for (;i<count;++i) {
-                unsigned slot=find_bank(m,key+i),remaining=rows-start-i*cap;
-                unsigned bytes=(remaining<cap?remaining:cap)*t->row_bytes;
-                if (slot>=m->stats.fixed_records || m->bank[slot].bytes!=bytes) break;
-                slots[i]=slot;
-            }
-            if (i==count) {
-                TRY(rpc(m,QG_DRAFT_HEAD_BATCH,(qg_request){.layer=key,.start=start,.rows=count},
-                        count*sizeof(*slots),NULL,0));
-                m->stats.compact_head_windows+=count;
-                start=batch_end;
-                continue;
-            }
-        }
         unsigned bytes=n*t->row_bytes,slot=find_bank(m,key);
         if (slot==QG_BANKS) {
             qg_bank_spec spec={.key=key,.kind=head?QG_BANK_HEAD:QG_BANK_MATRIX,.type={matrix_type(t)},.rows=n,.cols=cols};
@@ -453,7 +404,7 @@ static int compact_matrix(qx_model *m,const qx_tensor *t,unsigned src,unsigned d
             TRY(upload(m,spec,bytes,&slot));
         }
         qg_request p={.id=slot,.layer=key,.src=src,.dst=dst,.start=start,.rows=n,.cols=cols,
-                      .flag=head && (m->next || draft_head || m->catalog)?2:0};
+                      .flag=head && (m->next || m->catalog)?2:0};
         TRY(rpc(m,QG_COMPACT_MATRIX,p,0,NULL,0));
         if (head) ++m->stats.compact_head_windows;
         start+=cap;
@@ -536,7 +487,7 @@ static int projection(qx_model *m,const char *name,int global,unsigned src,unsig
                       unsigned rows,unsigned cols) {
     const qx_tensor *t=tensor(m,name,global);
     if (!t || t->rank!=2 || t->dims[0]!=cols || t->dims[1]!=rows) return -1;
-    return compact_matrix(m,t,src,dst,rows,cols,global && rows==QG_VOCAB,0);
+    return compact_matrix(m,t,src,dst,rows,cols,global && rows==QG_VOCAB);
 }
 
 typedef struct { const char *name; unsigned rows,cols; } part;
@@ -596,18 +547,15 @@ static int linear_attention(qx_model *m) {
     TRY(parameters(m,QG_GDN,weights,4,0,NULL,0));
     return projection(m,"ssm_out.weight",0,CORE,RESULT,QG_H,4096);
 }
-static int sparse_attention(qx_model *m,int append) {
+static int sparse_attention(qx_model *m) {
     static const part weights[]={ {"attn_q_norm.weight",1,256},{"attn_k_norm.weight",1,256},
                                   {"indexer.q_norm.weight",1,128},{"indexer.k_norm.weight",1,128} };
-    if (!append) TRY(projection(m,"attn_q.weight",0,MIXED,QKV,8192,QG_H));
+    TRY(projection(m,"attn_q.weight",0,MIXED,QKV,8192,QG_H));
     TRY(projection(m,"attn_k.weight",0,MIXED,KEY,512,QG_H));
     TRY(projection(m,"attn_v.weight",0,MIXED,VALUE,512,QG_H));
-    if (!append) TRY(projection(m,"indexer.q_proj.weight",0,MIXED,INDEX_Q,512,QG_H));
+    TRY(projection(m,"indexer.q_proj.weight",0,MIXED,INDEX_Q,512,QG_H));
     TRY(projection(m,"indexer.k_proj.weight",0,MIXED,INDEX_K,128,QG_H));
-    qg_request p={0};
-    if (append) { p.flag=QG_QSA_APPEND;p.rows=m->draft_pos; }
-    TRY(parameter_request(m,QG_QSA,weights,4,0,p,NULL,0));
-    if (append) return 0;
+    TRY(parameters(m,QG_QSA,weights,4,0,NULL,0));
     return projection(m,"attn_output.weight",0,CORE,RESULT,QG_H,4096);
 }
 static int per_layer_embedding(qx_model *m) {
@@ -713,7 +661,7 @@ qx_model_stats qx_model_get_stats(const qx_model *m) {
 static int layer_prefix(qx_model *m) {
     if (m->layer==1) TRY(per_layer_embedding(m));
     TRY(mixer(m,"hc_attn",0));
-    TRY(m->layer%4==3 ? sparse_attention(m,0) : linear_attention(m));
+    TRY(m->layer%4==3 ? sparse_attention(m) : linear_attention(m));
     TRY(rpc(m,QG_INJECT,(qg_request){0},0,NULL,0));
     return mixer(m,"hc_ffn",0);
 }
@@ -721,7 +669,7 @@ static int layer_prefix(qx_model *m) {
 static int output_head(qx_model *m) {
     TRY(mixer(m,"output_hc",1));
     TRY(projection(m,"output.weight",1,MIXED,RESULT,QG_VOCAB,QG_H));
-    if (m->next) TRY(rpc(m,QG_ARGMAX,(qg_request){0},0,m->next,(m->verifying?m->count:1)*sizeof(*m->next)));
+    if (m->next) TRY(rpc(m,QG_ARGMAX,(qg_request){0},0,m->next,sizeof(*m->next)));
     return 0;
 }
 
@@ -769,7 +717,7 @@ int qx_model_forward(qx_model *m,const uint32_t *ids,unsigned count,const float 
     if (!m || m->failed || !ids || !count || count>QG_CHUNK || count>m->context-m->position) return -1;
     for (unsigned i=0; i<count; ++i) if (ids[i]>=QG_VOCAB) return -1;
     m->count=count;
-    if (m->mtp || m->df) memcpy(m->draft_ids+m->position,ids,count*4);
+    if (m->df) memcpy(m->draft_ids+m->position,ids,count*4);
     int rc=forward(m,ids);
     if (rc) m->failed=1; else m->position+=count;
     return rc;
@@ -797,7 +745,7 @@ int qx_model_predict(qx_model *m,const uint32_t *ids,unsigned count,float *trace
         count>QG_CHUNK || count>m->context-m->position) return -1;
     if (m->epoch && count==1) {
         if (*ids>=QG_VOCAB) return -1;
-        if (m->mtp || m->df) m->draft_ids[m->position]=*ids;
+        if (m->df) m->draft_ids[m->position]=*ids;
         uint64_t hits=m->cache.hits,misses=m->cache.misses,hit_bytes=m->cache.hit_bytes,read_bytes=m->cache.read_bytes;
         int rc=resident_plan(m,QG_DECODE_START,ids,1,next,NULL);
         fprintf(stderr,"expert_cache_pos=%u budget_bytes=%zu hits=%llu misses=%llu hit_bytes=%llu source_read_bytes=%llu rc=%d\n",
@@ -818,5 +766,4 @@ int qx_model_predict(qx_model *m,const uint32_t *ids,unsigned count,float *trace
 static int df_project_committed(qx_model *m);
 #include "slab_host.inc"
 
-#include "mtp_host.inc"
 #include "dflash_host.inc"

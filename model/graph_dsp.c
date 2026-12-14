@@ -148,15 +148,14 @@ typedef struct {
 
 static inline unsigned mtp_gdn_index(unsigned layer) { return layer-layer/4; }
 
-/* Draft and target share immutable weights only. Speculative target writes append to KV.
+/* Speculative target writes append to KV.
    Restoring each layer's cursor and compression tail hides its uncommitted suffix. */
 typedef struct {
-    float *anchor[QG_CONTEXT/QG_CHUNK];
     delta_cache *saved[40];
     mtp_prefix *prefix;
-    float ple[9][QG_X], tails[40][128], draft_tail[128], chain[QG_X];
-    unsigned mark_pos,previous[2],draft_mark,anchor_pages;
-    unsigned drafting,marked,verifying,resident_verified,replay_limit;
+    float ple[9][QG_X], tails[40][128];
+    unsigned mark_pos,previous[2];
+    unsigned verifying,resident_verified,replay_limit;
     unsigned head_rows,head_logits;
     uint32_t picks[QG_MTP_RESIDENT_ROWS]; float best[QG_MTP_RESIDENT_ROWS];
 } mtp_state;
@@ -232,7 +231,7 @@ typedef struct {
     prefill_slab *slab;
     token_row *rows;
     delta_cache *delta[40];
-    attention_cache attn[41];
+    attention_cache attn[40];
     qsa_rotation *rotations;
     uint32_t rotated[QG_CONTEXT/32];
     mtp_state *mtp;
@@ -240,7 +239,7 @@ typedef struct {
     routed_batch *batch;
     uint64_t service_us[QG_TIME_COUNT];
     float (*ple_history)[8192]; /* Nine preceding values for dilation three. */
-    uint32_t indexed[41];
+    uint32_t indexed[40];
 #ifdef QX_PREFILL_PROFILE
     qg_prefill_capture *capture;
 #endif
@@ -293,11 +292,9 @@ static uint64_t retained(const graph *g) {
     if (g->capture) bytes+=sizeof(*g->capture);
 #endif
     if (g->mtp) {
-        bytes+=sizeof(*g->mtp)+(uint64_t)g->mtp->anchor_pages*QG_CHUNK*QG_X*4;
+        bytes+=sizeof(*g->mtp);
         if (g->mtp->prefix) bytes+=sizeof(*g->mtp->prefix);
         for (unsigned l=0;l<40;++l) if (g->mtp->saved[l]) bytes+=sizeof(delta_cache);
-        if (g->attn[40].kv) bytes+=(uint64_t)g->limit*1024*2;
-        if (g->attn[40].index) bytes+=qx_qsa_index_floats(g->limit)*4;
     }
     if (g->ple_history) bytes+=9*sizeof(*g->ple_history);
     if (g->rotations) bytes+=(uint64_t)g->limit*sizeof(qsa_rotation);
@@ -411,9 +408,8 @@ int qx_dsp_graph_close(void *state) {
     }
     if (g->mtp) {
         for (unsigned i=0;i<40;++i) free(g->mtp->saved[i]);
-        for (unsigned i=0;i<QG_CONTEXT/QG_CHUNK;++i) free(g->mtp->anchor[i]);
         mtp_release_prefix(g);
-        free(g->attn[40].kv); free(g->attn[40].index); free(g->mtp);
+        free(g->mtp);
     }
 #ifdef __hexagon__
     if (g->batch) free(g->batch->gate_rows);
@@ -425,11 +421,11 @@ int qx_dsp_graph_close(void *state) {
     free(g->rotations); free(g->rows); free(g->ple_history); free(g); return 0;
 }
 
-static int validate_record(const graph *g,qg_bank_spec s,unsigned slot,unsigned bytes,unsigned *allocation) {
+static int validate_record(qg_bank_spec s,unsigned slot,unsigned bytes,unsigned *allocation) {
     unsigned size=bytes;
     int routed=0;
     if (s.kind==QG_BANK_EXPERT) {
-        if (s.key<QG_DENSE_KEYS || s.key>=qg_expert_key(g->mtp?41:40,0)) return -1;
+        if (s.key<QG_DENSE_KEYS || s.key>=qg_expert_key(40,0)) return -1;
         routed=(s.key-QG_DENSE_KEYS)%257!=QG_EXPERTS;
         unsigned total=0;
         for (unsigned i=0;i<3;++i) {
@@ -448,7 +444,7 @@ static int validate_record(const graph *g,qg_bank_spec s,unsigned slot,unsigned 
             if (!s.rows || s.cols>s.rows || s.rows>QX_HMX_SLOT_BYTES/4 ||
                 (uint64_t)s.cols*4+(s.rows-s.cols)*2!=bytes ||
                 (s.type[0]!=QG_HC_NORM && s.type[0]!=QG_ROUTER && s.type[0]!=QG_PLE &&
-                 s.type[0]!=QG_MTP_NORM && s.type[0]!=QG_GDN && s.type[0]!=QG_QSA)) return -1;
+                 s.type[0]!=QG_GDN && s.type[0]!=QG_QSA)) return -1;
             if (s.type[0]==QG_ROUTER && s.rows!=QG_ROUTER_VALUES) return -1;
             if (qg_param_expands(&s)) size=s.rows*4;
         } else return -1;
@@ -475,7 +471,7 @@ static int upload(graph *g,unsigned slot,const uint8_t *data,size_t bytes,uint32
     if (slot>=QG_BANKS || g->bank[slot].data || bytes<=sizeof(qg_bank_spec)) return -1;
     qg_bank_spec s; memcpy(&s,data,sizeof(s)); data+=sizeof(s); bytes-=sizeof(s);
     unsigned size;
-    if (validate_record(g,s,slot,bytes,&size)) return -1;
+    if (validate_record(s,slot,bytes,&size)) return -1;
     int routed=slot>=QG_FIXED_SLOTS;
     if (routed && g->bank_bytes[1]+size>QG_ROUTED_LIMIT) return -1;
     *accepted=0;
@@ -522,19 +518,6 @@ static int finish_stage(qx_dsp_context *ctx,graph *g,int result) {
     if (rc) { g->poisoned=1;return rc; }
     return result;
 }
-static int staged_upload(qx_dsp_context *ctx,graph *g,unsigned slot,const uint8_t *data,size_t bytes,uint32_t *accepted) {
-    qx_bank_span span;
-    if (!g->mtp || slot<QG_FIXED_SLOTS || slot>=QG_BANKS || bytes!=sizeof(qg_bank_spec)+sizeof(span)) return -1;
-    memcpy(&span,data+sizeof(qg_bank_spec),sizeof(span));
-    if (span.length<=sizeof(qg_bank_spec) || span.length>QX_HMX_SLOT_BYTES-sizeof(qg_request)) return -1;
-    int rc=acquire_stage(ctx,g,data+sizeof(qg_bank_spec),sizeof(span));
-    if (rc) return rc;
-    if (!g->stage_lease.held) { *accepted=QG_STAGE_UNAVAILABLE;return 0; }
-    const uint8_t *record=g->stage_lease.data;
-    rc=memcmp(data,record,sizeof(qg_bank_spec))?-1:upload(g,slot,record,span.length,accepted);
-    return finish_stage(ctx,g,rc);
-}
-
 static int prepare_rows(graph *g,unsigned count) {
     if (count<=g->row_capacity) return 0;
 #ifdef __hexagon__
@@ -616,7 +599,7 @@ static void remember_ple(graph *g,uint32_t id,const uint8_t *raw) {
 static int begin(graph *g,const qg_request *p,const uint8_t *data,size_t bytes) {
     if (p->flag!=2) return -1;
     unsigned m=p->rows,k=QG_H,row_bytes=2*QG_H;
-    if ((g->mtp && (g->mtp->marked || (g->mtp->verifying && m!=g->mtp->verifying))) ||
+    if ((g->mtp && g->mtp->verifying && m!=g->mtp->verifying) ||
         g->active || !m || m>QG_CHUNK || m>g->limit-g->pos ||
         bytes!=m*(4+row_bytes)) return -1;
     if (prepare_rows(g,m)) return -2;
@@ -825,8 +808,7 @@ static int matrix(qx_dsp_context *ctx,graph *g,const qg_request *p,const void *w
         ((p->flag&2) && p->start!=g->logit_rows)) return -1;
     /* Through 512 complete groups every key is visible. INDEX_K still
        feeds the cache. The last panel determines visibility for the group. */
-    if (!p->flag && p->src==MIXED && p->dst==INDEX_Q && g->running &&
-        !(g->mtp && g->mtp->drafting)) {
+    if (!p->flag && p->src==MIXED && p->dst==INDEX_Q && g->running) {
         unsigned end=g->pos+m;
         if (g->running==QG_SLAB_START && g->slab->phase==SLAB_PREFIX)
             end+=m*(g->slab->group_panels-1);
@@ -852,7 +834,7 @@ static int matrix(qx_dsp_context *ctx,graph *g,const qg_request *p,const void *w
                          (g->running==QG_DECODE_START || g->running==QG_VERIFY_START)?g->batch:NULL;
     int reuse_input=(slab && slab->head_next_pc && slab->head_next_pc==g->pc) ||
                     (scratch && p->start && scratch->head_next_pc==g->pc);
-    int reduce_head=head && head->version!=QX_DSP_Q5_RUN && p->flag==2 && !batch && !(g->mtp && g->mtp->drafting);
+    int reduce_head=head && head->version!=QX_DSP_Q5_RUN && p->flag==2 && !batch;
 #ifdef QX_PREFILL_PROFILE
     if (g->capture && slab) reduce_head=0;
 #endif
@@ -1573,7 +1555,7 @@ static int qsa(qx_dsp_context *ctx,graph *g,unsigned layer,const float *w) {
         extra=malloc(extra_bytes);
     }
     record_peak(g,score_bytes+group_count*(sizeof(*groups)+sizeof(*keep))+(extra ? extra_bytes : 0));
-    unsigned start=layer==40 ? g->indexed[40] : g->pos;
+    unsigned start=g->pos;
     for (unsigned j=0;j<g->count;) {
         unsigned rows=extra && j+1<g->count ? 2 : 1;
         qsa_query queries[2]={{.row=g->rows+j,.pos=start+j,.keep=keep,.scores=scores}};
@@ -2023,16 +2005,13 @@ static int command_impl(qx_dsp_context *ctx,void **state,uint32_t op,const void 
     }
     if (op>=QG_DF_WINDOW && op<=QG_DF_DRAFT)
         return df_command(ctx,g,op,p,data,bytes,output,no);
-    if (g->df && op>=QG_MTP_ENABLE && op<QG_VERIFY_MARK) return -1;
-    if ((op>=QG_MTP_ENABLE && op<=QG_VERIFY_REWIND) || op==QG_VERIFY_PREFIX_COMMIT)
-        return mtp_command(ctx,g,op,&p,data,bytes,no);
+    if ((op>=QG_VERIFY_MARK && op<=QG_VERIFY_REWIND) || op==QG_VERIFY_PREFIX_COMMIT)
+        return mtp_command(ctx,g,op,&p,bytes,no);
     if (op==QG_FIXED_WINDOW) return no==sizeof(uint32_t)?fixed_window(ctx,g,p,data,bytes,output):-1;
     if (op==QG_BEGIN) return no ? -1 : begin(g,&p,data,bytes);
     if (!g->active && op!=QG_COMPACT_DROP && op!=QG_COMPACT_UPLOAD) return -1;
-    if (op==QG_DRAFT_HEAD_BATCH) return draft_head_batch(ctx,g,&p,data,bytes,no);
     if (op==QG_COMPACT_UPLOAD) {
-        if (no!=sizeof(uint32_t) || p.flag>1) return -1;
-        if (p.flag) return staged_upload(ctx,g,p.id,data,bytes,output);
+        if (no!=sizeof(uint32_t) || p.flag) return -1;
         return upload(g,p.id,data,bytes,output);
     }
     if (op==QG_COMPACT_DROP && p.id==QG_BANKS) {
@@ -2090,7 +2069,7 @@ static int command_impl(qx_dsp_context *ctx,void **state,uint32_t op,const void 
             return matrix(ctx,g,&p,b->data,b->bytes,b->spec.type[0],b->head.version?&b->head:NULL,b->dense_version,shared_input);
         }
         if (op==QG_COMPACT_EXPERT) {
-            if (b->spec.kind!=QG_BANK_EXPERT || no || p.layer<g->first || (p.layer>g->last && !(p.layer==40 && g->mtp && g->mtp->drafting==4)) ||
+            if (b->spec.kind!=QG_BANK_EXPERT || no || p.layer<g->first || p.layer>g->last ||
                 p.src>QG_EXPERTS || b->spec.key!=qg_expert_key(p.layer,p.src)) return -1;
             return expert(ctx,g,p.src,b->data,b->spec.type,0,0);
         }
@@ -2099,15 +2078,6 @@ static int command_impl(qx_dsp_context *ctx,void **state,uint32_t op,const void 
         if (op==QG_ROUTER) p.dst=qg_router_bf16(&b->spec)?QG_ROUTER_BF16:QG_ROUTER_FP32;
     }
     switch (op) {
-    case QG_MTP_NORM:
-        if (!g->mtp || g->mtp->drafting!=1 || bytes!=(QG_H+QG_X)*4 || no || g->count!=1) return -1;
-        rms(g->rows[0].mixed,g->rows[0].mixed,w,QG_H);
-        rms(g->rows[0].hyper,g->rows[0].norm,w+QG_H,QG_X);
-        for (unsigned c=0;c<4;++c) {
-            memcpy(g->rows[c].qkv,g->rows[0].mixed,QG_H*4);
-            memcpy(g->rows[c].qkv+QG_H,g->rows[0].norm+c*QG_H,QG_H*4);
-        }
-        g->count=4;g->mtp->drafting=2;return 0;
     case QG_HC_NORM: case QG_HC_DOWN: case QG_HC_MIX: case QG_INJECT: {
         if (no || bytes!=(op==QG_HC_NORM ? QG_X*4 : 0)) return -1;
         QX_PROFILE_START(ctx,start);
@@ -2123,7 +2093,6 @@ static int command_impl(qx_dsp_context *ctx,void **state,uint32_t op,const void 
         return 0;
     }
     case QG_GDN: case QG_QSA:
-        if (op==QG_QSA && p.layer==40) return mtp_draft_attention(ctx,g,&p,w,bytes,no);
         if (no || p.layer<g->first || p.layer>g->last || g->indexed[p.layer]!=g->pos ||
             (op==QG_QSA && p.flag) || (op==QG_QSA)!=(p.layer%4==3) || bytes!=(op==QG_QSA ? 768u : (8192*4+32+32+128))*4u) return -1;
 #ifdef QG_WIDE_PREFILL
@@ -2174,8 +2143,6 @@ static int command_impl(qx_dsp_context *ctx,void **state,uint32_t op,const void 
     case QG_END:
         if (bytes || no) return -1;
         for (unsigned layer=g->first; layer<=g->last; ++layer) if (g->indexed[layer]!=g->pos+g->count) return -1;
-        if (g->mtp) for (unsigned j=0;j<g->count;++j)
-            if (mtp_save_anchor(g,g->pos+j,g->rows[j].hyper)) return -2;
         for (unsigned j=0; j<g->count; ++j) advance_previous(g->previous,g->rows[j].token);
         g->pos+=g->count; g->active=0; return 0;
     default: return -1;

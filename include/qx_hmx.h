@@ -58,6 +58,9 @@ typedef struct {
     uint64_t row_hits, row_misses;
     /* VTCM and HMX resource grants and returns. A held resource serves later commands without a grant. */
     uint64_t workspace_acquires, workspace_releases;
+    /* Arithmetic fallbacks: QSA rows that did not fit in VTCM took HVX instead of HMX, and
+       integer HVX rows whose row allocation failed took HMX. */
+    uint64_t qsa_vtcm_fallbacks, int_alloc_fallbacks;
 } qx_dsp_counters;
 /* One RPC that does not change qx_hmx_stats. */
 int qx_hmx_dsp_counters(qx_hmx *session, qx_dsp_counters *counters);

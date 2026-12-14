@@ -16,5 +16,5 @@ docker run --rm --platform linux/amd64 -v "$QX_TOOLS_ROOT:/job:ro" -v "$PWD:/src
         /job/Tools/bin/hexagon-clang -std=gnu11 "${flags[@]}" "${includes[@]}" -c /src/hx/kernel.c -o kernel.o
         /job/Tools/bin/hexagon-clang++ -std=c++14 "${flags[@]}" -ffp-contract=off -fno-exceptions -fno-rtti \
             "${includes[@]}" -ffunction-sections -c /src/hx/compact.cpp -o compact.o
-        /job/Tools/bin/hexagon-clang++ "${flags[@]}" -Wl,--gc-sections check.o kernel.o compact.o -lhexagon -lm -o check
+        /job/Tools/bin/hexagon-clang++ "${flags[@]}" -Wl,--gc-sections -Wl,--wrap=memalign -Wl,-u,memalign check.o kernel.o compact.o -lhexagon -lm -o check
         /job/Tools/bin/hexagon-sim -mv81 --simulated_returnval check'

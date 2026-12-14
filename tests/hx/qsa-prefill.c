@@ -90,6 +90,8 @@ static float out[ROWS][O+32];
 int main(void) {
     sim_enable_hmx();
     qx_dsp_context ctx={0};
+    static qx_dsp_counters counters;
+    ctx.counters=&counters;
     int enabled;
     assert(!qx_dsp_dense64_workspace(&ctx,2048,&enabled) && enabled && ctx.vtcm==vtcm);
     FILE *f=fopen("cases.dat","rb");
@@ -107,10 +109,11 @@ int main(void) {
             rows[i]=(qx_qsa_row){q+Q*i,out[i],keep[i],total-count+i};
         unsigned grant=ctx.vtcm_bytes;
         ctx.vtcm_bytes=8192;
-        assert(!qx_dsp_qsa_prefill(&ctx,kv,rows,count));
+        /* Only the VTCM shortfall counts as a fallback, not a rejected argument. */
+        assert(!qx_dsp_qsa_prefill(&ctx,kv,rows,count) && counters.qsa_vtcm_fallbacks==c+1);
         ctx.vtcm_bytes=grant;
         assert(!qx_dsp_qsa_prefill(&ctx,kv,rows,0));
-        assert(!qx_dsp_qsa_prefill(&ctx,kv,rows,33));
+        assert(!qx_dsp_qsa_prefill(&ctx,kv,rows,33) && counters.qsa_vtcm_fallbacks==c+1);
         uint64_t before=ctx.tiles;
         hexagon_sim_clear_timer();
         hexagon_sim_start_timer();

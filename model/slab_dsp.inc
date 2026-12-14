@@ -9,7 +9,7 @@ static uint16_t *slab_partials(prefill_slab *s,unsigned i) {
 }
 
 static int slab_open(graph *g,const qg_request *p,uint64_t *allocated) {
-    if ((g->mtp && (g->mtp->verifying || g->mtp->marked)) || g->active || g->slab || g->first || g->last!=39 || p->start!=g->pos ||
+    if ((g->mtp && g->mtp->verifying) || g->active || g->slab || g->first || g->last!=39 || p->start!=g->pos ||
         !p->rows || p->rows>QG_SLAB_MAX || p->rows>g->limit-g->pos) return -1;
     prefill_slab *s=calloc(1,sizeof(*s));
     if (!s) goto no_memory;
@@ -491,8 +491,6 @@ static int slab_command(qx_dsp_context *ctx,graph *g,unsigned op,const qg_reques
     }
     case QG_SLAB_CLOSE:
         if (s->stage!=SLAB_COMPLETE && !(s->stage==SLAB_OUTPUT && g->logit_rows==QG_VOCAB)) return -1;
-        if (g->mtp) for (unsigned j=0;j<s->count;++j)
-            if (mtp_save_anchor(g,s->base+j,slab_at(s,j)->hyper)) return -2;
         slab_position(g,s->count); g->active=0; g->slab=NULL; free_slab(s); return 0;
     default: return -1;
     }

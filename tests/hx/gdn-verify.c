@@ -68,7 +68,7 @@ static void exercise(unsigned base,unsigned count,unsigned used) {
     if (used) assert(!ple(&golden,ple_weights));
     qg_request mark={.rows=count};
     unsigned long long start=TICKS();
-    assert(!mtp_command(CTX,g,QG_VERIFY_MARK,&mark,NULL,0,0));
+    assert(!mtp_command(CTX,g,QG_VERIFY_MARK,&mark,0,0));
     unsigned long long marked=TICKS();
     tx->prefix=calloc(1,sizeof(mtp_prefix));
     assert(tx->prefix);
@@ -118,7 +118,7 @@ static void exercise(unsigned base,unsigned count,unsigned used) {
     unsigned op=!used?QG_VERIFY_REWIND:used==count?QG_VERIFY_COMMIT:QG_VERIFY_PREFIX_COMMIT;
     qg_request finish={.rows=used,.start=base,.layer=g->epoch};
     unsigned long long end=TICKS();
-    assert(!mtp_command(CTX,g,op,&finish,NULL,0,0));
+    assert(!mtp_command(CTX,g,op,&finish,0,0));
     unsigned long long committed=TICKS();
     assert(!memcmp(ple_reference,ple_history,sizeof(ple_history)));
     assert(!tx->prefix && !tx->verifying && !tx->resident_verified && g->pos==base+used);
@@ -140,7 +140,7 @@ int main(void) {
         assert(!prepare_cache(&state,l));
         state.bank[l].used=l+1;
     }
-    assert(!mtp_command(CTX,&state,QG_MTP_ENABLE,&(qg_request){0},NULL,0,0));
+    assert(!mtp_enable(&state));
 #ifdef __hexagon__
     /* Aligned vector loads must be safe on production heap allocations,
        both before and after mark swaps the two recurrent states. */

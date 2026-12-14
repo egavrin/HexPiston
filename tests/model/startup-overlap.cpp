@@ -180,8 +180,6 @@ int qx_model_dflash_step(qx_model *m,uint32_t anchor,unsigned remaining,int stop
     return 0;
 }
 void qx_model_cache_budget(unsigned) { std::abort(); }
-int qx_model_mtp_enable(qx_model *) { std::abort(); }
-int qx_model_mtp_step(qx_model *,uint32_t,unsigned,unsigned,int,uint32_t[5],unsigned *) { std::abort(); }
 int qx_model_forward(qx_model *,const uint32_t *,unsigned,const float *,float *,float *) { std::abort(); }
 int qx_model_prefill_slab(qx_model *model,const uint32_t *ids,unsigned count,unsigned panel,float *logits,uint32_t *next) {
     assert(model==&graph && count==std::min<unsigned>(QG_SLAB_MAX,prompt_tokens-slab_tokens));

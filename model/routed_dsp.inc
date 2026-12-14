@@ -230,7 +230,7 @@ static int publish_layer(graph *g,qg_request p,unsigned layer,const uint8_t *dat
         unsigned n;memcpy(&n,data,4);data+=4;bytes-=4;
         qg_bank_spec s;memcpy(&s,data,sizeof(s));unsigned allocation;
         if (n>bytes-sizeof(s) || s.kind!=QG_BANK_EXPERT || s.key!=g->wait.value[b->filled+j] ||
-            validate_record(g,s,QG_FIXED_SLOTS,n,&allocation) || allocation!=n ||
+            validate_record(s,QG_FIXED_SLOTS,n,&allocation) || allocation!=n ||
             resident_slot(g,s.key,QG_BANKS)!=QG_BANKS) return -1;
         record[j]=data;lengths[j]=n;data+=sizeof(s)+n;bytes-=sizeof(s)+n;
     }
@@ -290,7 +290,7 @@ static int resume_refs(graph *g,const uint8_t *data,size_t bytes) {
         unsigned key=j<count?g->wait.value[j]:qg_expert_key(g->plan[g->pc].p.layer,ids[j-count]);
         memcpy(&r,data+j*sizeof(r),sizeof(r));
         if (r.spec.kind!=QG_BANK_EXPERT || r.spec.key!=key ||
-            validate_record(g,r.spec,QG_FIXED_SLOTS,r.length,&allocation) || allocation!=r.length ||
+            validate_record(r.spec,QG_FIXED_SLOTS,r.length,&allocation) || allocation!=r.length ||
             resident_slot(g,r.spec.key,QG_BANKS)!=QG_BANKS) return -1;
         staged[j]=(routed_stage_record){.spec=r.spec,.length=r.length};
         if (extended_source(g,&r,&staged[j].source)) return -1;

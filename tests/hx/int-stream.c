@@ -626,6 +626,35 @@ static void check_batch(unsigned m) {
     }
 }
 
+/* The link wraps memalign. A set flag fails the next call, as a full heap would. */
+void *__real_memalign(size_t alignment,size_t bytes);
+static int fail_next_memalign;
+void *__wrap_memalign(size_t alignment,size_t bytes) {
+    if (fail_next_memalign) { fail_next_memalign=0; return NULL; }
+    return __real_memalign(alignment,bytes);
+}
+
+/* A failed row allocation declines a verification batch of 12 rows, so the caller takes HMX.
+   Each failure counts once. This simulator has no HMX, so the test stops at the decline. */
+static void check_alloc_fallback(void) {
+    enum { M=12, N=512, K=2048 };
+    qx_dsp_context ctx={.verifying=1};
+    memset(&kernels,0,sizeof(kernels));
+    ctx.counters=&kernels;
+    uint32_t state=23;
+    int_inputs(&state,K,input);
+    for (unsigned i=INT_INPUTS;i<M;i+=INT_INPUTS) int_inputs(&state,K,input+i*K);
+    fill_rows(10,K,source,N,&state);
+    int rc=0;
+    fail_next_memalign=1;
+    assert(!qx_dsp_int_matmul(&ctx,10,M,N,K,input,source,qx_dsp_row_bytes(10,K),reference,&rc,NULL));
+    assert(kernels.int_alloc_fallbacks==1 && !rc && !fail_next_memalign);
+    /* With memory, the same batch takes the integer path and counts nothing. */
+    assert(qx_dsp_int_matmul(&ctx,10,M,N,K,input,source,qx_dsp_row_bytes(10,K),reference,&rc,NULL) && !rc);
+    assert(kernels.int_alloc_fallbacks==1);
+    assert(!qx_dsp_release(&ctx));
+}
+
 /* Through the real cache and tiled kernel. An uncached call converts
    many independent 1024-value blocks. A cache hit runs only the dots. */
 static void check_activation(unsigned m,unsigned k,unsigned workers) {
@@ -762,6 +791,8 @@ int main(void) {
     check_pick();
     check_head_run();
     for (unsigned m=6;m<=24;++m) check_batch(m);
+    check_alloc_fallback();
+    puts("PASS failed row allocations count as integer fallbacks");
     puts("PASS 6..24 head and dense rows take the integer routes and equal one row each");
     puts("PASS head window pick equals a scalar scan, with ties");
     check(13,QX_Q5_HEAD_K,2,13);

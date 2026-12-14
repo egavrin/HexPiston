@@ -32,10 +32,10 @@ enum qg_opcode {
     QG_RESERVED_COMPACT_MAP, QG_INSTALL_PLAN, QG_DECODE_START, QG_DECODE_RESUME,
     QG_SLAB_OPEN, QG_SLAB_FILL, QG_SLAB_PANEL, QG_SLAB_SAVE, QG_SLAB_GROUPS, QG_SLAB_EXPERT,
     QG_SLAB_ADVANCE, QG_SLAB_OUTPUT, QG_SLAB_CLOSE,
-    QG_MTP_ENABLE, QG_MTP_CELL, QG_MTP_NORM, QG_MTP_MERGE, QG_MTP_END, QG_MTP_MARK,
-    QG_MTP_REWIND, QG_VERIFY_MARK, QG_VERIFY_COMMIT, QG_VERIFY_REWIND, QG_FIXED_WINDOW, QG_ROUTED_READY, QG_ROUTED_PUBLISH,
+    QG_RESERVED_MTP_ENABLE, QG_RESERVED_MTP_CELL, QG_RESERVED_MTP_NORM, QG_RESERVED_MTP_MERGE,
+    QG_RESERVED_MTP_END, QG_RESERVED_MTP_MARK, QG_RESERVED_MTP_REWIND, QG_VERIFY_MARK, QG_VERIFY_COMMIT, QG_VERIFY_REWIND, QG_FIXED_WINDOW, QG_ROUTED_READY, QG_ROUTED_PUBLISH,
     QG_VERIFY_START, QG_VERIFY_RESUME, QG_REPLAY_START, QG_REPLAY_RESUME,
-    QG_DRAFT_HEAD_BATCH=314, QG_VERIFY_PREFIX_COMMIT=315,
+    QG_VERIFY_PREFIX_COMMIT=315,
     QG_SLAB_START=316, QG_SLAB_RESUME=317,
     QG_DF_WINDOW=319, QG_DF_PROJECT=320, QG_DF_DRAFT=321,
 #ifdef QX_PREFILL_PROFILE
@@ -79,16 +79,10 @@ static inline unsigned qg_copy_group(const qg_bank_spec *s) {
 static inline unsigned qg_copy_limit(unsigned group) {
     return group==QG_COPY_HEAD?QG_COPY_HEAD_LIMIT:group==QG_COPY_FIXED?QG_COPY_FIXED_LIMIT:QG_COPY_ROUTED_LIMIT;
 }
-/* Append uses rows for the expected block 40 cache cursor. */
-enum { QG_QSA_APPEND=2 };
 enum qg_register { HYPER, NORMAL, DOWN, MIX_UP, MIXED, QKV, BETA_ALPHA, KEY, VALUE,
                    INDEX_Q, INDEX_K, CORE, RESULT, REGISTER_COUNT };
 /* All fields and payloads are native little-endian. Payload starts at byte 32. */
 typedef struct { uint32_t src, dst, start, rows, cols, layer, id, flag; } qg_request;
-/* A draft head batch carries rows fixed slot IDs in weight key order.
-   Start is the first logit row. Layer is the first weight key.
-   All other request fields are zero. */
-enum { QG_DRAFT_HEAD_WINDOWS=16 };
 /* A plan contains only bounded, synchronous graph operations. Weight keys survive slot replacement. */
 enum { QG_PLAN_LIMIT=4096, QG_TOKEN_CACHE=64, QG_PLE_CACHE=512 };
 typedef struct { uint32_t op; qg_request p; } qg_instruction;

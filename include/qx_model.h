@@ -7,12 +7,10 @@
 extern "C" {
 #endif
 
-enum { QX_OPPO_MTP_WIDTH=2 };
-
 typedef struct qx_model qx_model;
 typedef struct {
     uint64_t routed_batches, routed_reads, routed_groups, routed_ready_experts, routed_overlap_us, routed_peak_batch;
-    uint64_t routed_read_wall_us, routed_ready_rpc_us, routed_staged_bytes, routed_rpc_bytes, routed_map_fallbacks;
+    uint64_t routed_read_wall_us, routed_ready_rpc_us, routed_rpc_bytes, routed_map_fallbacks;
     /* Reads ahead of the next layer and the host time of each expert wait (refill_us includes the READY RPC). */
     uint64_t prefetch_reads, prefetch_used, prefetch_wasted, prefetch_joined, prefetch_dropped, prefetch_join_us, routed_refill_us;
     uint64_t resident_head_us,resident_dense_us,resident_moe_us,resident_gdn_us,resident_qsa_us;
@@ -42,11 +40,6 @@ int qx_model_open(qx_model **out, qx_pack *pack, qx_hmx *hmx,
 int qx_model_dflash_enable(qx_model *model,const qx_df_pack *pack);
 int qx_model_dflash_step(qx_model *model,uint32_t anchor,unsigned remaining,int stop_at_eos,
                          uint32_t out[QX_DF_VERIFY],unsigned *emitted);
-/* Enable before prefill. The verified step consumes the known anchor and returns up to
-   three canonical IDs. Width must be 2. */
-int qx_model_mtp_enable(qx_model *model);
-int qx_model_mtp_step(qx_model *model,uint32_t anchor,unsigned width,unsigned remaining,
-                      int stop_at_eos,uint32_t out[5],unsigned *emitted);
 /* Process 1–32 consecutive tokens. The final three arguments must be NULL.
    After an error close the model and open a fresh one. A new model resets the DSP session. */
 int qx_model_forward(qx_model *model, const uint32_t *ids, unsigned count,

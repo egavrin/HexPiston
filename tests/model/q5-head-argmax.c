@@ -192,11 +192,6 @@ static void graph_scan(void) {
     mtp.verifying=expected_rows=2;
     assert(!matrix(NULL,&g,&p,scores,bytes,13,&w,0,NULL) && stored==1);
     assert(mtp.picks[0]==w.rows-1 && mtp.picks[1]==w.rows-1);
-    g.logit_rows=0;
-    mtp.verifying=0;
-    mtp.drafting=4;
-    expected_rows=1;
-    assert(!matrix(NULL,&g,&p,scores,bytes,13,&w,0,NULL) && stored==2);
 }
 #endif
 

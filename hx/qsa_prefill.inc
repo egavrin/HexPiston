@@ -313,7 +313,10 @@ static inline __attribute__((always_inline)) int qsa_hmx(qx_dsp_context *ctx,con
     if (acquire(ctx,8,HMX_WORKSPACE)) return -1;
     uintptr_t offset=(((uintptr_t)ctx->vtcm+3*TILE+DEEP_BYTES-1)&~(uintptr_t)(DEEP_BYTES-1))-(uintptr_t)ctx->vtcm;
     unsigned bytes=2*DEEP_BYTES+(banks*depth+panels)*stride*TILE+count*blocks*sizeof(uint32_t);
-    if (ctx->vtcm_bytes<offset+bytes) return 0;
+    if (ctx->vtcm_bytes<offset+bytes) {
+        if (ctx->counters) ++ctx->counters->qsa_vtcm_fallbacks;
+        return 0;
+    }
     uint16_t *q=(uint16_t *)(ctx->vtcm+offset);
     uint16_t *keys=q+DEEP_BYTES,*values=keys+(banks-1)*depth*stride*(TILE/2);
     qsa_batch b={.kv=kv,.count=batch,.total=total,.stride=stride,.dim=dim};

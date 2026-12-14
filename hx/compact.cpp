@@ -185,6 +185,7 @@ extern "C" int qx_dsp_int_matmul(qx_dsp_context *ctx,unsigned type,unsigned m,un
     }
     if (tiled && rows && !ready && !qx_dsp_prepare_int_rows(ctx,input,m,k,rows)) done=m;
     if (done<m && !tiled) row=(qx_int_row *)memalign(128,sizeof(qx_int_row));
+    if ((!rows || (done<m && !tiled && !row)) && ctx->counters) ++ctx->counters->int_alloc_fallbacks;
     for (;row && rows && done<m && !qx_int_quantize(input+done*k,k,row);++done) {
         if (iq2) qx_iq2_int_prepare(row,k,(qx_iq2_int_row *)rows+done);
         else qx_k_int_prepare(type,row,k,(qx_k_int_row *)rows+done);

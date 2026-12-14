@@ -1,4 +1,10 @@
-/* Separate from MTP: no block-40 weights, catch-up cells or anchors. */
+/* No block-40 weights, catch-up cells or anchors. */
+static int model_stop(uint32_t token) { return token==QG_EOS || token==248046; }
+static unsigned verified_prefix(const uint32_t *inputs,const uint32_t *target,unsigned n,int stop) {
+    unsigned used=1;
+    while (used<n && (!stop || !model_stop(target[used-1])) && target[used-1]==inputs[used]) ++used;
+    return used;
+}
 static int df_map(qx_model *m,const qx_df_pack *pack) {
     for (unsigned i=0;i<QX_DF_SECTIONS;++i) {
         const uint8_t *data=qx_df_section(pack,i);
@@ -23,7 +29,7 @@ static int df_map(qx_model *m,const qx_df_pack *pack) {
     return 0;
 }
 int qx_model_dflash_enable(qx_model *m,const qx_df_pack *pack) {
-    if (!m || !pack || m->failed || m->mtp || m->df || m->fixed_prepared || m->position || m->epoch) return -1;
+    if (!m || !pack || m->failed || m->df || m->fixed_prepared || m->position || m->epoch) return -1;
     int rc=df_map(m,pack);
     if (rc) m->failed=1;
     else m->df=pack;

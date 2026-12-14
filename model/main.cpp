@@ -188,7 +188,7 @@ struct Session {
                          " moe_us=%" PRIu64 " gdn_us=%" PRIu64 " qsa_us=%" PRIu64
                          " routed_requests=%" PRIu64 " loaded_experts=%" PRIu64 " routed_groups=%" PRIu64
                          " ready_experts=%" PRIu64 " reader_wall_us=%" PRIu64 " ready_rpc_us=%" PRIu64
-                         " reader_ready_overlap_us=%" PRIu64 " session_peak_batch_bytes=%" PRIu64 " staged_bytes=%" PRIu64
+                         " reader_ready_overlap_us=%" PRIu64 " session_peak_batch_bytes=%" PRIu64
                          " routed_rpc_weight_bytes=%" PRIu64 " map_fallbacks=%" PRIu64
                          " routed_source_bytes=%" PRIu64 "\n",
                          step,a.resident_head_us-b.resident_head_us,a.resident_dense_us-b.resident_dense_us,
@@ -196,7 +196,7 @@ struct Session {
                          a.routed_batches-b.routed_batches,a.routed_reads-b.routed_reads,a.routed_groups-b.routed_groups,
                          a.routed_ready_experts-b.routed_ready_experts,a.routed_read_wall_us-b.routed_read_wall_us,
                          a.routed_ready_rpc_us-b.routed_ready_rpc_us,a.routed_overlap_us-b.routed_overlap_us,a.routed_peak_batch,
-                         a.routed_staged_bytes-b.routed_staged_bytes,a.routed_rpc_bytes-b.routed_rpc_bytes,
+                         a.routed_rpc_bytes-b.routed_rpc_bytes,
                          a.routed_map_fallbacks-b.routed_map_fallbacks,a.routed_source_bytes-b.routed_source_bytes);
             std::fprintf(stderr,"prefetch_profile step=%u reads=%" PRIu64 " used=%" PRIu64 " wasted=%" PRIu64
                          " joined=%" PRIu64 " dropped=%" PRIu64 " join_us=%" PRIu64 " refill_us=%" PRIu64 "\n",
@@ -240,10 +240,10 @@ struct Session {
         std::fprintf(stderr,"dsp_counters power_vote_failures=0x%x workers=%u hvx_units=0x%x vtcm_max_bytes=%u"
                      " stream_rows dense_vtcm=%" PRIu64 " dense_ddr=%" PRIu64 " expert_vtcm=%" PRIu64 " expert_ddr=%" PRIu64
                      " row_hits=%" PRIu64 " row_misses=%" PRIu64 " workspace_acquires=%" PRIu64
-                     " workspace_releases=%" PRIu64 "\n",
+                     " workspace_releases=%" PRIu64 " qsa_vtcm_fallbacks=%" PRIu64 " int_alloc_fallbacks=%" PRIu64 "\n",
                      c.power_vote_failures,c.workers,c.hvx_units,c.vtcm_max_bytes,
                      c.stream_rows[0],c.stream_rows[1],c.stream_rows[2],c.stream_rows[3],c.row_hits,c.row_misses,
-                     c.workspace_acquires,c.workspace_releases);
+                     c.workspace_acquires,c.workspace_releases,c.qsa_vtcm_fallbacks,c.int_alloc_fallbacks);
         static const char *names[QX_KERNEL_CLASSES]={"head","dense","expert"};
         for (unsigned i=0;i<QX_KERNEL_CLASSES;++i) {
             const auto &k=c.kernel[i];
@@ -383,7 +383,7 @@ void generate(char **args,bool fixed_count) {
         if (const char *layer=std::getenv("QX_PREFILL_CAPTURE_LAYER")) capture_layer=integer(layer,0,39);
     } else capture_path=nullptr;
 #endif
-    std::fprintf(stderr,"mode=%s pack=v%u pack_variant=%s mtp_width=0\n",fixed_count ? "fixed-count-benchmark" : "generate",
+    std::fprintf(stderr,"mode=%s pack=v%u pack_variant=%s\n",fixed_count ? "fixed-count-benchmark" : "generate",
                  (unsigned)QX_PACK_VERSION,s.pack?qx_pack_variant(s.pack):"none");
     auto print_prompt=[&ids] {
         std::fprintf(stderr,"prompt_ids=");
@@ -411,8 +411,6 @@ void generate(char **args,bool fixed_count) {
         ids=encode(tok.get(),text.data(),text.size());
         print_prompt();
     }
-    /* The shipping MTP policy always selects one target row. Do not upload
-       block 40 or retain a full FP32 anchor per position for unused drafts. */
     uint32_t next=0;
 #ifdef QX_PREFILL_PROFILE
     const char *replay=std::getenv("QX_PREFILL_READAHEAD_REPLAY");

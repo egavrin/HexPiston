@@ -265,14 +265,14 @@ static int decode_command(qx_dsp_context *ctx,graph *g,unsigned op,qg_request p,
     if (!g->plan || p.layer!=g->epoch || p.start!=g->pos || g->pos>=g->limit || g->poisoned) return -1;
     if (op==QG_DECODE_START) {
         if (g->running || g->active || bytes || p.id>=QG_VOCAB ||
-            (s && (s->verifying || s->marked || s->drafting || s->replay_limit))) return -1;
+            (s && (s->verifying || s->replay_limit))) return -1;
         start_plan(g,op);
         g->token=p.id;
         unsigned slot=p.id%QG_TOKEN_CACHE;
         if (g->tokens[slot].key!=p.id+1) return suspend_decode(g,QG_NEED_TOKEN,&p.id,1,reply);
         if (begin_token(g,g->tokens[slot].raw)) { g->poisoned=1; return -1; }
     } else if (op==QG_VERIFY_START || op==QG_REPLAY_START) {
-        if (!s || !g->trunk_count || g->running || g->active || s->marked || s->drafting || p.flag!=2 ||
+        if (!s || !g->trunk_count || g->running || g->active || p.flag!=2 ||
             !p.rows || p.rows>QG_MTP_RESIDENT_ROWS || bytes!=p.rows*(4+2*QG_H)) return -1;
         if (op==QG_VERIFY_START) {
             if (s->resident_verified || p.rows<2 || p.rows!=s->verifying || s->mark_pos!=g->pos) return -1;

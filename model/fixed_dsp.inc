@@ -25,7 +25,7 @@ static int fixed_window(qx_dsp_context *ctx,graph *g,qg_request p,const uint8_t 
         if (g->bank[first+i].data || e->offset%QG_WINDOW_ALIGN || e->offset<end ||
             !e->bytes || e->bytes>QX_HMX_SLOT_BYTES-sizeof(qg_request)-sizeof(e->spec) ||
             e->offset>span.length || e->bytes>span.length-e->offset ||
-            validate_record(g,e->spec,first+i,e->bytes,&size)) return -1;
+            validate_record(e->spec,first+i,e->bytes,&size)) return -1;
         if (fixed_dense(e->spec) && e->dense.version) {
             if (e->dense.type!=e->spec.type[0] || e->dense.rows!=e->spec.rows ||
                 qx_dense_bytes(e->dense.version,e->dense.type,e->dense.rows,e->spec.cols)!=e->bytes) return -1;
