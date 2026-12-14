@@ -64,7 +64,7 @@ int qx_dsp_compact_expert(qx_dsp_context *ctx,unsigned rows,const uint16_t *inpu
     return 0;
 }
 /* The host build maps FD f at (1<<36)+(f<<32). The arena of FD 3 holds the missed record at RECORD_AT. */
-enum { REF_FD=3, EXTENT=1u<<20, RECORD_AT=8192 };
+enum { REF_FD=3, EXTENT=1u<<22, RECORD_AT=8192 };
 static uint8_t arena[EXTENT];
 static unsigned extended_calls;
 int qx_dsp_extended_expert(qx_dsp_context *ctx,unsigned rows,const uint16_t *input,uint64_t source,uint32_t bytes,
@@ -161,10 +161,10 @@ static void finish_token(graph *g,const qg_reply *reply,float *result) {
     memcpy(result,g->rows->result,sizeof(g->rows->result));
 }
 
-/* Replay two, five or six distinct rows. Compare every output after waiting
+/* Replay two to 24 distinct rows. Compare every output after waiting
    for the minimum, a partial extension or the full advertised window.
    An invalid suffix must leave the original wait usable. */
-static void replay_groups(unsigned rows,unsigned extra,float expected[6][QG_H]) {
+static void replay_groups(unsigned rows,unsigned extra,float expected[24][QG_H]) {
     graph *g=open_graph();
     g->running=QG_REPLAY_START;g->trunk_count=1;
     assert(!prepare_rows(g,rows));
@@ -212,11 +212,14 @@ static void replay_groups(unsigned rows,unsigned extra,float expected[6][QG_H]) 
         if (!calls) {
             if (rows==2) assert(n==2 && hints==14);
             else if (rows==5) assert(n==3 && hints==36);
-            else assert(n==8 && hints==36);
+            else if (rows==6) assert(n==8 && hints==36);
+            else assert(n==8 && hints==(rows==10?71:104));
         } else if (rows==2) assert(n==(16-e<2?16-e:2));
-        assert(n && n<=QG_TOP && hints<=QG_PREDICT_MAX);
+        assert(n && n<=QG_TOP && hints<=(rows>6?104:36));
         const uint8_t *ids=(const uint8_t *)(wait.value+QG_REPLY_PREDICT+1);
         assert(!!hints==!!wait.value[QG_REPLY_SAME_LAYER]);
+        if (!calls && rows>6) for (unsigned i=0;i<hints;++i)
+            assert(ids[i]==i+n+(i+n>=18));
         qg_expert_ref refs[QG_TOP+QG_PREDICT_MAX+1];
         unsigned total=n+(hints<extra?hints:extra);
         for (unsigned i=0;i<total;++i) {
@@ -252,8 +255,8 @@ static void replay_groups(unsigned rows,unsigned extra,float expected[6][QG_H]) 
     shared_bank=NULL;
     /* With no extra hits, consume pairs except when the remaining
        window needs more than two keys to describe all 36 hints. */
-    if (!extra) assert(calls==(rows==2?8:rows==5?19:20));
-    if (extra==QG_PREDICT_MAX) assert(calls==(rows==6?2:1));
+    if (!extra) assert(calls==(rows==2?8:rows==5?19:rows==6?20:rows==10?24:38));
+    if (extra==QG_PREDICT_MAX) assert(calls==(rows==24?5:rows>=6?2:1));
     printf("replay rows=%u suffix=%u resumes=%u records=%u\n",rows,extra,calls,extended_calls);
     close_graph(g);
 }
@@ -503,7 +506,7 @@ int main(void) {
     close_graph(g);
 
     check_expert_work();
-    static float expected[6][QG_H];
+    static float expected[24][QG_H];
     for (unsigned extra=0;extra<=14;++extra) replay_groups(2,extra,expected);
     replay_groups(2,QG_PREDICT_MAX,expected);
     replay_groups(5,0,expected);
@@ -512,6 +515,11 @@ int main(void) {
     replay_groups(6,0,expected);
     replay_groups(6,24,expected);
     replay_groups(6,QG_PREDICT_MAX,expected);
+    replay_groups(10,0,expected);
+    replay_groups(10,QG_PREDICT_MAX,expected);
+    replay_groups(24,0,expected);
+    replay_groups(24,17,expected);
+    replay_groups(24,QG_PREDICT_MAX,expected);
 
     /* A yield returns the workspace. */
     g=open_graph();

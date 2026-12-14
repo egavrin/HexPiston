@@ -279,6 +279,40 @@ static void check_slab_tail(void) {
     close_model(m);
     record_size=RECORD;
 }
+/* The cache starts full. A cold demand must evict the farthest
+   hints, even if every cached expert is in the advertised suffix. */
+static void check_wait_window(unsigned slots,unsigned hints,int cold) {
+    qx_model *m=open_slots(slots);
+    layer=LAYERS-1;
+    qg_reply wait={.kind=QG_NEED_EXPERTS,.ticket=++ticket,.count=8,.pc=layer};
+    wait.value[QG_REPLY_PREDICT]=hints;
+    wait.value[QG_REPLY_SAME_LAYER]=1;
+    for (unsigned i=0;i<8;++i) wait.value[i]=qg_expert_key(layer,10+i);
+    for (unsigned i=0;i<hints;++i) ((uint8_t *)(wait.value+QG_REPLY_PREDICT+1))[i]=18+i;
+    ++m->cache.batch;
+    for (unsigned i=0;i<slots;++i) {
+        unsigned e=(cold?18:10)+i;
+        int hit=0;
+        routed_slot *s=routed_cache_slot(&m->cache,layer,e,RECORD,&hit);
+        assert(s && !hit);
+        s->valid=1;
+        memset(routed_cache_data(s),e,RECORD);
+    }
+    unsigned bytes=0,pins=slots<44?slots:44;
+    assert(!refill_layer(m,&wait,0,(qg_request){0},NULL,NULL,&bytes));
+    assert(m->pin_count==pins && bytes==pins*sizeof(qg_expert_ref) && ranges==(cold?32:0));
+    assert(exact_suffix(&wait)==hints && !wait.value[QG_REPLY_READY]);
+    for (unsigned i=0;i<pins;++i) {
+        const qg_expert_ref *r=(const qg_expert_ref *)payload(m)+i;
+        assert(r->spec.key==qg_expert_key(layer,10+i) && m->pins[i].slot->pins==1);
+        assert(m->cache.arena[layer][r->offset]==10+i);
+    }
+    assert(!release_pins(m) && !m->pin_count);
+    wait.value[QG_REPLY_PREDICT]=105;
+    assert(!exact_suffix(&wait));
+    close_model(m);
+}
+
 int main(void) {
     check_slab_window();
     check_slab_tail();
@@ -489,34 +523,14 @@ int main(void) {
         assert(m->cache.read_bytes==4*RECORD);
         close_model(m);
     }
-    /* Widening the completion counters must not move the last hint
-       (byte 75), overwrite READY or leave a pin at the next wait. */
-    assert(sizeof(qg_reply)==164 && QG_REPLY_SAME_LAYER==19);
+    assert(sizeof(qg_reply)==164 && QG_REPLY_SAME_LAYER==36);
     assert(QG_RESUME_REFS==44 && QG_PREDICT_MAX==36);
-    m=open_slots(44);layer=LAYERS-1;
-    wait=(qg_reply){.kind=QG_NEED_EXPERTS,.ticket=++ticket,.count=8,.pc=layer};
-    wait.value[QG_REPLY_PREDICT]=36;
-    wait.value[QG_REPLY_SAME_LAYER]=1;
-    ++m->cache.batch;
-    for (unsigned i=0;i<44;++i) {
-        int hit=0;
-        routed_slot *s=routed_cache_slot(&m->cache,layer,10+i,RECORD,&hit);
-        assert(s && !hit);
-        s->valid=1;
-        memset(routed_cache_data(s),10+i,RECORD);
-        if (i<8) wait.value[i]=qg_expert_key(layer,10+i);
-        else ((uint8_t *)(wait.value+QG_REPLY_PREDICT+1))[i-8]=10+i;
-    }
-    assert(!refill_layer(m,&wait,0,(qg_request){0},NULL,NULL,&bytes));
-    assert(m->pin_count==44 && bytes==44*sizeof(qg_expert_ref) && !ranges);
-    for (unsigned i=0;i<44;++i) {
-        const qg_expert_ref *r=(const qg_expert_ref *)payload(m)+i;
-        assert(r->spec.key==qg_expert_key(layer,10+i) && m->pins[i].slot->pins==1);
-        assert(m->cache.arena[layer][r->offset]==10+i);
-    }
-    assert(!release_pins(m) && !m->pin_count);
-    close_model(m);
-    puts("PASS 44 ordered hot pins in one fixed-size expert reply");
+    check_wait_window(44,36,0);
+    check_wait_window(112,104,0);
+    check_wait_window(44,104,1);
+    check_wait_window(10,104,1);
+    check_wait_window(8,104,1);
+    puts("PASS up to 104 exact hints with at most 44 ordered pins and room for all demand reads");
     puts("PASS idle readers finish two cold suffix records during demand, failed gap retries once");
     puts("PASS contiguous hot suffix, cold gap, late hits, all-hot and 14 pins");
     puts("PASS exact same-layer prefetch preserves pins and reads each record once");
