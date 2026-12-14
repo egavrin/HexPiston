@@ -78,27 +78,39 @@ static inline __attribute__((always_inline)) void k_tile_q3_scales(HVX_Vector w,
     scales[1]=Q6_Vh_vasr_VhR(Q6_Vh_vshuffo_VhVh(signed_bytes,even),8);
 }
 
-/* Keep the weighted activation sums separate so the zero point (4)
-   is subtracted just once per block. The 32-row result is acc - 4*low.
-   Codes range from 0 to 7. The int32 bound for a block of 8 groups is
-   (2*16*7*127*32 + 2*4*32*16*127) * QX_INT_UNIT < 2^27. */
-static inline __attribute__((always_inline)) void k_tile_q3_group(const HVX_Vector *codes, HVX_Vector scale, HVX_Vector *low,
-                                                                  const qx_int_row *rows, unsigned m, unsigned G, HVX_Vector *acc) {
+/* Apply the code offset with the same signed scales. Both the
+   16-value sums and the scaled dot now share one accumulator per row.
+   Even before cancellation, 8*32*127*(7+4)*32*QX_INT_UNIT < 2^27. */
+static inline __attribute__((always_inline)) HVX_Vector k_tile_q3_row(
+        const HVX_Vector *codes, HVX_Vector scale, HVX_Vector offset,
+        const qx_int_row *row, unsigned G, HVX_Vector acc) {
+    const int32_t *pair = (const int32_t *)__builtin_assume_aligned(row->uhalf[G], 8);
+    HVX_Vector a = Q6_Vw_vrmpy_VubRb(codes[0], qx_int_word(row, G, 0, 0)), b = Q6_Vw_vrmpy_VubRb(codes[4], qx_int_word(row, G, 4, 0));
 #pragma clang loop unroll(full)
-    for (unsigned j = 0; j < m; ++j) {
-        const qx_int_row *row = rows + j;
-        const int32_t *pair = (const int32_t *)__builtin_assume_aligned(row->uhalf[G], 8);
-        HVX_Vector a = Q6_Vw_vrmpy_VubRb(codes[0], qx_int_word(row, G, 0, 0)), b = Q6_Vw_vrmpy_VubRb(codes[4], qx_int_word(row, G, 4, 0));
-#pragma clang loop unroll(full)
-        for (unsigned v = 1; v < 4; ++v) {
-            a = Q6_Vw_vrmpyacc_VwVubRb(a, codes[v], qx_int_word(row, G, v, 0));
-            b = Q6_Vw_vrmpyacc_VwVubRb(b, codes[4+v], qx_int_word(row, G, 4+v, 0));
-        }
-        HVX_Vector part = Q6_Vw_vdmpy_VhVh_sat(Q6_Vh_vshuffe_VhVh(b, a), scale);
-        acc[j] = Q6_Vw_vmpyiacc_VwVwRb(acc[j], part, pair[0]);
-        low[j] = Q6_Vw_vdmpyacc_VwVhRh_sat(low[j], scale, pair[1]);
-        if (j%2 && j+1 < m) __asm__ volatile("" ::: "memory");
+    for (unsigned v = 1; v < 4; ++v) {
+        a = Q6_Vw_vrmpyacc_VwVubRb(a, codes[v], qx_int_word(row, G, v, 0));
+        b = Q6_Vw_vrmpyacc_VwVubRb(b, codes[4+v], qx_int_word(row, G, 4+v, 0));
     }
+    HVX_Vector part = Q6_Vw_vdmpy_VhVh_sat(Q6_Vh_vshuffe_VhVh(b, a), scale);
+    acc = Q6_Vw_vdmpyacc_VwVhRh_sat(acc, offset, pair[1]);
+    acc = Q6_Vw_vmpyiacc_VwVwRb(acc, part, pair[0]);
+    return acc;
+}
+
+static inline __attribute__((always_inline)) void k_tile_q3_group(const HVX_Vector *codes, HVX_Vector scale,
+                                                                  const qx_int_row *rows, unsigned m, unsigned G, HVX_Vector *acc) {
+    HVX_Vector offset = Q6_Vh_vmpyi_VhRb(scale, 0xfcfcfcfc); /* four signed bytes of -4 */
+    /* Unpack each code vector once across a long verification. Short
+       batches have a constant row count and keep the sums in registers. */
+    if (m > QX_INT_MAX_ROWS) {
+#pragma clang loop unroll(disable)
+        for (unsigned j = 0; j < m; ++j)
+            acc[j] = k_tile_q3_row(codes, scale, offset, rows + j, G, acc[j]);
+        return;
+    }
+#pragma clang loop unroll(full)
+    for (unsigned j = 0; j < m; ++j)
+        acc[j] = k_tile_q3_row(codes, scale, offset, rows + j, G, acc[j]);
 }
 
 /* Project m rows (1 to QX_INT_MAX_ROWS per group) through n tiled rows (a multiple of 32) of Q2_K (base 10), Q3_K (11) or Q4_K (12).
@@ -112,13 +124,14 @@ static inline __attribute__((always_inline)) void k_tile_matmul_rows(unsigned ba
     const HVX_Vector two_bits = Q6_V_vsplat_R(0x03030303), nibble = Q6_V_vsplat_R(0x0f0f0f0f);
     for (unsigned first = 0; first < n; first += 32) {
         if (first+32 < n) qx_int_fetch(tile + panel_bytes, panel_bytes);
-        HVX_Vector total[QX_INT_MAX_ROWS], acc[QX_INT_MAX_ROWS], low[QX_INT_MAX_ROWS], codes[8];
+        HVX_Vector total[QX_INT_VERIFY_ROWS], acc[QX_INT_VERIFY_ROWS], low[QX_INT_MAX_ROWS], codes[8];
         for (unsigned j = 0; j < m; ++j) total[j] = Q6_V_vzero();
         /* Q3_K: the d values of the panel come first. */
         const uint8_t *d_values = tile;
         tile += d_bytes;
         for (unsigned b = 0; b < k/256; ++b, tile += tile_bytes) {
-            for (unsigned j = 0; j < m; ++j) acc[j] = low[j] = Q6_V_vzero();
+            for (unsigned j = 0; j < m; ++j) acc[j] = Q6_V_vzero();
+            if (!q3) for (unsigned j = 0; j < m; ++j) low[j] = Q6_V_vzero();
             if (q3) {
                 const uint8_t *scales = tile, *low_bits = tile + QX_Q3_K_TILE_LOW, *high_bits = tile + QX_Q3_K_TILE_HIGH;
                 HVX_Vector w0 = qx_int_load_at(scales, aligned), w1 = qx_int_load_at(scales + 128, aligned);
@@ -147,16 +160,15 @@ static inline __attribute__((always_inline)) void k_tile_matmul_rows(unsigned ba
                                                        Q6_Q_vand_VR(high_bytes[v], 0x01010101u << G),
                                                        0x04040404);
                         }
-                        k_tile_q3_group(codes, scale[G], low, rows, m, 8*b+G, acc);
+                        k_tile_q3_group(codes, scale[G], rows, m, 8*b+G, acc);
                     }
                 }
                 HVX_Vector halves;
                 memcpy(&halves, d_values + 64*b, sizeof(halves));
                 HVX_Vector d = Q6_V_lo_W(Q6_Wsf_vcvt_Vhf(Q6_Vh_vshuff_Vh(halves)));
-#pragma clang loop unroll(full)
+#pragma clang loop unroll(enable)
                 for (unsigned j = 0; j < m; ++j) {
-                    HVX_Vector centered=Q6_Vw_vsub_VwVw(acc[j],Q6_Vw_vasl_VwR(low[j],2));
-                    HVX_Vector block=Q6_Vsf_vmpy_VsfVsf(d,Q6_Vsf_equals_Vw(centered));
+                    HVX_Vector block=Q6_Vsf_vmpy_VsfVsf(d,Q6_Vsf_equals_Vw(acc[j]));
                     total[j]=Q6_Vsf_vadd_VsfVsf(total[j],Q6_Vsf_vmpy_VsfVsf(block,qx_int_splat(rows[j].scale[b])));
                 }
                 continue;
@@ -234,6 +246,8 @@ static inline void k_tile_matmul(unsigned base, unsigned n, unsigned k, const ui
 #define K_TILE_Q3(M) (aligned ? k_tile_matmul_rows(11, 1, n, k, tile, rows, M, out, stride) \
                               : k_tile_matmul_rows(11, 0, n, k, tile, rows, M, out, stride))
     if (base == 10) QX_INT_ROWS(m, K_TILE_Q2, rows, 1, out, stride);
+    else if (base == 11 && aligned && m > QX_INT_MAX_ROWS && m <= QX_INT_VERIFY_ROWS)
+        k_tile_matmul_rows(11, 1, n, k, tile, rows, m, out, stride);
     else if (base == 11) QX_INT_ROWS(m, K_TILE_Q3, rows, 1, out, stride);
     else QX_INT_ROWS(m, K_TILE_Q4, rows, 1, out, stride);
 #undef K_TILE_Q3

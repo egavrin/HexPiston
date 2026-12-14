@@ -7,8 +7,8 @@
 #include <hexagon_protos.h>
 #endif
 
-/* The integer kernels take one to QX_INT_MAX_ROWS activation rows in one weight pass. */
-enum { QX_INT_ROW_K = 8192, QX_INT_MAX_ROWS = 6 };
+/* Short kernels specialize up to six rows. A verified block may use four groups. */
+enum { QX_INT_ROW_K = 8192, QX_INT_MAX_ROWS = 6, QX_INT_VERIFY_ROWS = 4*QX_INT_MAX_ROWS };
 
 /* Each call uses a constant row count so the accumulators stay in
    registers. A wide verification reuses the current DMA panel for

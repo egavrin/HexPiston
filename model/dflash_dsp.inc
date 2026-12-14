@@ -4,7 +4,7 @@ static unsigned resident_slot(const graph *g,unsigned key,unsigned hint);
 _Static_assert(QG_H==QX_DF_H && QG_VOCAB==QX_DF_VOCAB && QG_CHUNK==DF_N,"draft geometry");
 _Static_assert(QX_DF_LAYER_BYTES+QG_WINDOW_TAIL<=QX_HMX_BANK_MAX_PAYLOAD,"draft window size");
 _Static_assert(QG_DF_BANDS<=32,"draft head selection mask");
-_Static_assert(QX_DF_VERIFY<=4*QX_INT_MAX_ROWS,"preserve the target integer decode path");
+_Static_assert(QX_DF_VERIFY<=QX_INT_VERIFY_ROWS,"preserve the target integer decode path");
 
 static int df_window(qx_dsp_context *ctx,graph *g,unsigned i,const uint8_t *data,size_t bytes) {
     if (i>=QX_DF_SECTIONS || g->pos || g->plan || bytes!=sizeof(qx_bank_span) ||

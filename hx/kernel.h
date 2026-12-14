@@ -102,7 +102,7 @@ extern "C" {
 typedef int (*qx_record_consumer)(void *owner,unsigned index,const uint8_t *data);
 int qx_dsp_record_stream(qx_dsp_context *ctx,const uint64_t *sources,unsigned n,unsigned bytes,unsigned prefill_rows,
                          qx_record_consumer consume,void *owner,int *handled);
-enum { QX_EXPERT_INPUTS=4*QX_INT_MAX_ROWS };
+enum { QX_EXPERT_INPUTS=QX_INT_VERIFY_ROWS };
 /* Verification and replay must use the arithmetic of a single decode,
    including a partial final group. Prefill keeps its existing cutover. */
 static inline unsigned qx_int_limit(const qx_dsp_context *ctx) {
