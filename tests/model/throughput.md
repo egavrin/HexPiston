@@ -10,6 +10,18 @@ Each [run](results/oppo-prefill.csv) used the same CPH2765, v5 Q3_K pack, tokeni
 
 The phone ran each text with 3,340 input tokens and 129 predictions. Decode counts the 128 tokens after the first prediction and includes all draft, verification, rollback and I/O time. Each pair matched the target on all 129 IDs and output bytes. The table uses **4,480 MiB** for experts throughout.
 
+| Input | Revision | Target prefill / decode | Q4_K with lookup prefill / decode | Decode speedup |
+|---|---|---:|---:|---:|
+| README | `8547f71` | 303.17 / 9.13 | 311.14 / 29.05 | 3.18× |
+| Library log in Russian | `8547f71` | 312.13 / 10.17 | 300.28 / 13.12 | 1.29× |
+
+All rates are tokens/s. The model continued the README, copying 122 of 129 predicted IDs from one passage. It needed 14 speculative rounds and a final unassisted step. The Russian task needed 63 rounds. The first prediction including startup took 11.86 and 12.44 s respectively with Q4_K. Time to the last prediction was 16.27 and 22.19 s. The fixed-count benchmark stops at the requested count. Neither response contained an EOS marker.
+
+`8547f71` divides each 2,048-column mix across eight independent ranges for batches shorter than eight. Every output still accumulates the four residual channels in order. One to three positions used to run serially. On the library log, DSP time across 63 rounds fell from 8.55 and 8.54 s on `49434bd` to 8.20 s. The time outside RPCs varied from 0.96 to 1.30 s across the three runs. Storage variance can mask part of the gain.
+
+<details>
+<summary>Earlier 128-token runs and the changes behind them</summary>
+
 | Input | Revision and mode | Prefill, tokens/s | Decode, tokens/s |
 |---|---|---:|---:|
 | README | `6b0dfd4` target alone | 293.89 | 9.30 |
@@ -68,11 +80,15 @@ With 5,200 MiB, `4775a6a` measured **304.65 / 30.02** on the README and **307.41
 
 `49434bd` reuses the free space in the 164-byte expert wait to announce up to 104 future records in execution order for batches wider than six. A resume still pins at most 44 references. The host reserves space for demand before protecting the nearest future hits. On the README the first run read 5.42 GB during decode, down from 5.95 GB on `4775a6a`. The four 24-row passes averaged 904 MB and 424.5 RPCs each. The Russian run used only one to six rows per pass, so the longer list never applied. It read 6.34 GB and spent 1.30 s outside RPCs. The [CSV](results/oppo-prefill.csv) includes additional control runs on `4775a6a` to show the spread between processes.
 
+At `49434bd`, changing only the cache budget from 2,040 to 4,480 and 5,200 MiB gave 299.17 / 19.77, 315.65 / 29.65 and 277.71 / 30.54 tokens/s on the README. The same 15 rounds read 13.00, 5.42 and 4.25 GB during decode. The 5,200 MiB run left 2.02 GiB available at its lowest sample. On the library log that budget gave 308.41 / 13.82. The automatic ceiling remains 4,480 MiB.
+
 The 1,224-token case measured 205.06 / 14.30 tokens/s at `0efc936`, 207.76 / 15.27 at `bd78c2c` and 214.01 / 16.30 at `4ea1910`. The same 52 rounds spent 32.4, 27.7 and 23.4 ms per round outside DSP calls. All three runs read about 130 MB per round. Comparisons between individual runs include storage variability.
 
 A smaller cache can hide the kernel gain behind storage waits. At 3,440 MiB the README measured 299.32 / 17.13 tokens/s on `6b0dfd4` and 316.18 / 17.66, 305.63 / 17.49 and 301.63 / 17.26 on `5792ae3`. File-cache state and temperature varied. The change only affects decode.
 
 A separate instrumented pass on the README at `5792ae3` with 3,440 MiB gave 296.95 / 17.26 tokens/s. Of 11.248 s through the first prediction, 2.952 s went to dense projections, 2.308 s to routing and experts, 1.425 s to GDN, 1.220 s to sparse attention and 2.059 s to other DSP work including the head. The remaining 1.284 s includes transport. Storage overlaps DSP work. At 500 tokens/s the entire pass must fit in 6.680 s.
+
+</details>
 
 Generate the inputs with `throughput-prompts.py`. Run `oppo-bench.py` on `p3340.txt` and `p3340-city.txt` with `--cache-mib 4480 --count 129`, using a fresh output directory for each invocation. Run the target first and pass its `result.json` as `--golden` with `--draft` for the paired comparison.
 
@@ -158,7 +174,7 @@ The [RadixArk model card](https://huggingface.co/RadixArk/Qwen4-35B-A3B-Dflash2/
 
 [MobiInfer v0.4.9](https://github.com/IPADS-SAI/Mobiinfer-Android/blob/50485b2845b19a5317c88fd65a39500beb52fd57/README_EN.md#performance) reports 34.1 decode tokens/s for 77 input tokens on a 16 GB vivo device using Q2_K and its m2v10 DFlash2 draft. It reports 253.1 prefill tokens/s at 1,224 and 462.9–509.0 at 3,340. Its [HMX kernel](https://github.com/IPADS-SAI/Mobiinfer-Android/blob/50485b2845b19a5317c88fd65a39500beb52fd57/ggml/src/ggml-hexagon/htp/hmx-mm-kernels-tiled.h#L1032-L1105) batches matrix work in tiles. Its [expert loader](https://github.com/IPADS-SAI/Mobiinfer-Android/blob/50485b2845b19a5317c88fd65a39500beb52fd57/src/llama-moe-slot.cpp#L16596-L16647) overlaps expert reads with computation on ready groups. HexPiston keeps the reduction order fixed, pins a prefix of available records and prefetches later records while the DSP consumes that prefix.
 
-[TensorFold for Android](https://github.com/ThinkOffApp/tensorfold-android#measured-numbers) reports 13.69 and 15.12 decode tokens/s on the Galaxy Z Fold8 story prompt in Fast mode. Its [Vulkan engine](https://github.com/ThinkOffApp/TensorFold/tree/e0150fd557c4902a767e429ef53cc2d96cf357ea/vulkan_m1) combines expert requests for two rows and verifies one MTP proposal. HexPiston batches the union for up to six target rows and validates DFlash2 proposals against the target vocabulary. Different inputs, storage, memory budgets and compute backends limit direct comparisons.
+[TensorFold for Android](https://github.com/ThinkOffApp/tensorfold-android#measured-numbers) reports 13.69 and 15.12 decode tokens/s on the Galaxy Z Fold8 story prompt in Fast mode. Its [Vulkan engine](https://github.com/ThinkOffApp/TensorFold/tree/e0150fd557c4902a767e429ef53cc2d96cf357ea/vulkan_m1) combines expert requests for two rows and verifies one MTP proposal. HexPiston batches the expert union for up to six rows with the neural draft and up to 24 on a long history match. The target validates both against its full vocabulary. Different inputs, storage, memory budgets and compute backends limit direct comparisons.
 
 ## Real-device comparison
 
@@ -216,7 +232,7 @@ python3 tests/model/loopback/run.py "${common[@]}" --count 33 --out /tmp/qx-long
 python3 tests/model/loopback/check-v5.py /tmp/qx-short /tmp/qx-long
 ```
 
-The CPU target and Q4_K draft at `48b41da`, `2bd3c48`, `5792ae3` and `bd78c2c` matched all 1,139 predictions and output bytes on the 19 prompts. The checker compares each mode independently with the frozen master. The [earlier report](https://github.com/egavrin/HexPiston/blob/81d6a78d051af994efb41e15c6cba9ada7f40e16/tests/model/throughput.md) includes draft calibration, expert cache experiments, embedding reads and individual simulator cycle counts.
+The CPU target and Q4_K draft at `48b41da`, `2bd3c48`, `5792ae3`, `bd78c2c`, `b21e858` and `49434bd` matched all 1,139 predictions and output bytes on the 19 prompts. The checker compares each mode independently with the frozen master. The [earlier report](https://github.com/egavrin/HexPiston/blob/81d6a78d051af994efb41e15c6cba9ada7f40e16/tests/model/throughput.md) includes draft calibration, expert cache experiments, embedding reads and individual simulator cycle counts.
 
 ### Expert cache calibration
 
@@ -244,6 +260,9 @@ for name in expert-stream int-stream prefill-tiles prefill-projection prefill-ch
     hyper-prefill activation-table gdn-chunk gdn-verify qsa-prefill qsa-group qsa-decode; do
     bash "tests/hx/$name.sh" || exit 1
 done
+bash tests/model/hyper-rows.sh
+bash tests/model/residual-rms.sh
+bash tests/model/residual-rms.sh yield
 ```
 
 `gdn-chunk` checks disjoint panels, every output row and all recurrent heads. Its eight-panel test matched the serial state and outputs byte for byte at 4 MiB. At 8 MiB the largest relative L2 errors were 4.93e-07 per output and 2.73e-05 per state head. The convolution ring matched exactly. `gdn-verify` checks a partial commit in the last six context slots. `expert-stream` compares ordered results against the materialized path under both 4 and 8 MiB grants and checks DMA failure ownership. `expert-stream` also checks the four residuals and router metadata for 65 tokens, including a switch to an untiled projection partway through one expert. The tests use simulated transfers. Only the phone runs measure end-to-end latency.
