@@ -229,7 +229,7 @@ The first prediction follows prefill. Count it once. For 33 predictions, decode 
 
 First [fetch and verify the tokenizer vocabulary](../../README.md#build-and-run-the-text-graph). This path runs the production CLI, pack readers, tokenizer, host scheduling, graph, draft and verification logic. [The local transport](loopback/transport.cpp) substitutes CPU arithmetic and a synchronous transport for the hardware matrix operations and FastRPC. It cannot check cDSP memory mappings, instruction timing or rounding on a device.
 
-Use Linux x86-64, Clang, G++ with OpenMP and Rust 1.93.1. Build the [target pack](../../README.md#export-the-device-weights) and [draft pack](../../README.md#optional-dflash2-decoding) first. Set `pack` and `draft` to their paths. Use a machine with sufficient memory for a 4,480 MiB expert cache, the resident weights, states, prompt slabs and the file cache.
+Use Linux x86-64, Clang, G++ with OpenMP and Rust 1.93.1. Build the [target pack](../../README.md#export-the-device-weights) and [draft pack](../../README.md#dflash2-draft-pack) first. Set `pack` and `draft` to their paths. Use a machine with sufficient memory for a 4,480 MiB expert cache, the resident weights, states, prompt slabs and the file cache.
 
 ```bash
 cargo +1.93.1 build --release --locked --manifest-path tokenizer/Cargo.toml
@@ -297,4 +297,4 @@ bash tests/model/residual-rms.sh yield
 
 For an independent check of the draft parameters, selector, causal attention and real five-layer projections, run `CC=clang CXX=clang++ PYTHON=python3 bash tests/dflash/checkpoint.sh /path/to/model.safetensors` with NumPy, PyTorch and the original RadixArk source. Run `bash tests/dflash/verify.sh` for prefix, rollback, EOS, clipping and CLI coverage.
 
-At `5594f3a` this check reproduced both [published draft hashes](../../README.md#optional-dflash2-decoding) from the BF16 checkpoint. It checked 81 tensors per pack and 41 projections at context lengths 3, 32, 2,051 and 4,094. With three context tokens and six draft rows the v81 simulator measured 48,767,796 pcycles for Q4_K and 62,111,178 for Q8_0. The Q4_K hidden and feature cosine similarities to the reference were 0.999233 and 0.999032. These checks cover the draft subgraph. End-to-end acceptance depends on the target and the input.
+At `5594f3a` this check reproduced both [published draft hashes](../../README.md#dflash2-draft-pack) from the BF16 checkpoint. It checked 81 tensors per pack and 41 projections at context lengths 3, 32, 2,051 and 4,094. With three context tokens and six draft rows the v81 simulator measured 48,767,796 pcycles for Q4_K and 62,111,178 for Q8_0. The Q4_K hidden and feature cosine similarities to the reference were 0.999233 and 0.999032. These checks cover the draft subgraph. End-to-end acceptance depends on the target and the input.

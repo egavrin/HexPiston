@@ -1,10 +1,68 @@
 # HexPiston
 
-HexPiston is an experimental open-source runtime for running large language models locally on Qualcomm Hexagon NPUs. It starts with Qwen4-35B-A3B on the OPPO Find N6. The idea is to tune the compute kernels, weight layout, and expert streaming together for one model and one chip, then measure what that buys us in speed and memory on a real phone.
+HexPiston runs a 35-billion-parameter language model entirely on a phone. It is an experimental runtime for Qualcomm Hexagon NPUs that starts with one model and one device: Qwen4-35B-A3B on the OPPO Find N6 (Snapdragon SM8850, Hexagon v81). The compute kernels, the weight layout and the expert streaming are tuned together for that pair, and every result is measured on the real phone.
 
-The Android arm64 host loads a v5 device pack and calls a v81 cDSP module through FastRPC. The module uses Hexagon Matrix Extensions (HMX) for prefill and Hexagon Vector Extensions (HVX) for small matrix products. The expert target runs one selected expert. The full target adds the tokenizer, the 40-layer text graph and an optional [DFlash2 draft model](#optional-dflash2-decoding).
+[![HexPiston demo: the phone reads 2,753 tokens at 322 tokens/s and writes an edited file at 35.8 tokens/s](docs/demo.jpg)](docs/demo.mp4)
 
-See [OPPO benchmarking](#oppo-benchmarking) for a paired, fixed-count run with token-by-token comparison. The [validation notes](tests/model/throughput.md) include reproducible prompts, CPU checks with real weights and v81 simulator results.
+The [demo video](docs/demo.mp4) is one live run in real time. The phone reads a palette guide and an SVG scene, writes the recolored scene, and then answers a short chat request.
+
+## Results
+
+OPPO Find N6, v5 Q3_K device pack, Q4_K DFlash2 draft, default settings, revision `4361bae`. Rates are tokens per second. Each row is one run.
+
+| Task | Prompt tokens | Prefill | Decode |
+|---|---:|---:|---:|
+| Short question | 77 | 27.7 | 13.8 |
+| Report on a long Russian text | 3,340 | 338 | 13.9 |
+| Edit of an SVG file (the demo, 1,277 output tokens) | 2,753 | 322 | 35.8 |
+| Continuation that repeats a long document (512 output tokens) | 3,340 | 325 | 39.2 |
+
+The best single measurements are 343 tokens/s for prefill and 39.2 tokens/s for decode.
+
+Read these numbers with their conditions:
+
+- **Decode depends on the task.** Free text runs at 13–14 tokens/s. When the output repeats text from the context, as in an edit of a file, the engine verifies up to 24 tokens in one pass and reaches 35–39 tokens/s.
+- **Prefill depends on the prompt length.** Long prompts amortize the fixed cost of the first pass.
+- **Heat matters.** A hot phone throttles: at 65 °C the demo run dropped to 231 and 18 tokens/s.
+- The first published build (`8738cd4`) measured 0.59 and 6.52 tokens/s on the 77-token prompt.
+
+The [validation notes](tests/model/throughput.md) hold every measurement, the prompts, the CPU checks with real weights and the v81 simulator results.
+
+## How it works
+
+- The Android arm64 host loads a device pack and calls a cDSP module through FastRPC. The pack holds the weights in the layout that the DSP kernels read.
+- **Prefill** runs on Hexagon Matrix Extensions (HMX) in 32-row panels, one layer at a time over the whole prompt.
+- **Decode** runs on Hexagon Vector Extensions (HVX) with integer kernels on eight workers.
+- **Experts** of the mixture-of-experts layers stay in a host cache. The DSP reads them by DMA, and the host reads ahead in execution order.
+- **Speculative decoding** uses a small [DFlash2 draft model](#dflash2-draft-pack) and a lookup in the committed text. The target model verifies every proposed token, so the output is the target's own.
+
+## Status and limits
+
+This is a research runtime, not a product.
+
+- It supports one model and one phone. Other Hexagon versions and other models need new kernels and a new pack layout.
+- It is a command-line program that runs from `adb shell`. There is no Android app.
+- The context is 4,096 tokens, including the output. Decoding is greedy.
+- The phone build has not been shown equal to a reference implementation. Its output differs from the CPU build of the same code after a few tokens, because HMX changes the order of floating-point operations. The validation notes record the differences.
+- The expert cache takes up to 5,760 MiB of memory, sized from the free memory at start.
+- The weights and the tokenizer data are not in this repository. The sections below name their sources and hashes.
+- The repository has no license file yet.
+
+## Repository layout
+
+| Path | Content |
+|---|---|
+| `hx/` | cDSP module: HVX and HMX kernels, DMA, FastRPC service |
+| `model/` | The 40-layer text graph: host side, DSP side and the `qx-run` program |
+| `weights/` | Device pack builder and reader, quantizers, DFlash2 pack reader |
+| `tokenizer/` | Tokenizer library |
+| `tools/` | Build script and the DFlash2 pack converter |
+| `tests/` | Native tests, v81 simulator tests, phone benchmark driver, measurements |
+| `reference/` | Python reference of the original model, used for checks |
+
+## Acknowledgements
+
+The model weights come from `ggml-org/Qwen4-35B-A3B-GGUF`. The draft model comes from [RadixArk/Qwen4-35B-A3B-Dflash2](https://huggingface.co/RadixArk/Qwen4-35B-A3B-Dflash2). Each has its own license.
 
 ## Weights
 
@@ -131,7 +189,7 @@ qx-run benchmark PACK DRAFT_PACK|- TIKTOKEN_MODEL 4096 32 33 RAW_TEXT [CACHE_MIB
 
 Converting the four pinned sources on Linux produced a 25,869,839,232-byte pack with SHA-256 `6cd51471d4562d116d8e6525f9afe29b3086a7cecf05c672042f71e642a73174`. The dense v5 pack contains all 912 tensors. It keeps Q2_K gate and up projections, converts routed down projections from Q4_K to Q3_K, and stores them as 32-row tiles. It retains Q8_0 shared experts. Selected attention and GDN matrices use Q3_K, other eligible matrices use Q4_K, and the vocabulary head uses Q5_K. See `qxp_layout` in [weights/qx_pack.cpp](weights/qx_pack.cpp). These conversions can change predictions relative to the source GGUF. `qx-pack check` compares the entire pack against a fresh conversion.
 
-### Optional DFlash2 decoding
+### DFlash2 draft pack
 
 The [published draft packs](https://huggingface.co/egavrin/HexPiston-Qwen4-35B-A3B/tree/3599b2cb214603c75dcf290d7d4646b69da05b7b) use the same five-layer model. The smaller pack quantizes its 45 transformer matrices to Q4_K and keeps feature projection and candidate selection in Q8_0. Norms and the convolution base kernels stay in FP32. The [OPPO measurements](tests/model/throughput.md#oppo-find-n6-measurements) use the smaller pack.
 
