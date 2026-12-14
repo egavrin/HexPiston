@@ -1,10 +1,10 @@
 # Qwen4-35B-A3B on Hexagon v81
 
-The goals are 30 committed decode tokens/s and 500 prompt tokens/s. **Both remain open for general use.** On repeated text, a 512-token run reached 32.35 tokens/s and a 128-token run with a larger cache reached 30.02 tokens/s. Compare complete runs on the same phone, input, output length and cache budget. The CPU tests check behavior and the simulator measures individual kernels.
+The goals are 500 prompt tokens/s and 30 committed decode tokens/s. **Both remain open for general use.** On `8547f71` with 3,340 input tokens and 512 timed outputs, a Russian report measured **305.23 / 13.38** tokens/s. A repeated passage reached **292.05 / 33.26** at the automatic cache ceiling and **293.63 / 34.70** with an explicit 4,960 MiB budget. Compare the same phone, prompt, output count and cache budget. The CPU tests check behavior and the simulator measures individual kernels.
 
 ## OPPO Find N6 measurements
 
-Each [run](results/oppo-prefill.csv) used the same CPH2765, v5 Q3_K pack, tokenizer and 2,040 MiB expert cache unless the case name includes `3440`, `4480` or `5200` for the corresponding cache size in MiB. The first prediction counts toward prefill. Time includes host reads, DSP work and the output head. It excludes process and model startup. Each process started fresh. Android reported thermal status 0 before and after each run. File cache and temperature varied.
+Each [run](results/oppo-prefill.csv) used the same CPH2765, v5 Q3_K pack, tokenizer and 2,040 MiB expert cache unless the case name includes `3440`, `4480`, `4800`, `4960` or `5200` for the corresponding cache size in MiB. The first prediction counts toward prefill. Time includes host reads, DSP work and the output head. It excludes process and model startup. Each process started fresh. Android reported thermal status 0 before and after each run. File cache and temperature varied.
 
 ### Long context with and without DFlash2
 
@@ -18,6 +18,10 @@ The phone ran each text with 3,340 input tokens and 129 predictions. Decode coun
 All rates are tokens/s. The model continued the README, copying 122 of 129 predicted IDs from one passage. It needed 14 speculative rounds and a final unassisted step. The Russian task needed 63 rounds. The first prediction including startup took 11.86 and 12.44 s respectively with Q4_K. Time to the last prediction was 16.27 and 22.19 s. The fixed-count benchmark stops at the requested count. Neither response contained an EOS marker.
 
 `8547f71` divides each 2,048-column mix across eight independent ranges for batches shorter than eight. Every output still accumulates the four residual channels in order. One to three positions used to run serially. On the library log, DSP time across 63 rounds fell from 8.55 and 8.54 s on `49434bd` to 8.20 s. The time outside RPCs varied from 0.96 to 1.30 s across the three runs. Storage variance can mask part of the gain.
+
+A second clean Q4_K run on the same inputs gave **295.99 / 26.73** and **290.71 / 12.13**. The accepted prefixes were identical. Time outside RPCs grew from 0.64 to 0.94 s on the README and from 1.27 to 1.67 s on the library log. Battery temperature at the end of the second report was 39.3 °C. Each row is a complete run.
+
+At 4,800 MiB, `8547f71` measured 287.36 / 29.38 and 307.03 / 13.16. Both runs left about 2.15 GiB available at the lowest sample. The automatic ceiling stays at 4,480 MiB.
 
 <details>
 <summary>Earlier 128-token runs and the changes behind them</summary>
@@ -94,13 +98,50 @@ Generate the inputs with `throughput-prompts.py`. Run `oppo-bench.py` on `p3340.
 
 ### 512 timed tokens
 
-With the same README prompt and 4,480 MiB, `794d084` measured **315.18 / 9.55** with the target alone and **294.89 / 32.35** with Q4_K and lookup. All 513 IDs and output bytes matched. Of the 513 predictions, the last 506 reproduce a single passage starting at zero-based prompt position 2,023. Twenty 24-row passes delivered 480 tokens. The entire decode interval took 15.824 s, including the initial non-copying steps. This 3.39× result describes repeated text. The 128-token runs above remain the primary comparison.
+For each 3,340-token input, `8547f71` ran with 4,480 MiB of expert cache in a fresh process. All 513 predictions and output bytes agreed in each pair. Neither output contained EOS.
 
-On the Russian library log with the same settings, `794d084` measured **304.62 / 10.14** for the target and **312.55 / 13.66** with Q4_K and lookup. All 513 predictions and output bytes matched. The longest contiguous match with the input was 15 tokens. The verifier accepted 279 of 423 proposals across 232 rounds, plus one unassisted step. The only 24-position pass emitted seven tokens. Target verification alone consumed 33.32 s of the 37.49 s decode interval. At 30 tokens/s the entire interval would have to fit in 17.07 s.
+| Input | Target prefill / decode | Q4_K with lookup prefill / decode | Decode speedup | Time to first / last prediction with draft, including startup |
+|---|---:|---:|---:|---:|
+| README | 311.97 / 9.75 | **292.05 / 33.26** | 3.41× | 12.68 / 28.08 s |
+| Library log in Russian | 320.27 / 10.08 | **305.23 / 13.38** | 1.33× | 12.18 / 50.45 s |
+
+The model continued the README despite the summary instruction. Its last 506 predictions repeated a passage starting at zero-based prompt position 2,023. Twenty 24-row passes emitted 480 tokens. The median wait from the last prediction of one batch to the first of the next was 646 ms. The 95th percentile was 709 ms.
+
+On the library log, the longest matching passage was 15 tokens. The verifier accepted 279 of 423 proposals in 232 rounds and finished with one unassisted step. The only 24-row pass emitted seven tokens. The median wait was 148 ms and the 95th percentile was 234 ms. These waits use the CLI timestamps, including the first batch after prefill. The benchmark measures throughput across all 512 tokens.
+
+Verification took 33.97 of 38.27 s on the library log. At 30 tokens/s the entire decode budget is 17.07 s. With all decisions and other costs fixed, the verifier would need to run 2.66× as fast. Dense projections and experts used 10.83 and 8.10 s. Halving both times alone would give about 17.77 tokens/s. The budget for prefill is 6.680 s. With the draft enabled, DSP service alone took 9.64 s on the README and 9.73 s on the library log.
+
+With a manual 4,960 MiB budget, Q4_K measured **293.63 / 34.70** on the README and **299.53 / 13.51** on the report. Both runs matched all 513 predictions and bytes of the 4,480 MiB controls. They followed the same acceptance decisions as Q4_K at 4,480 MiB. Logical reads during decode fell from 17.83 to 14.70 GB and from 18.86 to 14.75 GB respectively. The lowest available memory samples were 2.25 and 2.18 GiB. The 34.70 result is for copying text with extra memory.
+
+The earlier pairs at `794d084` measured 315.18 / 9.55 and 294.89 / 32.35 on the README, then 304.62 / 10.14 and 312.55 / 13.66 on the library log. The [CSV](results/oppo-prefill.csv) records the raw rates, times, revision and hashes. Storage waits and temperature vary between processes.
 
 Repeat the paired benchmark with `--count 513` to time 512 committed tokens. The CSV distinguishes these runs by `512` in the case name and `513` in the prediction count.
 
-### Current prefill
+### Original phone build and current defaults
+
+These runs used 33 predictions on identical prompt IDs with the same v5 pack and tokenizer. The original `master` (`8738cd4`) used 2,040 MiB for experts. With no cache override, `8547f71` selected 4,480 MiB on this phone. Both new modes produced identical IDs and bytes. The first difference from `master` was at prediction 6 on 77 input tokens and prediction 3 on 1,224, counting from one.
+
+| Input tokens | Original target prefill / decode | New target prefill / decode | New Q4_K prefill / decode | Original to Q4_K decode gain | First prediction with startup, original → Q4_K |
+|---:|---:|---:|---:|---:|---:|
+| 77 | 0.59 / 6.52 | 26.16 / 11.06 | 32.60 / 14.16 | 2.17× | 132.15 → 3.41 s |
+| 1,224 | 0.70 / 4.62 | 190.17 / 10.32 | 211.39 / 13.25 | 2.87× | 1,761.80 → 6.93 s |
+
+These ratios compare the complete configurations, including different cache budgets and continuations. The draft alone improved decode by 1.28× over the new target in both pairs. For the two new modes, use `oppo-bench.py` with `--count 33` and omit `--cache-mib`. The CSV labels those rows with `auto`. The three-way comparison script below instead fixes the same cache size by default.
+
+With 128 timed tokens and an explicit 4,480 MiB cache, Q4_K measured 31.03 / 13.19 on the 77-token input and 204.67 / 15.16 at 1,224. These longer outputs follow the original 33-token prefixes from the new target.
+
+### Prefill cost on the two long inputs
+
+Separate builds of `8547f71` with `QX_PREFILL_PROFILE=1` measured 293.30 / 27.30 on the README and 302.59 / 13.18 on the library log. Both matched the 129 predictions of the corresponding release run. These profiles are excluded from the CSV.
+
+| Input | Dense | Experts | GDN | Sparse attention | Other DSP including head | Outside DSP | Total seconds |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| README | 2.953 | 2.352 | 1.417 | 1.207 | 2.042 | 1.417 | 11.388 |
+| Library log | 2.768 | 2.350 | 1.420 | 1.217 | 2.061 | 1.221 | 11.038 |
+
+Halving only dense and expert time projects to 382 and 394 prompt tokens/s. On the report, readers were active for 4.83 s, overlapping graph RPCs for 3.37 s. The host spent 0.20 s explicitly waiting for readers. Worker and I/O times overlap the table entries.
+
+### Earlier prefill measurements
 
 Each run uses 33 predictions without a draft. The 3,340-token input makes 1,068,800 expert assignments, eight per token in each of 40 layers. The table reports prompt tokens/s.
 
@@ -232,7 +273,7 @@ python3 tests/model/loopback/run.py "${common[@]}" --count 33 --out /tmp/qx-long
 python3 tests/model/loopback/check-v5.py /tmp/qx-short /tmp/qx-long
 ```
 
-The CPU target and Q4_K draft at `48b41da`, `2bd3c48`, `5792ae3`, `bd78c2c`, `b21e858` and `49434bd` matched all 1,139 predictions and output bytes on the 19 prompts. The checker compares each mode independently with the frozen master. The [earlier report](https://github.com/egavrin/HexPiston/blob/81d6a78d051af994efb41e15c6cba9ada7f40e16/tests/model/throughput.md) includes draft calibration, expert cache experiments, embedding reads and individual simulator cycle counts.
+The CPU target and Q4_K draft at `48b41da`, `2bd3c48`, `5792ae3`, `bd78c2c`, `b21e858`, `49434bd` and `8547f71` matched all 1,139 predictions and output bytes on the 19 prompts. The checker compares each mode independently with the frozen master. The [earlier report](https://github.com/egavrin/HexPiston/blob/81d6a78d051af994efb41e15c6cba9ada7f40e16/tests/model/throughput.md) includes draft calibration, expert cache experiments, embedding reads and individual simulator cycle counts.
 
 ### Expert cache calibration
 
