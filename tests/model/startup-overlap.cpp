@@ -6,6 +6,7 @@
 #include <condition_variable>
 #include <mutex>
 #include <thread>
+#include <unistd.h>
 
 #define main qx_run_main
 #include "../../model/main.cpp"
@@ -32,6 +33,7 @@ qx_pack device_pack;
 qx_hmx transport;
 qx_model graph;
 qx_tokenizer tokenizer;
+bool preload_case;
 unsigned prompt_tokens,slab_tokens,slabs,targets,draft_steps,draft_enabled,draft_closed;
 qx_df_pack draft_pack;
 
@@ -44,8 +46,16 @@ void meet_tokenizer() {
 }
 
 void run_startup(Prompt prompt_input,Open open_result,const char *expected,unsigned tokens=1,bool fixed=false,
-                 bool drafting=false) {
+                 bool drafting=false,bool preload=false) {
     prompt_tokens=tokens;
+    preload_case=preload;
+    if (preload) {  // The prompt comes from standard input after the model is open.
+        std::FILE *input=std::tmpfile();
+        assert(input && std::fputc('x',input)=='x' && !std::fflush(input) && !std::fseek(input,0,SEEK_SET));
+        assert(dup2(fileno(input),0)==0);
+        std::clearerr(stdin);
+        std::fclose(input);
+    }
     slab_tokens=slabs=targets=draft_steps=draft_enabled=draft_closed=0;
     open_entered=transport_entered=tokenizer_entered=encode_finished=graph_entered=transport_closed=false;
     prompt_case=prompt_input;
@@ -53,7 +63,7 @@ void run_startup(Prompt prompt_input,Open open_result,const char *expected,unsig
     char pack[]="pack",vocab[]="vocab",context[]="4096",chunk[]="32",cap[]="4";
     char draft[]="draft.qxdf",none[]="-";
     char prompt[]={prompt_case==Prompt::malformed ? '\xff' : 'x','\0'};
-    char *args[]={pack,drafting?draft:none,vocab,context,chunk,cap,prompt};
+    char *args[]={pack,drafting?draft:none,vocab,context,chunk,cap,preload?none:prompt};
     try {
         generate(args,fixed);
         assert(slabs==1 && slab_tokens==tokens);
@@ -82,7 +92,7 @@ qx_tokenizer *qx_tokenizer_open(const char *) {
 }
 void qx_tokenizer_close(qx_tokenizer *) {}
 int64_t qx_tokenizer_encode(const qx_tokenizer *,const char *text,size_t bytes,int allow_special,uint32_t *ids,size_t capacity) {
-    assert(std::this_thread::get_id()!=main_thread);
+    assert((std::this_thread::get_id()==main_thread)==preload_case);
     assert(bytes==1 && !allow_special);
     if (*text=='\xff') {
         assert(!ids && !capacity);
@@ -137,7 +147,7 @@ int qx_hmx_get_stats(qx_hmx *,qx_hmx_stats *) { return 0; }
 int qx_hmx_dsp_counters(qx_hmx *,qx_dsp_counters *) { return 0; }
 
 int qx_model_open(qx_model **out,qx_pack *pack,qx_hmx *hmx,unsigned context,unsigned first,unsigned last) {
-    assert(std::this_thread::get_id()==main_thread && encode_finished);
+    assert(std::this_thread::get_id()==main_thread && encode_finished!=preload_case);
     assert(pack==&device_pack && hmx==&transport && context==QG_CONTEXT && first==0 && last==39);
     graph_entered=true;
     *out=&graph;
@@ -192,6 +202,7 @@ int main() {
         run_startup(Prompt::valid,Open::valid,nullptr,tokens,true);
     run_startup(Prompt::valid,Open::valid,nullptr,77,true,true);
     run_startup(Prompt::valid,Open::valid,nullptr,1,false,true);
+    run_startup(Prompt::valid,Open::valid,nullptr,5,false,true,true);
     const auto transport_error="cDSP session failed rc="+std::to_string(EIO);
     run_startup(Prompt::valid,Open::fastrpc_failure,transport_error.c_str(),1,false,true);
     run_startup(Prompt::missing_tokenizer,Open::valid,"cannot open released tokenizer",1,false,true);

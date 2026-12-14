@@ -340,14 +340,20 @@ void generate(char **args,bool fixed_count) {
     const char *draft_path=std::strcmp(args[1],"-")?args[1]:nullptr;
     if (!draft_path && !fixed_count) throw std::runtime_error("generate requires a DFlash2 draft pack");
     Session s;
-    std::packaged_task prepare_prompt([path=args[2],text=args[6],context,cap] {
-        std::unique_ptr<qx_tokenizer,decltype(&qx_tokenizer_close)> tok(qx_tokenizer_open(path),&qx_tokenizer_close);
-        if (!tok) throw std::runtime_error("cannot open released tokenizer");
-        size_t bytes=std::strlen(text);
-        auto length=qx_tokenizer_encode(tok.get(),text,bytes,0,nullptr,0);
+    /* TEXT "-" loads the model first and then reads the prompt from standard input, so that a caller can
+       keep a loaded model ready. Its times count from the end of that input. */
+    bool preload=!fixed_count && !std::strcmp(args[6],"-");
+    auto encode=[context,cap](qx_tokenizer *tok,const char *text,size_t bytes) {
+        auto length=qx_tokenizer_encode(tok,text,bytes,0,nullptr,0);
         if (length<=0 || uint64_t(length)+cap>context) throw std::runtime_error("empty prompt or requested tokens exceed context");
         std::vector<uint32_t> ids(static_cast<size_t>(length));
-        if (qx_tokenizer_encode(tok.get(),text,bytes,0,ids.data(),ids.size())!=length) throw std::runtime_error("tokenization failed");
+        if (qx_tokenizer_encode(tok,text,bytes,0,ids.data(),ids.size())!=length) throw std::runtime_error("tokenization failed");
+        return ids;
+    };
+    std::packaged_task prepare_prompt([path=args[2],text=args[6],preload,&encode] {
+        std::unique_ptr<qx_tokenizer,decltype(&qx_tokenizer_close)> tok(qx_tokenizer_open(path),&qx_tokenizer_close);
+        if (!tok) throw std::runtime_error("cannot open released tokenizer");
+        auto ids=preload?std::vector<uint32_t>():encode(tok.get(),text,std::strlen(text));
         return std::pair{std::move(tok),std::move(ids)};
     });
     auto prompt=prepare_prompt.get_future();
@@ -366,7 +372,9 @@ void generate(char **args,bool fixed_count) {
         transport_s=seconds(transport_start);
     }
     // Observe tokenizer errors first, even if opening the transport also failed.
-    auto [tok,ids]=prompt.get();
+    auto prepared=prompt.get();
+    auto &tok=prepared.first;
+    auto &ids=prepared.second;
 #ifdef QX_PREFILL_PROFILE
     const char *capture_path=std::getenv("QX_PREFILL_CAPTURE");
     unsigned capture_layer=3;
@@ -377,9 +385,12 @@ void generate(char **args,bool fixed_count) {
 #endif
     std::fprintf(stderr,"mode=%s pack=v%u pack_variant=%s mtp_width=0\n",fixed_count ? "fixed-count-benchmark" : "generate",
                  (unsigned)QX_PACK_VERSION,s.pack?qx_pack_variant(s.pack):"none");
-    std::fprintf(stderr,"prompt_ids=");
-    for (size_t j=0; j<ids.size(); ++j) std::fprintf(stderr,"%s%u",j ? "," : "",ids[j]);
-    std::fputc('\n',stderr);
+    auto print_prompt=[&ids] {
+        std::fprintf(stderr,"prompt_ids=");
+        for (size_t j=0; j<ids.size(); ++j) std::fprintf(stderr,"%s%u",j ? "," : "",ids[j]);
+        std::fputc('\n',stderr);
+    };
+    if (!preload) print_prompt();
     if (transport_error) std::rethrow_exception(transport_error);
     auto graph_start=Clock::now();
     s.open_graph(context,0,39);
@@ -391,6 +402,15 @@ void generate(char **args,bool fixed_count) {
         std::fprintf(stderr,"draft=dflash2_%s max_verify_rows=%u\n",format,(unsigned)QX_DF_VERIFY);
     }
     std::fprintf(stderr,"model_open_s=%.6f startup_s=%.6f\n",transport_s+seconds(graph_start),seconds(start));
+    if (preload) {
+        std::fprintf(stderr,"ready\n");
+        std::string text;
+        char buffer[4096];
+        for (size_t n;(n=std::fread(buffer,1,sizeof(buffer),stdin))>0;) text.append(buffer,n);
+        start=Clock::now();
+        ids=encode(tok.get(),text.data(),text.size());
+        print_prompt();
+    }
     /* The shipping MTP policy always selects one target row. Do not upload
        block 40 or retain a full FP32 anchor per position for unused drafts. */
     uint32_t next=0;
@@ -454,7 +474,8 @@ int main(int argc,char **argv) {
             generate(argv+2,true);
         } else throw std::runtime_error("usage: qx-run generate PACK DRAFT_PACK TIKTOKEN_MODEL 4096 32 MAX_NEW RAW_TEXT\n"
                                        "       qx-run benchmark PACK DRAFT_PACK|- TIKTOKEN_MODEL 4096 32 FIXED_COUNT RAW_TEXT [CACHE_MIB]\n"
-                                       "Write PACK with qx-pack build. The benchmark runs the target alone with -.");
+                                       "Write PACK with qx-pack build. The benchmark runs the target alone with -.\n"
+                                       "generate with RAW_TEXT - loads the model, prints ready, then reads the prompt from standard input.");
     } catch (const std::exception &e) { std::fprintf(stderr,"%s\n",e.what()); return 1; }
     return 0;
 }

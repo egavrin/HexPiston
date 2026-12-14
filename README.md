@@ -223,7 +223,7 @@ printf '%s  %s\n' 7587b40b64f8c69a0c107e793544dde9e51e87070700a0926cf56231c16062
 
 For the Q8_0 pack, omit `--q4-k` and use the second filename and checksum above.
 
-`qx-run generate` takes the draft pack as its second argument and always uses speculative decoding. The neural draft reads five intermediate target features and proposes up to five tokens after the anchor. The target verifies every proposal and emits only its own predictions. A mismatch commits the verified prefix or rewinds and replays the accepted input rows. A one-token tail uses ordinary decode.
+`qx-run generate` takes the draft pack as its second argument and always uses speculative decoding. With `-` as the text, it loads the model, prints `ready` on standard error and then reads the prompt from standard input to its end. The reported times then count from the end of that input. The neural draft reads five intermediate target features and proposes up to five tokens after the anchor. The target verifies every proposal and emits only its own predictions. A mismatch commits the verified prefix or rewinds and replays the accepted input rows. A one-token tail uses ordinary decode.
 
 When the last 24 tokens including the anchor match an earlier passage, the target can verify up to 24 rows at once. The earlier passage must contain the whole proposed continuation before the current position. A 12-token match can supply up to six rows. A six-token match can extend a short neural draft when the earlier passage agrees with the retained predictions, including at least the first one. Otherwise an uncertain first proposal triggers ordinary decode.
 
