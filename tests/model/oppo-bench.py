@@ -162,7 +162,7 @@ def main():
                                 " && head -c 120 " + shlex.quote(args.pack) + " | sha256sum"),
                   started_utc=time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()))
     if args.draft:
-        result["draft_sha256"] = run(*adb, "shell", "sha256sum " + shlex.quote(args.draft))
+        result["draft_sha256"] = run(*adb, "shell", "sha256sum " + shlex.quote(args.draft)).split()[0]
     report = args.out / "result.json"
     report.write_text(json.dumps(result, indent=2) + "\n")
     start = time.monotonic()

@@ -113,9 +113,10 @@ static inline __attribute__((always_inline)) void k_tile_q3_group(const HVX_Vect
         acc[j] = k_tile_q3_row(codes, scale, offset, rows + j, G, acc[j]);
 }
 
-/* Project m rows (1 to QX_INT_MAX_ROWS per group) through n tiled rows (a multiple of 32) of Q2_K (base 10), Q3_K (11) or Q4_K (12).
-   Row j writes out[j*stride] to out[j*stride+n-1]. Each code vector is decoded once for all rows.
-   Each block takes d*acc - dmin*low in float, times the activation scale of the block. */
+/* Project a group of up to six rows, or up to 24 for aligned Q3_K.
+   Decode each vector once per group and write n outputs in tiles of 32.
+   Q3_K accumulates centered products. Q2_K and Q4_K subtract dmin*low
+   from d*acc before applying the activation scale. */
 static inline __attribute__((always_inline)) void k_tile_matmul_rows(unsigned base, int aligned, unsigned n, unsigned k,
                                 const uint8_t *tile, const qx_int_row *rows, unsigned m, float *out, size_t stride) {
     const int q2 = base == 10, q3 = base == 11;

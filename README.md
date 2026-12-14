@@ -199,7 +199,7 @@ The runtime maps the non-routed weights into the cDSP in windows of at most 64 M
 
 ### Integer decode path
 
-The integer decode kernels process groups of up to six finite activation rows for supported quantized weights, including the Q5_K vocabulary head, tiled Q8_0 and IQ4_XS matrices and tiled Q2_K, Q3_K and Q4_K projections. Verification and replay can reuse a weight panel for up to four groups. F32 and BF16 kernels accumulate in float32. Prefill batches wider than six rows keep the HMX path for supported tiles. The integer and HMX paths can differ numerically. Use the same target path when checking draft acceptance.
+The integer decode kernels process up to six finite activation rows per group for the Q5_K vocabulary head, tiled Q8_0 and IQ4_XS matrices and tiled Q2_K, Q3_K and Q4_K projections. Verification and replay reuse each weight panel across as many as four groups. Aligned Q3_K projections unpack each code vector once for all 24 rows. F32 and BF16 kernels accumulate in float32. Prefill batches wider than six rows keep the HMX path for supported tiles. The integer and HMX paths can differ numerically. Use the same target path when checking draft acceptance.
 
 `tests/model/q5-head-int.sh`, `tests/model/dense-int.sh`, `tests/model/k-int.sh`, `tests/model/k-tile.sh`, `tests/model/iq2-int.sh`, and `tests/model/float-dot.sh` check the kernels in the v81 simulator. They need `QX_TOOLS_ROOT` and Docker.
 

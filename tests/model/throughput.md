@@ -1,6 +1,6 @@
 # Qwen4-35B-A3B on Hexagon v81
 
-The goals are 30 committed decode tokens/s and 500 prompt tokens/s. **Both remain open.** Compare complete runs on the same phone, input, output length and cache budget. The CPU tests check behavior and the simulator measures individual kernels.
+The goals are 30 committed decode tokens/s and 500 prompt tokens/s. **Both remain open for general use.** A 512-token run reached 32.35 tokens/s on a copied passage. Compare complete runs on the same phone, input, output length and cache budget. The CPU tests check behavior and the simulator measures individual kernels.
 
 ## OPPO Find N6 measurements
 
@@ -22,7 +22,9 @@ The phone ran each text with 3,340 input tokens and 129 predictions. Decode coun
 | README | `4ea1910` target alone | 296.93 | 8.81 |
 | README | `4ea1910` Q4_K | 310.75 / 295.49 / 296.67 | 24.42 / 21.69 / 23.37 |
 | README | `b21e858` target alone | 317.72 | 9.89 |
-| README | `b21e858` Q4_K | 306.67 / 295.49 / 309.09 | 27.88 / 27.28 / 27.69 |
+| README | `b21e858` Q4_K | 306.67 / 295.49 / 309.09 / 310.63 | 27.88 / 27.28 / 27.69 / 27.91 |
+| README | `794d084` target alone | 310.81 | 9.54 |
+| README | `794d084` Q4_K | 308.63 | 28.14 |
 | Library log in Russian | `6b0dfd4` target alone | 292.32 | 9.31 |
 | Library log in Russian | `6b0dfd4` Q4_K | 298.38 / 300.04 | 11.19 / 11.45 |
 | Library log in Russian | `fa9c1af` Q4_K with lookup | 296.84 / 296.67 | 11.90 / 12.63 |
@@ -33,7 +35,9 @@ The phone ran each text with 3,340 input tokens and 129 predictions. Decode coun
 | Library log in Russian | `4ea1910` target alone | 301.69 | 9.72 |
 | Library log in Russian | `4ea1910` Q4_K | 307.18 / 298.73 | 13.90 / 13.10 |
 | Library log in Russian | `b21e858` target alone | 312.05 | 10.09 |
-| Library log in Russian | `b21e858` Q4_K | 303.61 / 311.04 | 12.97 / 13.66 |
+| Library log in Russian | `b21e858` Q4_K | 303.61 / 311.04 / 305.13 / 308.71 | 12.97 / 13.66 / 13.20 / 13.17 |
+| Library log in Russian | `794d084` target alone | 306.53 | 9.32 |
+| Library log in Russian | `794d084` Q4_K | 312.46 / 306.27 | 13.88 / 12.90 |
 
 On `b21e858` the draft and lookup together sped up generation by **2.76–2.82× on the README** and **1.29–1.35× on the library log** relative to the target alone on that revision. The model continues the README instead of summarizing it. The last 122 predictions repeat a passage from the prompt. The library task produces an original report. Repeats are listed in chronological order. File cache and temperature varied.
 
@@ -44,7 +48,11 @@ On `b21e858` the draft and lookup together sped up generation by **2.76–2.82×
 - `4ea1910` runs the four final Q8 channels on the DSP caller while workers project the first 256. Average time in dense projections per step went from 59.95 to 58.97 ms on the README and from 46.32 to 42.65 ms on the library log compared with the first `bd78c2c` run. The README target-only control ran last and ended at a battery temperature of 39.1 °C. All runs started and ended at nominal thermal status.
 - `b21e858` checks up to 24 positions in one target pass if 24 tokens including the anchor match committed history and the whole proposed continuation is available. Neural proposals still use at most six positions including the anchor. A partial commit restores the correct nine-entry PLE history even after several wraps. In each README run four such passes emitted 96 tokens, reducing the total target passes from 27 to 15. The Russian report used 63 passes, none wider than six.
 
-At 5,200 MiB the same build measured 286.44 / 28.50 on the README and 298.26 / 13.00 on the library log. The larger budget reduced expert reads during README generation from 5.95 GB to 4.54 GB and left less memory available for other apps. On 1,224 tokens at 4,480 MiB it measured 210.04 / 15.75, with 76 of 97 proposals accepted and no history match.
+At 5,200 MiB `b21e858` measured 286.44 / 28.50 on the README and 298.26 / 13.00 on the library log. The larger budget reduced expert reads during README generation from 5.95 GB to 4.54 GB and left less memory available for other apps. On 1,224 tokens at 4,480 MiB it measured 210.04 / 15.75, with 76 of 97 proposals accepted and no history match.
+
+`794d084` folds the Q3_K code offset into a single integer accumulator per row and shares the unpack across aligned verifier rows. The dense projections averaged 218.72 and 216.52 ms per 24-row pass in the last two `b21e858` runs and 212.18 ms in the first `794d084` run. The four wide passes emitted the same 96 tokens. With 1,224 and 77 input tokens, `794d084` measured 211.06 / 16.01 and 32.21 / 13.25 at 4,480 MiB. All proposals, acceptance decisions and predictions matched `b21e858` on all four prompts.
+
+At 5,200 MiB, `794d084` reached 281.12 / 29.84 on the README and 304.08 / 13.74 on the Russian report. On the README, the larger cache reduced reads from 5.95 to 4.53 GB and time outside DSP calls from 746 to 494 ms. Minimum sampled `MemAvailable` fell from 2.89 to 2.22 GiB. The automatic cache limit remains 4,480 MiB.
 
 The 1,224-token case measured 205.06 / 14.30 tokens/s at `0efc936`, 207.76 / 15.27 at `bd78c2c` and 214.01 / 16.30 at `4ea1910`. The same 52 rounds spent 32.4, 27.7 and 23.4 ms per round outside DSP calls. All three runs read about 130 MB per round. Comparisons between individual runs include storage variability.
 
@@ -53,6 +61,12 @@ A smaller cache can hide the kernel gain behind storage waits. At 3,440 MiB the 
 A separate instrumented pass on the README at `5792ae3` with 3,440 MiB gave 296.95 / 17.26 tokens/s. Of 11.248 s through the first prediction, 2.952 s went to dense projections, 2.308 s to routing and experts, 1.425 s to GDN, 1.220 s to sparse attention and 2.059 s to other DSP work including the head. The remaining 1.284 s includes transport. Storage overlaps DSP work. At 500 tokens/s the entire pass must fit in 6.680 s.
 
 Generate the inputs with `throughput-prompts.py`. Run `oppo-bench.py` on `p3340.txt` and `p3340-city.txt` with `--cache-mib 4480 --count 129`, using a fresh output directory for each invocation. Run the target first and pass its `result.json` as `--golden` with `--draft` for the paired comparison.
+
+### 512 timed tokens
+
+With the same README prompt and 4,480 MiB, `794d084` measured **315.18 / 9.55** with the target alone and **294.89 / 32.35** with Q4_K and lookup. All 513 IDs and output bytes matched. Of the 513 predictions, the last 506 reproduce a single passage starting at zero-based prompt position 2,023. Twenty 24-row passes delivered 480 tokens. The entire decode interval took 15.824 s, including the initial non-copying steps. This 3.39× result describes repeated text. The 128-token runs above remain the primary comparison.
+
+Repeat the paired benchmark with `--count 513` to time 512 committed tokens. The CSV distinguishes these runs by `512` in the case name and `513` in the prediction count.
 
 ### Current prefill
 
