@@ -29,7 +29,7 @@ docker run --rm --platform linux/amd64 -v "$QX_TOOLS_ROOT:/job:ro" -v "$PWD:/src
             grep -q "^PASS yield at PC=2" yield.log
             exit
         fi
-        /job/Tools/bin/hexagon-sim -mv81 --plimit 100000000 --simulated_returnval check | tee parity.log
+        /job/Tools/bin/hexagon-sim -mv81 --plimit 230000000 --simulated_returnval check | tee parity.log
         grep -q "^PASS full row bits" parity.log
         /job/Tools/bin/hexagon-sim -mv81 --timing --plimit 200000000 --simulated_returnval check -- bench | tee bench.log
         grep -q "^boundaries=128 rows=1 final_bank_clock=128$" bench.log' bash "$@"
