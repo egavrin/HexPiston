@@ -680,11 +680,11 @@ static void matrix_output(qx_dsp_context *ctx,token_row *rows,const qg_request *
 #ifdef __HVX__
 /* Only fold the immediately following mixer. Preserve MIX_UP if a later
    read could observe it before the next full projection or layer end. */
-static int slab_mix_only(const graph *g,const qg_request *p) {
+static int slab_mix_only(const graph *g,unsigned at,const qg_request *p) {
     if (!g->slab->direct_rows || p->src!=DOWN || p->dst!=MIX_UP || p->start ||
-        p->cols!=256 || p->rows!=QG_X || g->pc+1>=g->plan_count ||
-        g->plan[g->pc+1].op!=QG_HC_MIX) return 0;
-    for (unsigned pc=g->pc+2;pc<g->plan_count;++pc) {
+        p->cols!=256 || p->rows!=QG_X || at+1>=g->plan_count ||
+        g->plan[at+1].op!=QG_HC_MIX) return 0;
+    for (unsigned pc=at+2;pc<g->plan_count;++pc) {
         const qg_instruction *ins=g->plan+pc;
         const qg_request *q=&ins->p;
         if (ins->op==QG_COMPACT_MATRIX) {
@@ -720,17 +720,18 @@ static int matrix_dense_group(qx_dsp_context *ctx,graph *g,const qg_request *p,c
         }
         unsigned layout=dense_version?QX_TYPE_Q8_0_TILED:type;
         int handled=0;
-        if (slab_mix_only(g,p)) {
-            const float *norm[QX_GRAPH_MAX_ROWS];
+        if (slab_mix_only(g,g->pc,p)) {
+            /* HC_NORM has stored the normalized rows. */
+            qx_hyper_row norm[QX_GRAPH_MAX_ROWS];
             float *mixed[QX_GRAPH_MAX_ROWS];
             for (unsigned i=0;i<s->group_panels;++i) {
                 token_row *rows=slab_group_rows(g,i);
                 for (unsigned j=0;j<QG_CHUNK;++j) {
-                    norm[i*QG_CHUNK+j]=rows[j].norm;
+                    norm[i*QG_CHUNK+j]=(qx_hyper_row){.hyper=rows[j].norm};
                     mixed[i*QG_CHUNK+j]=rows[j].mixed;
                 }
             }
-            handled=qx_dsp_tiled_mix(ctx,layout,m,input,weights,norm,mixed);
+            handled=qx_dsp_tiled_mix(ctx,layout,m,input,weights,norm,NULL,mixed);
             if (handled>0) s->mix_done=1;
         }
         if (!handled) {

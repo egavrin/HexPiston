@@ -107,6 +107,33 @@ static void run(qx_dsp_context *ctx,unsigned panels,unsigned type,unsigned worke
     fflush(stdout);
     free(expected);free(weights);
 }
+/* The original instructions are the oracle for the complete mixer:
+   the optional injection, RMS, the down projection, its gates, the up
+   projection and the mix. Rows hold the injection gates and results. */
+static void mixer_reference(qx_dsp_context *ctx,unsigned m,unsigned type,const uint8_t *weights,
+                            const uint8_t *up,const float *gain,slab_row *page,int inject,
+                            float (*down)[260],float *mixed) {
+    const float *x[LONG_ROWS],*gates[LONG_ROWS];
+    float *y[LONG_ROWS],*ups[LONG_ROWS];
+    hyper_job job={rows,m,QG_INJECT,gain,page};
+    if (inject) graph_rows_run(ctx,m,hyper_rows,&job);
+    job.op=QG_HC_NORM;
+    graph_rows_run(ctx,m,hyper_rows,&job);
+    for (unsigned j=0;j<m;++j) {
+        x[j]=rows[j].norm;y[j]=rows[j].down;
+        gates[j]=rows[j].down;ups[j]=rows[j].up;
+    }
+    for (unsigned j=0;j<m;j+=256)
+        assert(qx_dsp_tiled_rows(ctx,type,m-j<256?m-j:256,260,QG_X,x+j,weights,y+j,0)==1 && !pending);
+    job.op=QG_HC_DOWN;
+    graph_rows_run(ctx,m,hyper_rows,&job);
+    assert(qx_dsp_tiled_rows(ctx,30,m,QG_X,256,gates,up,ups,0)==1 && !pending);
+    for (unsigned j=0;j<m;++j) {
+        hyper_mix(rows[j].up,rows[j].norm,mixed+j*QG_H,QG_H);
+        memcpy(down[j],rows[j].down,sizeof(*down));
+    }
+}
+
 /* One 8192-wide input group would exhaust the full 8 MiB grant.
    Compare the graph with two explicit complete projections, including
    the last four unpadded injection channels. */
@@ -134,6 +161,8 @@ static void check_injection(qx_dsp_context *ctx,unsigned m,unsigned type) {
         free(tmp);
     }
     for (unsigned i=0;i<H;++i) gain[i]=0.8f+sample()*0.001f;
+    /* The simulator heap has no room for a copy of the residuals. Replay them. */
+    uint32_t residuals=seed;
     for (unsigned j=0;j<m;++j) {
         for (unsigned c=0;c<H;++c) page[j].hyper[c]=((int)sample()-128)*0.0031f;
         x[j]=rows[j].norm;y[j]=expected[j];
@@ -154,45 +183,92 @@ static void check_injection(qx_dsp_context *ctx,unsigned m,unsigned type) {
     for (unsigned j=0;j<m;++j)
         assert(!memcmp(expected[j],rows[j].down,sizeof(expected[j])) && rows[j].up[0]==-11);
 
-    /* Exercise the complete plan through the next bank miss. Preserve
-       every FP32 normalized value for the following four-way mix. */
+    uint8_t *up=memalign(128,H*256*2);
+    float (*gates)[4]=malloc(m*sizeof(*gates));
+    float *mixed=malloc(m*QG_H*sizeof(float));
+    static uint8_t poison[H*4];
+    memset(poison,0xa9,sizeof(poison));
+    assert(up && gates && mixed);
+    for (unsigned i=0;i<H*256;++i)
+        ((uint16_t *)up)[i]=(uint16_t)((sample()&1?0x8000:0)|0x3b00|sample());
+    for (unsigned j=0;j<m;++j) {
+        for (unsigned c=0;c<QG_H;++c) rows[j].result[c]=((int)sample()-128)*0.0047f;
+        for (unsigned h=0;h<4;++h) gates[j][h]=((int)sample()-128)*0.013f;
+    }
     qg_instruction plan[]={
+        {.op=QG_INJECT},
         {.op=QG_COMPACT_PARAM,.p={.src=QG_HC_NORM,.start=10}},
         {.op=QG_COMPACT_MATRIX,.p=request},{.op=QG_HC_DOWN},
-        {.op=QG_COMPACT_MATRIX,.p={.layer=77,.src=DOWN,.dst=MIX_UP,.rows=H,.cols=256}}
+        {.op=QG_COMPACT_MATRIX,.p={.layer=12,.src=DOWN,.dst=MIX_UP,.rows=H,.cols=256}},
+        {.op=QG_HC_MIX},{.op=QG_COMPACT_PARAM,.p={.src=QG_ROUTER,.start=77}}
     };
-    g.bank[0]=(compact_bank){.data=(uint8_t *)gain,.bytes=H*4,
-        .spec={.kind=QG_BANK_PARAM,.key=10,.type={QG_HC_NORM}}};
-    g.bank[1]=(compact_bank){.data=weights,.bytes=bytes,
-        .spec={.kind=QG_BANK_MATRIX,.key=11,.type={type},.rows=W,.cols=H}};
-    g.plan=plan;g.plan_count=4;g.running=QG_SLAB_START;g.active=1;g.last=39;g.limit=QG_CONTEXT;
-    s.direct_rows=1;s.stage=SLAB_PANEL_ACTIVE;s.phase=type==30?SLAB_SUFFIX:SLAB_PREFIX;s.count=m;
-    for (unsigned i=0;i<s.group_panels;++i) s.pages[i]=page+i*QG_CHUNK;
-    job.op=QG_HC_DOWN;
-    graph_rows_run(ctx,m,hyper_rows,&job);
-    for (unsigned j=0;j<m;++j) {
-        memcpy(expected[j],rows[j].down,sizeof(*expected));
-        memcpy(rows[j].up,rows[j].norm,H*4);
-        memset(rows[j].norm,0xa9,H*4);
-        memset(rows[j].down,0x55,sizeof(*expected));
+    /* Without the up projection the original instructions run up to its
+       bank miss. With it, one fused pass mixes and never stores FP32 norms.
+       The last mode also fuses the preceding injection into that pass. */
+    unsigned fused_runs=0;
+    for (unsigned mode=0;mode<3;++mode) {
+        int inject=mode==2;
+        uint32_t next=seed;
+        seed=residuals;
+        for (unsigned j=0;j<m;++j) {
+            for (unsigned c=0;c<H;++c) page[j].hyper[c]=((int)sample()-128)*0.0031f;
+            memcpy(rows[j].down+256,gates[j],sizeof(gates[j]));
+        }
+        mixer_reference(ctx,m,type,weights,up,gain,page,inject,expected,mixed);
+        /* No mode under test writes MIX_UP. It holds the expected norms for
+           mode 0 and the expected residuals for the fused modes. */
+        for (unsigned j=0;j<m;++j) memcpy(rows[j].up,mode?page[j].hyper:rows[j].norm,H*4);
+        seed=residuals;
+        for (unsigned j=0;j<m;++j)
+            for (unsigned c=0;c<H;++c) page[j].hyper[c]=((int)sample()-128)*0.0031f;
+        seed=next;
+        memset(&g,0,sizeof(g));memset(&s,0,sizeof(s));
+        g.rows=rows;g.slab=&s;g.count=QG_CHUNK;
+        s.group_panels=m/QG_CHUNK;s.extra_rows=rows+QG_CHUNK;
+        g.bank[0]=(compact_bank){.data=(uint8_t *)gain,.bytes=H*4,
+            .spec={.kind=QG_BANK_PARAM,.key=10,.type={QG_HC_NORM}}};
+        g.bank[1]=(compact_bank){.data=weights,.bytes=bytes,
+            .spec={.kind=QG_BANK_MATRIX,.key=11,.type={type},.rows=W,.cols=H}};
+        if (mode) g.bank[2]=(compact_bank){.data=up,.bytes=H*256*2,
+            .spec={.kind=QG_BANK_MATRIX,.key=12,.type={30},.rows=H,.cols=256}};
+        g.plan=plan+!inject;g.plan_count=7-!inject;
+        g.running=QG_SLAB_START;g.active=1;g.last=39;g.limit=QG_CONTEXT;
+        s.direct_rows=1;s.stage=SLAB_PANEL_ACTIVE;s.phase=type==30?SLAB_SUFFIX:SLAB_PREFIX;s.count=m;
+        for (unsigned i=0;i<s.group_panels;++i) s.pages[i]=page+i*QG_CHUNK;
+        for (unsigned j=0;j<m;++j) {
+            memset(rows[j].norm,0xa9,H*4);
+            memset(rows[j].down,0x55,sizeof(*expected));
+            memcpy(rows[j].down+256,gates[j],sizeof(gates[j]));
+            memset(rows[j].mixed,0x95,sizeof(rows[j].mixed));
+        }
+        qg_slab_reply reply={0};
+        uint64_t tiles=ctx->tiles;
+        unsigned runs=sim_worker_runs;
+        assert(!slab_step(ctx,&g,&reply) && !pending);
+        assert(reply.step.kind==QG_NEED_BANK && reply.step.pc==(mode?5u+inject:3u) &&
+               reply.step.value[0]==(mode?77u:12u));
+        for (unsigned j=0;j<m;++j) assert(!memcmp(rows[j].down,expected[j],sizeof(*expected)));
+        if (!mode) {
+            assert(ctx->tiles-tiles==s.group_panels*9*256);
+            for (unsigned j=0;j<m;++j) assert(!memcmp(rows[j].norm,rows[j].up,H*4));
+            continue;
+        }
+        for (unsigned j=0;j<m;++j) assert(!memcmp(page[j].hyper,rows[j].up,H*4));
+        assert(ctx->tiles-tiles==s.group_panels*(9*256+(H/32)*(256/32)));
+        assert(g.bank[0].used<g.bank[1].used && g.bank[1].used<g.bank[2].used);
+        /* Every normalized value stays in registers or VTCM. */
+        for (unsigned j=0;j<m;++j) {
+            assert(!memcmp(rows[j].mixed,mixed+j*QG_H,QG_H*sizeof(float)));
+            assert(!memcmp(rows[j].norm,poison,H*4));
+        }
+        /* The injection adds no worker dispatch of its own. */
+        if (inject) assert(sim_worker_runs-runs==fused_runs);
+        fused_runs=sim_worker_runs-runs;
+        printf("PASS fused mixer, 260 channels and no FP32 norms rows=%u type=%u inject=%d jobs=%u\n",
+               m,type,inject,fused_runs);
+        fflush(stdout);
     }
-    qg_slab_reply reply={0};
-    uint64_t tiles=ctx->tiles;
-    unsigned runs=sim_worker_runs;
-    assert(!slab_step(ctx,&g,&reply) && !pending);
-    assert(reply.step.kind==QG_NEED_BANK && reply.step.pc==3 && reply.step.value[0]==77);
-    assert(ctx->tiles-tiles==s.group_panels*9*256 && g.bank[0].used<g.bank[1].used);
-    HVX_Vector diff=Q6_V_vzero(),zero=Q6_V_vzero();
-    for (unsigned j=0;j<m;++j) {
-        assert(!memcmp(rows[j].down,expected[j],sizeof(*expected)));
-        for (unsigned k=0;k<H;k+=32)
-            diff=Q6_V_vor_VV(diff,Q6_V_vxor_VV(qx_hvx_load(rows[j].up+k),qx_hvx_load(rows[j].norm+k)));
-    }
-    assert(!memcmp(&diff,&zero,sizeof(diff)));
-    assert(sim_worker_runs-runs<s.group_panels);
-    free(weights);free(expected);free(gain);free(page);
-    printf("PASS full RMS, 260 channels and activations rows=%u type=%u jobs=%u\n",m,type,sim_worker_runs-runs);
-    fflush(stdout);
+    free(weights);free(expected);free(gain);free(page);free(up);free(mixed);free(gates);
 }
 
 /* Run the compact router through publication of the first expert request.
@@ -267,6 +343,7 @@ int main(void) {
     ctx.vtcm_bytes=VTCM_BYTES;
     check_injection(&ctx,512,30);
     check_injection(&ctx,384,QX_TYPE_Q8_0_TILED);
+    check_injection(&ctx,64,30);
     run(&ctx,2,QX_TYPE_Q4_K_TILED,0,0);
     run(&ctx,2,30,4,1);
     run(&ctx,2,30,4,2);

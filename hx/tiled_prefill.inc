@@ -135,7 +135,8 @@ typedef struct {
     const float *const *input;
     float *const *output;
     const qx_expert_row *expert;
-    const float *const *norm;
+    const qx_hyper_row *mix;
+    const float *gain;
     prefill_job *down;
     int packed;
 } prefill_rows;
@@ -233,7 +234,8 @@ typedef struct {
     float *const *rows;
     unsigned m,n,col,columns,pitch;
     const qx_expert_row *expert;
-    const float *const *norm;
+    const qx_hyper_row *mix;
+    const float *gain;
     HVX_Vector *table;
 } prefill_output;
 typedef struct {
@@ -249,17 +251,30 @@ static inline void add_expert_tile(float *dst,HVX_Vector scale,HVX_Vector value)
     qx_hvx_store(dst,Q6_Vsf_vadd_VsfVsf(qx_hvx_load(dst),Q6_Vsf_vmpy_VsfVsf(scale,value)));
 }
 
+/* The normalized value of a residual channel. pack_hyper rounds the same
+   two products. A NULL gain marks rows that already hold the norm. */
+static inline HVX_Vector mix_norm(const prefill_output *o,const float *row,HVX_Vector scale,unsigned at) {
+    HVX_Vector x=qx_hvx_load(row+at);
+    if (!o->gain) return x;
+    return Q6_Vsf_vmpy_VsfVsf(Q6_Vsf_vmpy_VsfVsf(x,scale),qx_hvx_load(o->gain+at));
+}
+
 /* HMX has already rounded the expansion to half. Apply the same
    sigmoid, quarter scaling and ordered FP32 additions as hyper_mix
    before the paired tiles leave VTCM. */
 static void finish_mix_pair(const prefill_output *o,unsigned pair,unsigned index) {
     unsigned r=2*pair;
-    HVX_Vector quarter=qx_hvx_float(0.25f);
+    const float *x=o->mix[r].hyper,*y=o->mix[r+1].hyper;
+    HVX_Vector quarter=qx_hvx_float(0.25f),sx[4],sy[4];
+    for (unsigned h=0;h<4;++h) {
+        sx[h]=qx_hvx_float(o->mix[r].scale[h]);
+        sy[h]=qx_hvx_float(o->mix[r+1].scale[h]);
+    }
     /* The four inputs are 2048 floats apart. Fetch one row during the
        gate gathers, then the other while reducing the ordered products. */
     unsigned first=o->col/4;
     long long fetch=Q6_P_combine_RR(2048*sizeof(float),Q6_R_combine_RlRl(o->columns*WIDTH,4));
-    Q6_l2fetch_AP((void *)(o->norm[r]+first),fetch);
+    Q6_l2fetch_AP((void *)(x+first),fetch);
     HVX_Vector *gates=NULL;
     if (o->table) {
         gates=o->table-2*o->columns*(index+1);
@@ -267,7 +282,7 @@ static void finish_mix_pair(const prefill_output *o,unsigned pair,unsigned index
             qx_gate_pair(o->table,o->tiles[k*o->pitch+pair],gates+2*k);
         __asm__ volatile("" ::: "memory");
     }
-    Q6_l2fetch_AP((void *)(o->norm[r+1]+first),fetch);
+    Q6_l2fetch_AP((void *)(y+first),fetch);
     for (unsigned j=0;j<o->columns;j+=4) {
         unsigned i=(o->col+j*WIDTH)/4;
         HVX_Vector a=Q6_V_vzero(),b=Q6_V_vzero();
@@ -282,8 +297,8 @@ static void finish_mix_pair(const prefill_output *o,unsigned pair,unsigned index
                 gb=Q6_Vsf_vmpy_VsfVsf(quarter,qx_sigmoid_hvx(Q6_V_hi_W(y)));
             }
             unsigned at=h*2048+i;
-            a=Q6_Vsf_vadd_VsfVsf(a,Q6_Vsf_vmpy_VsfVsf(ga,qx_hvx_load(o->norm[r]+at)));
-            b=Q6_Vsf_vadd_VsfVsf(b,Q6_Vsf_vmpy_VsfVsf(gb,qx_hvx_load(o->norm[r+1]+at)));
+            a=Q6_Vsf_vadd_VsfVsf(a,Q6_Vsf_vmpy_VsfVsf(ga,mix_norm(o,x,sx[h],at)));
+            b=Q6_Vsf_vadd_VsfVsf(b,Q6_Vsf_vmpy_VsfVsf(gb,mix_norm(o,y,sy[h],at)));
         }
         qx_hvx_store(o->rows[r]+i,a);
         qx_hvx_store(o->rows[r+1]+i,b);
@@ -296,7 +311,7 @@ static void finish_prefill_rows(void *arg,unsigned index,unsigned workers) {
     unsigned first=pairs*index/workers,end=pairs*(index+1)/workers;
     for (unsigned i=first;i<end;++i) {
         unsigned r=2*i;
-        if (o->norm) {
+        if (o->mix) {
             finish_mix_pair(o,i,index);
             continue;
         }
@@ -360,7 +375,7 @@ static void prefill_worker(void *arg,unsigned index,unsigned workers) {
 /* A 512 x 8192 activation alone fills VTCM. Keep all nine weight
    stripes instead and alternate two banks of up to three input panels. */
 typedef struct {
-    const qx_hyper_row *rows;
+    qx_hyper_row *rows;
     const float *gain;
     HVX_Vector *tiles;
     unsigned m;
@@ -371,25 +386,31 @@ static void pack_hyper(void *arg,unsigned index,unsigned workers) {
     const hyper_block *job=arg;
     unsigned pairs=job->m/2;
     for (unsigned i=pairs*index/workers;i<pairs*(index+1)/workers;++i) {
-        const qx_hyper_row *r=job->rows+2*i;
-        const HVX_Vector *x=(const HVX_Vector *)r[0].hyper,*y=(const HVX_Vector *)r[1].hyper;
-        HVX_Vector *a=(HVX_Vector *)r[0].norm,*b=(HVX_Vector *)r[1].norm;
+        qx_hyper_row *r=job->rows+2*i;
+        HVX_Vector *x=(HVX_Vector *)r[0].hyper,*y=(HVX_Vector *)r[1].hyper;
+        const HVX_Vector *rx=(const HVX_Vector *)r[0].result,*ry=(const HVX_Vector *)r[1].result;
         HVX_Vector *dst=job->tiles+(2*i/WIDTH)*(8192/2)+i%(WIDTH/2);
-        /* The mix still consumes FP32. Convert each pair to HMX order
-           before it leaves the registers, preserving both multiplies. */
+        /* Convert each pair to HMX order before it leaves the registers.
+           Keep only the RMS factors. The mix computes the same products again. */
         for (unsigned h=0;h<256;h+=64) {
             HVX_Vector sx=Q6_V_vzero(),sy=Q6_V_vzero();
+            HVX_Vector gx=qx_hvx_float(rx?r[0].down[256+h/64]:0),gy=qx_hvx_float(ry?r[1].down[256+h/64]:0);
             for (unsigned j=h;j<h+64;++j) {
+                /* The same two operations as hyper_inject, before the sum of squares. */
+                if (rx) {
+                    x[j]=Q6_Vsf_vadd_VsfVsf(x[j],Q6_Vsf_vmpy_VsfVsf(gx,rx[j-h]));
+                    y[j]=Q6_Vsf_vadd_VsfVsf(y[j],Q6_Vsf_vmpy_VsfVsf(gy,ry[j-h]));
+                }
                 sx=Q6_Vsf_vadd_VsfVsf(sx,Q6_Vsf_vmpy_VsfVsf(x[j],x[j]));
                 sy=Q6_Vsf_vadd_VsfVsf(sy,Q6_Vsf_vmpy_VsfVsf(y[j],y[j]));
             }
-            HVX_Vector ax=qx_hvx_float(1.0f/sqrtf(qx_int_total(sx)/2048+1e-6f));
-            HVX_Vector ay=qx_hvx_float(1.0f/sqrtf(qx_int_total(sy)/2048+1e-6f));
+            r[0].scale[h/64]=1.0f/sqrtf(qx_int_total(sx)/2048+1e-6f);
+            r[1].scale[h/64]=1.0f/sqrtf(qx_int_total(sy)/2048+1e-6f);
+            HVX_Vector ax=qx_hvx_float(r[0].scale[h/64]),ay=qx_hvx_float(r[1].scale[h/64]);
             for (unsigned j=h;j<h+64;++j) {
                 HVX_Vector w=qx_hvx_load(job->gain+32*j);
                 HVX_Vector u=Q6_Vsf_vmpy_VsfVsf(Q6_Vsf_vmpy_VsfVsf(x[j],ax),w);
                 HVX_Vector v=Q6_Vsf_vmpy_VsfVsf(Q6_Vsf_vmpy_VsfVsf(y[j],ay),w);
-                a[j]=u; b[j]=v;
                 dst[16*j]=Q6_Vhf_vcvt_VsfVsf(u,v);
             }
         }
@@ -419,10 +440,10 @@ static void finish_hyper(void *arg,unsigned index,unsigned workers) {
     }
 }
 
-int qx_dsp_hyper_down(qx_dsp_context *ctx,unsigned type,unsigned m,const qx_hyper_row *rows,
+int qx_dsp_hyper_down(qx_dsp_context *ctx,unsigned type,unsigned m,qx_hyper_row *rows,
                       const float *gain,const uint8_t *weights) {
     enum { K=8192,D=K/WIDTH,C=9,CAP=3,S=WIDTH*K,ALIGN=DEEP_MAX*TILE };
-    if (!ctx || !rows || !gain || !weights || m<=QX_PREFILL_MAX_ROWS || m>QX_GRAPH_MAX_ROWS || m%WIDTH ||
+    if (!ctx || !rows || !gain || !weights || !m || m>QX_GRAPH_MAX_ROWS || m%WIDTH ||
         (type!=30 && type!=QX_TYPE_Q8_0_TILED)) return 0;
     if (acquire(ctx,D,HMX_WORKSPACE)) return -1;
     if (ctx->vtcm_bytes<STREAM_WORKSPACE || ctx->vtcm_page<ALIGN) return 0;
@@ -434,7 +455,7 @@ int qx_dsp_hyper_down(qx_dsp_context *ctx,unsigned type,unsigned m,const qx_hype
     prefill_job expand={.src=weights,.dst=w,.base=type==30?30:8,.k=K,.panels=C,
                         .last_lanes=4,.panel_bytes=bytes,.block_bytes=bytes/(K/256)};
     qx_compact_workers *workers=qx_workers_for_dense(ctx);
-    hyper_block job={rows,gain,(HVX_Vector *)a,CAP*WIDTH,&expand};
+    hyper_block job={rows,gain,(HVX_Vector *)a,(panels<CAP?panels:CAP)*WIDTH,&expand};
     QX_PROFILE_START(ctx,first);
     qx_workers_run(ctx,pack_hyper,&job);
     QX_PROFILE_END(ctx,first,QX_DSP_WORKER_WAIT);
@@ -478,10 +499,10 @@ static int project_tiled(qx_dsp_context *ctx,unsigned type,unsigned m,unsigned n
         (base!=8 && base!=30 && n%WIDTH) || !k || k%256 || k>8192 ||
         !ctx || !weights || (!rows && ((!input && stage!=PREFILL_DOWN) || !out))) return 0;
     const qx_expert_row *expert=rows?rows->expert:NULL;
-    const float *const *norm=rows?rows->norm:NULL;
+    const qx_hyper_row *norm=rows?rows->mix:NULL;
     if (rows && !expert) {
         if (!rows->input || !rows->output || stage!=PREFILL_LINEAR) return 0;
-        for (unsigned i=0;i<m;++i) if (!rows->input[i] || !rows->output[i] || (norm && !norm[i])) return 0;
+        for (unsigned i=0;i<m;++i) if (!rows->input[i] || !rows->output[i] || (norm && !norm[i].hyper)) return 0;
     }
     unsigned panels=(m+WIDTH-1)/WIDTH,columns=(n+WIDTH-1)/WIDTH,depth=k/WIDTH;
     unsigned stripe_words=WIDTH*k,stripe_bytes=stripe_words*2;
@@ -588,7 +609,7 @@ static int project_tiled(qx_dsp_context *ctx,unsigned type,unsigned m,unsigned n
             if (dst) {
                 unsigned full=ready->panels-(ready->last_lanes<WIDTH);
                 previous=(prefill_output){(const HVX_Vector *)dst,out,rows?rows->output:NULL,
-                                          m,n,(first-batch)*WIDTH,full,panels*(WIDTH/2),expert,norm,table};
+                                          m,n,(first-batch)*WIDTH,full,panels*(WIDTH/2),expert,norm,rows?rows->gain:NULL,table};
             }
             for (unsigned j=0;j<ready->panels;++j) {
                 const uint16_t *weight=ready->dst+j*stripe_words;
@@ -640,9 +661,9 @@ int qx_dsp_tiled_rows(qx_dsp_context *ctx,unsigned type,unsigned m,unsigned n,un
 }
 
 int qx_dsp_tiled_mix(qx_dsp_context *ctx,unsigned type,unsigned m,const float *const *down,
-                     const uint8_t *weights,const float *const *norm,float *const *mixed) {
+                     const uint8_t *weights,const qx_hyper_row *norm,const float *gain,float *const *mixed) {
     if (!norm || m%WIDTH || (type!=30 && type!=QX_TYPE_Q4_K_TILED)) return 0;
-    const prefill_rows rows={.input=down,.output=mixed,.norm=norm};
+    const prefill_rows rows={.input=down,.output=mixed,.mix=norm,.gain=gain};
     return project_tiled(ctx,type,m,8192,256,NULL,weights,NULL,PREFILL_LINEAR,&rows);
 }
 

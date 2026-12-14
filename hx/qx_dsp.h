@@ -81,15 +81,21 @@ int qx_dsp_tiled_prefill(qx_dsp_context *ctx,unsigned type,unsigned m,unsigned n
 int qx_dsp_tiled_rows(qx_dsp_context *ctx,unsigned type,unsigned m,unsigned n,unsigned k,
                       const float *const *input,const uint8_t *weights,float *const *output,int packed);
 /* Complete RMS, 8192 x 260 projection and activated gates for full graph
-   panels. All three row buffers are disjoint and 128-byte aligned. */
-typedef struct { const float *hyper; float *norm,*down; } qx_hyper_row;
-int qx_dsp_hyper_down(qx_dsp_context *ctx,unsigned type,unsigned m,const qx_hyper_row *rows,
+   panels. The RMS factor of each 2048-channel stream goes to scale.
+   The normalized rows themselves are not stored. With a result row, first
+   add down[256+h]*result to stream h of hyper, as the previous mixer's
+   injection. If one row has a result, all rows must have one. All row
+   buffers are disjoint and 128-byte aligned. */
+typedef struct { float *hyper; const float *result; float scale[4]; float *down; } qx_hyper_row;
+int qx_dsp_hyper_down(qx_dsp_context *ctx,unsigned type,unsigned m,qx_hyper_row *rows,
                       const float *gain,const uint8_t *weights);
 /* Complete 256-to-8192 expansion for up to QX_GRAPH_MAX_ROWS. Consume the four
    2048-channel streams in order and write only the final mixed rows.
-   Normalized inputs, outputs and weights must be disjoint. */
+   With a gain, the normalized input is (hyper*scale)*gain, as rounded by
+   qx_dsp_hyper_down. A NULL gain reads the hyper rows as normalized input.
+   Inputs, outputs and weights must be disjoint. */
 int qx_dsp_tiled_mix(qx_dsp_context *ctx,unsigned type,unsigned m,const float *const *down,
-                     const uint8_t *weights,const float *const *norm,float *const *mixed);
+                     const uint8_t *weights,const qx_hyper_row *norm,const float *gain,float *const *mixed);
 /* Supply disjoint 2048-element accumulators. If every partial is
    128-byte aligned and non-null, store the unscaled HMX output there
    instead. A zero return leaves all destinations untouched for retry. */

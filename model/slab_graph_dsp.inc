@@ -74,38 +74,56 @@ static int slab_group_suffix(const qg_instruction *ins) {
 }
 
 #if defined(__HVX__)
-/* Consume norm, down projection and its gates only if both banks are
-   resident. A miss must still stop at the original instruction. */
-static int slab_norm_down(qx_dsp_context *ctx,graph *g,unsigned id) {
-    _Static_assert(!(offsetof(token_row,norm)%128 || offsetof(token_row,down)%128),
-                   "unaligned hyperconnection rows");
+/* Consume the whole mixer at plan index at: norm, down projection, its
+   gates, the up projection and the mix, only if all three banks are
+   resident. An injection just before at joins the same pass. The FP32
+   normalized rows never leave this pass. A miss must still stop at the
+   original instruction. */
+static int slab_mixer(qx_dsp_context *ctx,graph *g,unsigned at) {
+    _Static_assert(!(offsetof(token_row,down)%128 || offsetof(token_row,mixed)%128 ||
+                     offsetof(token_row,result)%128),"unaligned hyperconnection rows");
     prefill_slab *s=g->slab;
     unsigned m=s->group_panels*QG_CHUNK;
-    if (!s->direct_rows || m<=QX_PREFILL_MAX_ROWS || m>QX_GRAPH_MAX_ROWS ||
-        (s->phase!=SLAB_PREFIX && s->phase!=SLAB_SUFFIX) || s->panel || g->pc+2>=g->plan_count) return 0;
-    qg_instruction *next=g->plan+g->pc+1;
-    qg_request *p=&next->p;
-    if (next->op!=QG_COMPACT_MATRIX || next[1].op!=QG_HC_DOWN || p->flag || p->start || p->cols!=QG_X ||
-        p->rows!=260 || p->src!=NORMAL || p->dst!=DOWN) return 0;
-    unsigned slot=resident_slot(g,p->layer,p->id);
-    if (slot==QG_BANKS) return 0;
-    compact_bank *a=g->bank+id,*b=g->bank+slot;
-    unsigned type=b->spec.type[0];
+    int inject=at!=g->pc;
+    if (!s->direct_rows || m>QX_GRAPH_MAX_ROWS ||
+        (s->phase!=SLAB_PREFIX && s->phase!=SLAB_SUFFIX) || s->panel || at+4>=g->plan_count) return 0;
+    qg_instruction *norm=g->plan+at,*next=norm+1;
+    qg_request *p=&next->p,*q=&next[2].p;
+    if (norm->op!=QG_COMPACT_PARAM || norm->p.src!=QG_HC_NORM ||
+        next->op!=QG_COMPACT_MATRIX || next[1].op!=QG_HC_DOWN || p->flag || p->start || p->cols!=QG_X ||
+        p->rows!=260 || p->src!=NORMAL || p->dst!=DOWN ||
+        next[2].op!=QG_COMPACT_MATRIX || q->flag || !slab_mix_only(g,at+3,q)) return 0;
+    unsigned id=resident_slot(g,norm->p.start,norm->p.id);
+    unsigned slot=resident_slot(g,p->layer,p->id),up=resident_slot(g,q->layer,q->id);
+    if (id==QG_BANKS || slot==QG_BANKS || up==QG_BANKS) return 0;
+    compact_bank *a=g->bank+id,*b=g->bank+slot,*c=g->bank+up;
+    unsigned type=b->spec.type[0],mix=c->spec.type[0];
     if (a->spec.kind!=QG_BANK_PARAM || a->spec.type[0]!=QG_HC_NORM || a->bytes!=QG_X*4 ||
         b->spec.kind!=QG_BANK_MATRIX || b->spec.rows!=260 || b->spec.cols!=QG_X || b->head.version ||
         b->bytes!=260*qx_dsp_row_bytes(type,QG_X) ||
-        (b->dense_version && (b->dense_version!=QX_DENSE_V1 || type!=8))) return 0;
+        (b->dense_version && (b->dense_version!=QX_DENSE_V1 || type!=8)) ||
+        c->spec.kind!=QG_BANK_MATRIX || c->spec.rows!=QG_X || c->spec.cols!=256 || c->head.version ||
+        c->dense_version || (mix!=30 && mix!=QX_TYPE_Q4_K_TILED) ||
+        c->bytes!=QG_X*qx_dsp_row_bytes(mix,256)) return 0;
     qx_hyper_row input[QX_GRAPH_MAX_ROWS];
+    const float *down[QX_GRAPH_MAX_ROWS];
+    float *mixed[QX_GRAPH_MAX_ROWS];
     for (unsigned i=0;i<s->group_panels;++i) {
         token_row *rows=slab_group_rows(g,i);
         slab_row *raw=s->pages[s->cursor/QG_CHUNK+i];
-        for (unsigned j=0;j<QG_CHUNK;++j)
-            input[i*QG_CHUNK+j]=(qx_hyper_row){raw[j].hyper,rows[j].norm,rows[j].down};
+        for (unsigned j=0;j<QG_CHUNK;++j) {
+            unsigned r=i*QG_CHUNK+j;
+            input[r]=(qx_hyper_row){.hyper=raw[j].hyper,.result=inject?rows[j].result:NULL,.down=rows[j].down};
+            down[r]=rows[j].down;
+            mixed[r]=rows[j].mixed;
+        }
     }
     uint64_t start=QG_CLOCK_US();
     QX_PROFILE_COMPUTE_BEGIN(ctx,1,details);
-    int rc=qx_dsp_hyper_down(ctx,b->dense_version?QX_TYPE_Q8_0_TILED:type,m,input,
-                             (const float *)a->data,b->data);
+    const float *gain=(const float *)a->data;
+    int rc=qx_dsp_hyper_down(ctx,b->dense_version?QX_TYPE_Q8_0_TILED:type,m,input,gain,b->data);
+    /* Only the RMS factors remain. No later instruction can retry the mix. */
+    if (rc>0 && qx_dsp_tiled_mix(ctx,mix,m,down,c->data,input,gain,mixed)<=0) rc=-1;
     if (rc>0) {
         uint64_t elapsed=QG_CLOCK_US()-start;
         g->service_us[QG_TIME_DENSE]+=elapsed;
@@ -114,9 +132,13 @@ static int slab_norm_down(qx_dsp_context *ctx,graph *g,unsigned id) {
         if (workspace>g->peak_vtcm) g->peak_vtcm=workspace;
         a->used=++g->bank_clock;
         b->used=++g->bank_clock;
+        c->used=++g->bank_clock;
+        norm->p.id=id;
         p->id=slot;
+        q->id=up;
+        s->mix_done=1;
 #ifdef QX_PREFILL_PROFILE
-        ++s->dense_staged;
+        s->dense_staged+=2;
 #endif
     }
     return rc;
@@ -290,12 +312,19 @@ static int slab_step(qx_dsp_context *ctx,graph *g,qg_slab_reply *reply) {
                     ins->p.id=p.id;
 #if defined(__HVX__)
                     if (ins->op==QG_COMPACT_PARAM && p.src==QG_HC_NORM) {
-                        rc=slab_norm_down(ctx,g,p.id);
+                        rc=slab_mixer(ctx,g,g->pc);
                         if (rc<0) return rc;
-                        if (rc) { g->pc+=3;continue; }
+                        if (rc) { g->pc+=4;continue; }
                     }
 #endif
                 }
+#if defined(__HVX__)
+                if (ins->op==QG_INJECT) {
+                    rc=slab_mixer(ctx,g,g->pc+1);
+                    if (rc<0) return rc;
+                    if (rc) { g->pc+=5;continue; }
+                }
+#endif
                 s->group_done=0;
                 rc=slab_instruction(ctx,g,ins->op,&p,slab_rows(g));
                 if (!rc && (s->phase==SLAB_PREFIX || s->phase==SLAB_SUFFIX)) {
