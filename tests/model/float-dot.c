@@ -16,7 +16,7 @@
 #ifndef QX_FLOAT_K
 #define QX_FLOAT_K 512
 #endif
-enum { N=49, K=QX_FLOAT_K, INPUTS=INT_INPUTS, STRIDE=N+3 };
+enum { N=49, K=QX_FLOAT_K, INPUTS=4*INT_INPUTS, STRIDE=N+3 };
 
 typedef struct {
     float f32[N*K];
@@ -33,7 +33,10 @@ static float weights[N*K];
 /* Match the production 32 independent F32 accumulators, then halve the
    distance at each step of the horizontal sum. Contracting multiply/add or
    splitting a long dot in two would change which expert wins a close tie. */
-static void ordered_reference(const float *w,float *out) {
+static void reference(const float *w,unsigned type) {
+    for (unsigned j=0;j<INPUTS;j+=INT_INPUTS)
+        int_reference(w,N,K,f.input+j*K,f.expected[type]+j*N);
+    float *out=f.ordered[type];
     for (unsigned j=0;j<INPUTS;++j) for (unsigned r=0;r<N;++r) {
         float lane[32]={0};
         for (unsigned i=0;i<K;++i) lane[i%32]+=w[r*K+i]*single(f.input[j*K+i]);
@@ -45,6 +48,14 @@ static void ordered_reference(const float *w,float *out) {
 static void generate(void) {
     uint32_t state=31;
     int_inputs(&state,K,f.input);
+    /* Keep the original six inputs and weights. A second set and both
+       negations expose a skipped or repeated group in a wide verifier. */
+    uint32_t more=state;
+    int_inputs(&more,K,f.input+2*INT_INPUTS*K);
+    for (unsigned i=0;i<INT_INPUTS*K;++i) {
+        f.input[i+INT_INPUTS*K]=f.input[i]^0x8000;
+        f.input[i+3*INT_INPUTS*K]=f.input[i+2*INT_INPUTS*K]^0x8000;
+    }
     for (unsigned i=0;i<N*K;++i) {
         /* Values span several binary exponents. */
         float value=((int)(lcg(&state)>>16)-32768)/32768.0f*(float)(1u<<(i%7))*0.01f;
@@ -53,14 +64,12 @@ static void generate(void) {
         memcpy(&bits,&value,sizeof(bits));
         f.bf16[i]=(uint16_t)(bits>>16);
     }
-    int_reference(f.f32,N,K,f.input,f.expected[0]);
-    ordered_reference(f.f32,f.ordered[0]);
+    reference(f.f32,0);
     for (unsigned i=0;i<N*K;++i) {
         uint32_t bits=(uint32_t)f.bf16[i]<<16;
         memcpy(weights+i,&bits,sizeof(bits));
     }
-    int_reference(weights,N,K,f.input,f.expected[1]);
-    ordered_reference(weights,f.ordered[1]);
+    reference(weights,1);
 }
 #endif
 
