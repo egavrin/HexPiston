@@ -20,16 +20,34 @@ static unsigned sample(void) {
     seed=seed*1664525+1013904223;
     return seed>>24;
 }
+/* FP16 weights of magnitude 0.375 to 1 with a random sign. */
+static void fill_half(uint8_t *weights,unsigned count) {
+    for (unsigned i=0;i<count;++i)
+        ((uint16_t *)weights)[i]=(uint16_t)((sample()&1?0x8000:0)|0x3b00|sample());
+}
+static void fill_residuals(slab_row *page,unsigned m) {
+    for (unsigned j=0;j<m;++j)
+        for (unsigned c=0;c<QG_X;++c) page[j].hyper[c]=((int)sample()-128)*0.0031f;
+}
+/* An active graph step over m rows in whole panels. */
+static void reset_graph(unsigned m) {
+    memset(&g,0,sizeof(g));memset(&s,0,sizeof(s));
+    g.rows=rows;g.slab=&s;g.count=QG_CHUNK;
+    s.group_panels=m/QG_CHUNK;s.extra_rows=rows+QG_CHUNK;
+}
+static void start_slab(qg_instruction *plan,unsigned count,unsigned m,unsigned phase) {
+    g.plan=plan;g.plan_count=count;
+    g.running=QG_SLAB_START;g.active=1;g.last=39;g.limit=QG_CONTEXT;
+    s.stage=SLAB_PANEL_ACTIVE;s.phase=phase;s.count=m;
+}
 
 static void run(qx_dsp_context *ctx,unsigned panels,unsigned type,unsigned workers,unsigned fallback) {
     unsigned m=panels*QG_CHUNK,bytes=QG_X*qx_dsp_row_bytes(type,256);
     uint8_t *weights=memalign(128,bytes);
     float *expected=malloc(m*QG_H*sizeof(float));
     assert(weights && expected && m<=LONG_ROWS);
-    if (type==30) {
-        for (unsigned i=0;i<bytes/2;++i)
-            ((uint16_t *)weights)[i]=(uint16_t)((sample()&1?0x8000:0)|0x3b00|sample());
-    } else {
+    if (type==30) fill_half(weights,bytes/2);
+    else {
         uint8_t *gguf=malloc(bytes);assert(gguf);
         for (unsigned i=0;i<bytes;++i) gguf[i]=sample();
         for (unsigned i=0;i<QG_X;++i) {
@@ -46,12 +64,10 @@ static void run(qx_dsp_context *ctx,unsigned panels,unsigned type,unsigned worke
     };
     if (fallback==1)
         plan[2]=(qg_instruction){.op=QG_COMPACT_MATRIX,.p={.layer=77,.src=MIX_UP,.dst=RESULT,.rows=32,.cols=QG_X}};
-    memset(&g,0,sizeof(g));memset(&s,0,sizeof(s));memset(&df,0,sizeof(df));
-    g.slab=&s; g.rows=rows; g.count=QG_CHUNK; g.last=39; g.limit=QG_CONTEXT;
-    g.running=QG_SLAB_START; g.active=1; g.plan=plan; g.plan_count=3;
+    reset_graph(m);memset(&df,0,sizeof(df));
+    start_slab(plan,3,m,SLAB_PREFIX);
     g.df=&df; df.windows=QX_DF_SECTIONS;
-    s.direct_rows=fallback!=2; s.phase=SLAB_PREFIX; s.stage=SLAB_PANEL_ACTIVE;
-    s.count=m; s.extra_rows=rows+QG_CHUNK; s.group_panels=panels; s.layer=20;
+    s.direct_rows=fallback!=2; s.layer=20;
     g.bank[0]=(compact_bank){.data=weights,.bytes=bytes,.spec={.kind=QG_BANK_MATRIX,.type={type},
                               .key=11,.rows=QG_X,.cols=256}};
     const float *down[LONG_ROWS];
@@ -147,10 +163,8 @@ static void check_injection(qx_dsp_context *ctx,unsigned m,unsigned type) {
     const float *x[LONG_ROWS];
     float *y[LONG_ROWS];
     assert(weights && gain && page && expected);
-    if (type==30) {
-        for (unsigned i=0;i<bytes/2;++i)
-            ((uint16_t *)weights)[i]=(uint16_t)((sample()&1?0x8000:0)|0x3b00|sample());
-    } else {
+    if (type==30) fill_half(weights,bytes/2);
+    else {
         uint8_t *tmp=malloc(bytes);assert(tmp);
         uint16_t scale=qx_half_bits(0.00013f);
         for (unsigned i=0;i<bytes;i+=34) {
@@ -163,8 +177,8 @@ static void check_injection(qx_dsp_context *ctx,unsigned m,unsigned type) {
     for (unsigned i=0;i<H;++i) gain[i]=0.8f+sample()*0.001f;
     /* The simulator heap has no room for a copy of the residuals. Replay them. */
     uint32_t residuals=seed;
+    fill_residuals(page,m);
     for (unsigned j=0;j<m;++j) {
-        for (unsigned c=0;c<H;++c) page[j].hyper[c]=((int)sample()-128)*0.0031f;
         x[j]=rows[j].norm;y[j]=expected[j];
         memset(rows[j].down,0x59,sizeof(rows[j].down));
         rows[j].up[0]=-11;
@@ -174,9 +188,7 @@ static void check_injection(qx_dsp_context *ctx,unsigned m,unsigned type) {
     graph_rows_run(ctx,m,hyper_rows,&job);
     for (unsigned j=0;j<m;j+=256)
         assert(qx_dsp_tiled_rows(ctx,type,m-j<256?m-j:256,W,H,x+j,weights,y+j,0)==1 && !pending);
-    memset(&g,0,sizeof(g));memset(&s,0,sizeof(s));
-    g.rows=rows;g.slab=&s;g.count=QG_CHUNK;
-    s.group_panels=m/QG_CHUNK;s.extra_rows=rows+QG_CHUNK;
+    reset_graph(m);
     qg_request request={.layer=11,.src=NORMAL,.dst=DOWN,.rows=W,.cols=H};
     assert(!matrix_dense_group(ctx,&g,&request,weights,bytes,type,0));
     assert(s.group_done && !pending);
@@ -189,8 +201,7 @@ static void check_injection(qx_dsp_context *ctx,unsigned m,unsigned type) {
     static uint8_t poison[H*4];
     memset(poison,0xa9,sizeof(poison));
     assert(up && gates && mixed);
-    for (unsigned i=0;i<H*256;++i)
-        ((uint16_t *)up)[i]=(uint16_t)((sample()&1?0x8000:0)|0x3b00|sample());
+    fill_half(up,H*256);
     for (unsigned j=0;j<m;++j) {
         for (unsigned c=0;c<QG_H;++c) rows[j].result[c]=((int)sample()-128)*0.0047f;
         for (unsigned h=0;h<4;++h) gates[j][h]=((int)sample()-128)*0.013f;
@@ -210,30 +221,24 @@ static void check_injection(qx_dsp_context *ctx,unsigned m,unsigned type) {
         int inject=mode==2;
         uint32_t next=seed;
         seed=residuals;
-        for (unsigned j=0;j<m;++j) {
-            for (unsigned c=0;c<H;++c) page[j].hyper[c]=((int)sample()-128)*0.0031f;
-            memcpy(rows[j].down+256,gates[j],sizeof(gates[j]));
-        }
+        fill_residuals(page,m);
+        for (unsigned j=0;j<m;++j) memcpy(rows[j].down+256,gates[j],sizeof(gates[j]));
         mixer_reference(ctx,m,type,weights,up,gain,page,inject,expected,mixed);
         /* No mode under test writes MIX_UP. It holds the expected norms for
            mode 0 and the expected residuals for the fused modes. */
         for (unsigned j=0;j<m;++j) memcpy(rows[j].up,mode?page[j].hyper:rows[j].norm,H*4);
         seed=residuals;
-        for (unsigned j=0;j<m;++j)
-            for (unsigned c=0;c<H;++c) page[j].hyper[c]=((int)sample()-128)*0.0031f;
+        fill_residuals(page,m);
         seed=next;
-        memset(&g,0,sizeof(g));memset(&s,0,sizeof(s));
-        g.rows=rows;g.slab=&s;g.count=QG_CHUNK;
-        s.group_panels=m/QG_CHUNK;s.extra_rows=rows+QG_CHUNK;
+        reset_graph(m);
         g.bank[0]=(compact_bank){.data=(uint8_t *)gain,.bytes=H*4,
             .spec={.kind=QG_BANK_PARAM,.key=10,.type={QG_HC_NORM}}};
         g.bank[1]=(compact_bank){.data=weights,.bytes=bytes,
             .spec={.kind=QG_BANK_MATRIX,.key=11,.type={type},.rows=W,.cols=H}};
         if (mode) g.bank[2]=(compact_bank){.data=up,.bytes=H*256*2,
             .spec={.kind=QG_BANK_MATRIX,.key=12,.type={30},.rows=H,.cols=256}};
-        g.plan=plan+!inject;g.plan_count=7-!inject;
-        g.running=QG_SLAB_START;g.active=1;g.last=39;g.limit=QG_CONTEXT;
-        s.direct_rows=1;s.stage=SLAB_PANEL_ACTIVE;s.phase=type==30?SLAB_SUFFIX:SLAB_PREFIX;s.count=m;
+        start_slab(plan+!inject,7-!inject,m,type==30?SLAB_SUFFIX:SLAB_PREFIX);
+        s.direct_rows=1;
         for (unsigned i=0;i<s.group_panels;++i) s.pages[i]=page+i*QG_CHUNK;
         for (unsigned j=0;j<m;++j) {
             memset(rows[j].norm,0xa9,H*4);
