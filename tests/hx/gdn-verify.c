@@ -164,6 +164,9 @@ int main(void) {
         for (unsigned i=0;i<64;++i) raw[j].ba[i]=draw()*9;
     }
 #ifdef __hexagon__
+    /* Initialize standalone stdio before the first prefix allocation.
+       Its buffer would otherwise split the freed 36 MiB block between cases. */
+    printf("GDN verifier max_rows=%u prefix_bytes=%u\n",QX_DF_VERIFY,(unsigned)sizeof(mtp_prefix));
     sim_enable_hmx();
     worker_count=8;
     int enabled=0;
