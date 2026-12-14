@@ -46,7 +46,6 @@ This is a research runtime, not a product.
 - The phone build has not been shown equal to a reference implementation. Its output differs from the CPU build of the same code after a few tokens, because HMX changes the order of floating-point operations. The validation notes record the differences.
 - The expert cache takes up to 5,760 MiB of memory, sized from the free memory at start.
 - The weights and the tokenizer data are not in this repository. The sections below name their sources and hashes.
-- The repository has no license file yet.
 
 ## Repository layout
 
@@ -59,6 +58,10 @@ This is a research runtime, not a product.
 | `tools/` | Build script and the DFlash2 pack converter |
 | `tests/` | Native tests, v81 simulator tests, phone benchmark driver, measurements |
 | `reference/` | Python reference of the original model, used for checks |
+
+## License
+
+HexPiston is licensed under the [Apache License 2.0](LICENSE). The tokenizer and the reference files carry their own licenses in `tokenizer/` and `reference/`.
 
 ## Acknowledgements
 
