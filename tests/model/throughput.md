@@ -1,6 +1,6 @@
 # Qwen4-35B-A3B on Hexagon v81
 
-The goals are 30 committed decode tokens/s and 500 prompt tokens/s. **Both remain open for general use.** A 512-token run reached 32.35 tokens/s on a copied passage. Compare complete runs on the same phone, input, output length and cache budget. The CPU tests check behavior and the simulator measures individual kernels.
+The goals are 30 committed decode tokens/s and 500 prompt tokens/s. **Both remain open for general use.** On repeated text, a 512-token run reached 32.35 tokens/s and a 128-token run with a larger cache reached 30.02 tokens/s. Compare complete runs on the same phone, input, output length and cache budget. The CPU tests check behavior and the simulator measures individual kernels.
 
 ## OPPO Find N6 measurements
 
@@ -24,7 +24,9 @@ The phone ran each text with 3,340 input tokens and 129 predictions. Decode coun
 | README | `b21e858` target alone | 317.72 | 9.89 |
 | README | `b21e858` Q4_K | 306.67 / 295.49 / 309.09 / 310.63 | 27.88 / 27.28 / 27.69 / 27.91 |
 | README | `794d084` target alone | 310.81 | 9.54 |
-| README | `794d084` Q4_K | 308.63 | 28.14 |
+| README | `794d084` Q4_K | 308.63 / 301.98 / 315.84 / 301.67 | 28.14 / 27.88 / 28.19 / 27.34 |
+| README | `4775a6a` target alone | 316.26 | 9.02 |
+| README | `4775a6a` Q4_K | 312.09 / 300.75 | 28.33 / 26.86 |
 | Library log in Russian | `6b0dfd4` target alone | 292.32 | 9.31 |
 | Library log in Russian | `6b0dfd4` Q4_K | 298.38 / 300.04 | 11.19 / 11.45 |
 | Library log in Russian | `fa9c1af` Q4_K with lookup | 296.84 / 296.67 | 11.90 / 12.63 |
@@ -37,7 +39,9 @@ The phone ran each text with 3,340 input tokens and 129 predictions. Decode coun
 | Library log in Russian | `b21e858` target alone | 312.05 | 10.09 |
 | Library log in Russian | `b21e858` Q4_K | 303.61 / 311.04 / 305.13 / 308.71 | 12.97 / 13.66 / 13.20 / 13.17 |
 | Library log in Russian | `794d084` target alone | 306.53 | 9.32 |
-| Library log in Russian | `794d084` Q4_K | 312.46 / 306.27 | 13.88 / 12.90 |
+| Library log in Russian | `794d084` Q4_K | 312.46 / 306.27 / 303.92 | 13.88 / 12.90 / 12.80 |
+| Library log in Russian | `4775a6a` target alone | 311.18 | 9.60 |
+| Library log in Russian | `4775a6a` Q4_K | 306.47 / 308.56 | 13.13 / 13.31 |
 
 On `b21e858` the draft and lookup together sped up generation by **2.76–2.82× on the README** and **1.29–1.35× on the library log** relative to the target alone on that revision. The model continues the README instead of summarizing it. The last 122 predictions repeat a passage from the prompt. The library task produces an original report. Repeats are listed in chronological order. File cache and temperature varied.
 
@@ -54,6 +58,10 @@ At 5,200 MiB `b21e858` measured 286.44 / 28.50 on the README and 298.26 / 13.00 
 
 At 5,200 MiB, `794d084` reached 281.12 / 29.84 on the README and 304.08 / 13.74 on the Russian report. On the README, the larger cache reduced reads from 5.95 to 4.53 GB and time outside DSP calls from 746 to 494 ms. Minimum sampled `MemAvailable` fell from 2.89 to 2.22 GiB. The automatic cache limit remains 4,480 MiB.
 
+`4775a6a` schedules long BF16 dots in groups of four verifier rows. The 256-channel BF16 projection has a fixed inner loop. The reduction order stays the same. On the README, dense work per 24-row pass took 202.44 and 204.59 ms. The complete 128-token runs were 2.98–3.14× as fast as the target alone on the README and 1.37–1.39× as fast on the library log. The spread in I/O time exceeds the kernel gain. The 1,224-token case at 4,480 MiB measured 209.50 / 15.47. The short 77-token case at 2,040 MiB measured 33.15 / 11.39.
+
+With 5,200 MiB, `4775a6a` measured **304.65 / 30.02** on the README and **307.41 / 13.34** on the library log. The README run took 4.263 s for 128 timed tokens. It read 4.53 GB during decode and left 2.14 GiB available at the lowest memory sample. The 30 tokens/s result is a single run with copied text and a manually increased cache.
+
 The 1,224-token case measured 205.06 / 14.30 tokens/s at `0efc936`, 207.76 / 15.27 at `bd78c2c` and 214.01 / 16.30 at `4ea1910`. The same 52 rounds spent 32.4, 27.7 and 23.4 ms per round outside DSP calls. All three runs read about 130 MB per round. Comparisons between individual runs include storage variability.
 
 A smaller cache can hide the kernel gain behind storage waits. At 3,440 MiB the README measured 299.32 / 17.13 tokens/s on `6b0dfd4` and 316.18 / 17.66, 305.63 / 17.49 and 301.63 / 17.26 on `5792ae3`. File-cache state and temperature varied. The change only affects decode.
@@ -65,6 +73,8 @@ Generate the inputs with `throughput-prompts.py`. Run `oppo-bench.py` on `p3340.
 ### 512 timed tokens
 
 With the same README prompt and 4,480 MiB, `794d084` measured **315.18 / 9.55** with the target alone and **294.89 / 32.35** with Q4_K and lookup. All 513 IDs and output bytes matched. Of the 513 predictions, the last 506 reproduce a single passage starting at zero-based prompt position 2,023. Twenty 24-row passes delivered 480 tokens. The entire decode interval took 15.824 s, including the initial non-copying steps. This 3.39× result describes repeated text. The 128-token runs above remain the primary comparison.
+
+On the Russian library log with the same settings, `794d084` measured **304.62 / 10.14** for the target and **312.55 / 13.66** with Q4_K and lookup. All 513 predictions and output bytes matched. The longest contiguous match with the input was 15 tokens. The verifier accepted 279 of 423 proposals across 232 rounds, plus one unassisted step. The only 24-position pass emitted seven tokens. Target verification alone consumed 33.32 s of the 37.49 s decode interval. At 30 tokens/s the entire interval would have to fit in 17.07 s.
 
 Repeat the paired benchmark with `--count 513` to time 512 committed tokens. The CSV distinguishes these runs by `512` in the case name and `513` in the prediction count.
 
