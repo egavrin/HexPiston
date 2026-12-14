@@ -140,6 +140,8 @@ def hmx_projections():
     def linear(x, w, bias=None):
         if w.dtype == torch.float16:
             return original(x.half(), w, None if bias is None else bias.half()).float()
+        if w.dtype != x.dtype:  # BF16 values: exact in F32, accumulated in F32 as on the device.
+            return original(x.float(), w.float(), None if bias is None else bias.float())
         return original(x, w, bias)
 
     F.linear = linear

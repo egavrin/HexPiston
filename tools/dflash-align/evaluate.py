@@ -270,7 +270,9 @@ def main():
     if args.log:
         args.log.mkdir(parents=True)
         for name, (log, _, _) in logs.items():
-            (args.log / f"{name}.log").write_text(log)
+            path = args.log / f"{name}.log"  # A trace name can hold a directory.
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(log)
     if args.calibrate:
         (best, scale, keep), grid = calibrate(cases, before, after)
         for g, s, k in grid:

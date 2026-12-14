@@ -17,6 +17,7 @@ selector constants on the held-out traces and report the gate traces.
 """
 import argparse
 import json
+import resource
 import math
 import sys
 import time
@@ -58,7 +59,7 @@ def sequence_loss(model, embed, mask_embed, head, seq, taps, L, count):
     valid = index < end
     labels = seq[index.clamp(max=len(seq) - 1)]
     weight = torch.exp(-torch.arange(ROWS, device=device) / GAMMA).expand_as(labels) * valid
-    logits = F.linear(hidden, head).float()
+    logits = F.linear(hidden.float(), head)
     head_loss = F.cross_entropy(logits.flatten(0, 1), labels.flatten(), reduction="none").view_as(labels)
     top = logits.detach().topk(ev.TOP, -1)
     sel = model.candidate_selector
@@ -106,6 +107,8 @@ def load_state(path, model, opt):
 
 
 def main():
+    # Each trace tensor is one memory map; the default limit of 1,024 open files is too low.
+    resource.setrlimit(resource.RLIMIT_NOFILE, (resource.getrlimit(resource.RLIMIT_NOFILE)[1],) * 2)
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("--drafter", type=Path, required=True, help="RadixArk model.safetensors (the start)")
     ap.add_argument("--export", type=Path, required=True)
@@ -127,7 +130,7 @@ def main():
     model = model.to(device).train()
     export = Export(args.export)
     embed, head = export.draft_inputs(device)
-    head16 = head.to(torch.bfloat16)
+    head32 = head.float()
     mask_embed = embed(torch.tensor([dr.MASK_ID], device=device))[0]
     files, items = sequences(args.train)
     steps_per_epoch = len(items) // args.accum
@@ -177,9 +180,9 @@ def main():
         for i in batch:
             path, b = items[i]
             meta, ids, taps = files[path]
-            with torch.autocast("cuda", dtype=torch.bfloat16):
-                loss = sequence_loss(model, embed, mask_embed, head16, ids[b], taps[b],
-                                     int(meta["prompt_len"]), int(meta["count"]))
+            # F32 without autocast: the batched BF16 product failed inside cuBLAS in the backward pass.
+            loss = sequence_loss(model, embed, mask_embed, head32, ids[b], taps[b],
+                                 int(meta["prompt_len"]), int(meta["count"]))
             if loss is not None:
                 (loss / len(batch)).backward()
                 losses.append(float(loss))
