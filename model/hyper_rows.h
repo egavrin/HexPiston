@@ -92,11 +92,11 @@ static inline __attribute__((always_inline)) float hyper_inject(float *in, float
 }
 
 /* mixed[i] = sum over the 4 heads h of 0.25*sigmoid(up[h*n+i])*norm[h*n+i]. */
-static inline void hyper_mix(const float *up, const float *norm, float *mixed, unsigned n) {
-    unsigned i = 0;
+static inline void hyper_mix_range(const float *up, const float *norm, float *mixed, unsigned n,
+                                   unsigned i, unsigned end) {
 #if defined(__HVX__)
     HVX_Vector quarter = qx_hvx_float(0.25f);
-    for (; i + 32 <= n; i += 32) {
+    for (; i + 32 <= end; i += 32) {
         HVX_Vector acc = Q6_V_vzero();
         for (unsigned h = 0; h < 4; ++h) {
             HVX_Vector gate = Q6_Vsf_vmpy_VsfVsf(quarter, qx_sigmoid_hvx(qx_hvx_load(up + h*n + i)));
@@ -105,10 +105,14 @@ static inline void hyper_mix(const float *up, const float *norm, float *mixed, u
         qx_hvx_store(mixed + i, acc);
     }
 #endif
-    for (; i < n; ++i) {
+    for (; i < end; ++i) {
         mixed[i] = 0;
         for (unsigned h = 0; h < 4; ++h) mixed[i] += 0.25f*qx_sigmoid(up[h*n+i])*norm[h*n+i];
     }
+}
+
+static inline void hyper_mix(const float *up, const float *norm, float *mixed, unsigned n) {
+    hyper_mix_range(up, norm, mixed, n, 0, n);
 }
 
 /* x[i] = qx_silu(x[i]*0.25) for n values. */

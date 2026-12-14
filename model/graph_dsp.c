@@ -975,6 +975,18 @@ static void hyper_rows(void *arg,unsigned index,unsigned workers) {
     const hyper_job *job=arg;
     unsigned op=job->op;
     const float *w=job->w;
+    /* Split short batches along independent columns. Each lane still
+       visits all four residual channels in their original order. */
+    if (op==QG_HC_MIX && job->count<QX_WORKER_MAX) {
+        enum { STRIPE=QG_H/QX_WORKER_MAX };
+        _Static_assert(QG_H%QX_WORKER_MAX==0,"complete mixer stripes");
+        for (unsigned i=index;i<job->count*QX_WORKER_MAX;i+=workers) {
+            token_row *r=job->rows+i/QX_WORKER_MAX;
+            unsigned start=(i%QX_WORKER_MAX)*STRIPE;
+            hyper_mix_range(r->up,r->norm,r->mixed,QG_H,start,start+STRIPE);
+        }
+        return;
+    }
     for (unsigned j=index; j<job->count; j+=workers) {
         token_row *r=job->rows+j;
         float *hyper=job->page?job->page[j].hyper:r->hyper;
@@ -2100,8 +2112,11 @@ static int command_impl(qx_dsp_context *ctx,void **state,uint32_t op,const void 
         QX_PROFILE_START(ctx,start);
         hyper_job job={g->rows,g->count,op,w,active_residuals(g)};
         /* The plan still visits every tap at the original absolute position. */
-        if (op!=QG_HC_MIX || !g->slab || !g->slab->mix_done)
-            graph_rows_run(ctx,g->count,hyper_rows,&job);
+        if (op!=QG_HC_MIX || !g->slab || !g->slab->mix_done) {
+            unsigned tasks=g->count;
+            if (op==QG_HC_MIX && tasks<QX_WORKER_MAX) tasks*=QX_WORKER_MAX;
+            graph_rows_run(ctx,tasks,hyper_rows,&job);
+        }
         QX_PROFILE_END(ctx,start,QX_DSP_HYPER);
         if (op==QG_HC_MIX && p.flag) return df_capture(g,p.layer,p.flag-1);
         return 0;
