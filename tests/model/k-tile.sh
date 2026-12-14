@@ -6,7 +6,7 @@ work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
 # Exercise different projection depths without changing the golden generator.
 depth=${QX_K_TILE_K:-512}
-case "$depth" in 256|512|2048|6144|8192) ;; *) echo 'unsupported depth' >&2; exit 2 ;; esac
+case "$depth" in 256|512|2048|4096|6144|8192) ;; *) echo 'unsupported depth' >&2; exit 2 ;; esac
 echo "K=$depth"
 # The host half is C++ because the vendor decoder is C++.
 clang++ -DQX_K_TILE_K="$depth" -x c++ -std=gnu++17 -O2 -ffp-contract=off -Iinclude -Ihx tests/model/k-tile.c -lm -o "$work/golden"
