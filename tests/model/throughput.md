@@ -4,7 +4,7 @@ The goals are 30 committed decode tokens/s and 500 prompt tokens/s. **Both remai
 
 ## OPPO Find N6 measurements
 
-Each [run](results/oppo-prefill.csv) used the same CPH2765, v5 Q3_K pack, tokenizer and 2,040 MiB expert cache unless the case name includes `3440` or `4480` for the corresponding cache size in MiB. The first prediction counts toward prefill. Time includes host reads, DSP work and the output head. It excludes process and model startup. Each process started fresh. Android reported thermal status 0 before and after each run. File cache and temperature varied.
+Each [run](results/oppo-prefill.csv) used the same CPH2765, v5 Q3_K pack, tokenizer and 2,040 MiB expert cache unless the case name includes `3440`, `4480` or `5200` for the corresponding cache size in MiB. The first prediction counts toward prefill. Time includes host reads, DSP work and the output head. It excludes process and model startup. Each process started fresh. Android reported thermal status 0 before and after each run. File cache and temperature varied.
 
 ### Long context with and without DFlash2
 
@@ -20,7 +20,9 @@ The phone ran each text with 3,340 input tokens and 129 predictions. Decode coun
 | README | `bd78c2c` target alone | 299.44 | 9.37 |
 | README | `bd78c2c` Q4_K | 306.88 / 296.70 | 24.49 / 23.69 |
 | README | `4ea1910` target alone | 296.93 | 8.81 |
-| README | `4ea1910` Q4_K | 310.75 | 24.42 |
+| README | `4ea1910` Q4_K | 310.75 / 295.49 / 296.67 | 24.42 / 21.69 / 23.37 |
+| README | `b21e858` target alone | 317.72 | 9.89 |
+| README | `b21e858` Q4_K | 306.67 / 295.49 / 309.09 | 27.88 / 27.28 / 27.69 |
 | Library log in Russian | `6b0dfd4` target alone | 292.32 | 9.31 |
 | Library log in Russian | `6b0dfd4` Q4_K | 298.38 / 300.04 | 11.19 / 11.45 |
 | Library log in Russian | `fa9c1af` Q4_K with lookup | 296.84 / 296.67 | 11.90 / 12.63 |
@@ -29,15 +31,20 @@ The phone ran each text with 3,340 input tokens and 129 predictions. Decode coun
 | Library log in Russian | `bd78c2c` target alone | 301.84 | 9.82 |
 | Library log in Russian | `bd78c2c` Q4_K | 311.65 / 302.95 | 13.32 / 13.29 |
 | Library log in Russian | `4ea1910` target alone | 301.69 | 9.72 |
-| Library log in Russian | `4ea1910` Q4_K | 307.18 | 13.90 |
+| Library log in Russian | `4ea1910` Q4_K | 307.18 / 298.73 | 13.90 / 13.10 |
+| Library log in Russian | `b21e858` target alone | 312.05 | 10.09 |
+| Library log in Russian | `b21e858` Q4_K | 303.61 / 311.04 | 12.97 / 13.66 |
 
-On `bd78c2c` the draft and lookup together sped up generation by **2.53–2.61× on the README** and **1.35–1.36× on the library log** relative to the target alone on that revision. The model continues the README instead of summarizing it. The last 122 predictions repeat a passage from the prompt. The library task produces an original report. Repeats are listed in chronological order. Prefill varies with file cache and temperature. The lookup policy and Q8 scale change affect decode only.
+On `b21e858` the draft and lookup together sped up generation by **2.76–2.82× on the README** and **1.29–1.35× on the library log** relative to the target alone on that revision. The model continues the README instead of summarizing it. The last 122 predictions repeat a passage from the prompt. The library task produces an original report. Repeats are listed in chronological order. File cache and temperature varied.
 
 - `6b0dfd4` copies each 2,048-value expert sum with HVX. At 4,480 MiB the mean six-position verification time on the README fell from 259.3 to 241.4 ms. The Russian task averaged 139.3 then 132.8 ms over all widths.
 - `fa9c1af` proposes from committed tokens when the last 12 tokens match. With a six-token match it requires agreement with the draft before extending it. The target still verifies every proposal. The README went from 97 accepted out of 104 proposals in 30 rounds to 101 of 102 in 26, with one final unassisted step in both cases. It used lookup 19 times and skipped the draft network 18 times. The library log went from 58 of 78 in 70 rounds to 65 of 89 in 63. Four rounds used lookup and one skipped the network. On the 1,224-token case lookup never fired, with 216.35 / 15.35 tokens/s and the same 76 accepted out of 97 in 52 rounds.
 - `9409a17` uses the same bounded HVX copy for the activation cache, the convolution ring and the PLE snapshots. `0efc936` broadcasts each FP16 scale of the four Q8 injection channels in HVX. On the README the 20 full-width rounds averaged 74.9 then 68.9 ms in dense projections and 234.0 then 229.3 ms in the complete target check. On the library log the 23 anchor-only rounds still pay for a draft and a regular decode.
 - `bd78c2c` schedules four independent residual channels per position on the existing workers. Six-position target verification on the README averaged 214.6 and 222.6 ms, down from 225.2–232.8 ms across three runs on `0efc936`. All 129 predictions, output bytes, draft decisions and prefix lengths matched on both long prompts. The v81 simulator also checked exact residuals after a yield and resume.
 - `4ea1910` runs the four final Q8 channels on the DSP caller while workers project the first 256. Average time in dense projections per step went from 59.95 to 58.97 ms on the README and from 46.32 to 42.65 ms on the library log compared with the first `bd78c2c` run. The README target-only control ran last and ended at a battery temperature of 39.1 °C. All runs started and ended at nominal thermal status.
+- `b21e858` checks up to 24 positions in one target pass if 24 tokens including the anchor match committed history and the whole proposed continuation is available. Neural proposals still use at most six positions including the anchor. A partial commit restores the correct nine-entry PLE history even after several wraps. In each README run four such passes emitted 96 tokens, reducing the total target passes from 27 to 15. The Russian report used 63 passes, none wider than six.
+
+At 5,200 MiB the same build measured 286.44 / 28.50 on the README and 298.26 / 13.00 on the library log. The larger budget reduced expert reads during README generation from 5.95 GB to 4.54 GB and left less memory available for other apps. On 1,224 tokens at 4,480 MiB it measured 210.04 / 15.75, with 76 of 97 proposals accepted and no history match.
 
 The 1,224-token case measured 205.06 / 14.30 tokens/s at `0efc936`, 207.76 / 15.27 at `bd78c2c` and 214.01 / 16.30 at `4ea1910`. The same 52 rounds spent 32.4, 27.7 and 23.4 ms per round outside DSP calls. All three runs read about 130 MB per round. Comparisons between individual runs include storage variability.
 

@@ -161,9 +161,11 @@ printf '%s  %s\n' 7587b40b64f8c69a0c107e793544dde9e51e87070700a0926cf56231c16062
 
 For the Q8_0 pack, omit `--q4-k` and use the second filename and checksum above.
 
-Set `QX_DFLASH_PACK` on the device to use speculative decoding. The draft reads five intermediate target features and proposes up to five tokens. The target evaluates the anchor and proposals in a batch of up to six rows. Only target predictions are emitted. A mismatch commits the verified prefix or rewinds and replays the accepted input rows. A one-token tail uses ordinary decode.
+Set `QX_DFLASH_PACK` on the device to use speculative decoding. The neural draft reads five intermediate target features and proposes up to five tokens after the anchor. The target verifies every proposal and emits only its own predictions. A mismatch commits the verified prefix or rewinds and replays the accepted input rows. A one-token tail uses ordinary decode.
 
-If the last 12 tokens including the anchor match an earlier passage, the next proposals come directly from committed history. A six-token match can also extend a short draft when the earlier passage agrees with its retained predictions, including at least the first one. Otherwise an uncertain first proposal triggers ordinary decode. In stderr, `dflash_round` reports emitted tokens and `lookup=1` marks a history match. A round with zero draft rows skipped the draft network and still ran the target. `dflash_unavailable` reports a fallback if the head could not stay resident.
+When the last 24 tokens including the anchor match an earlier passage, the target can verify up to 24 rows at once. The earlier passage must contain the whole proposed continuation before the current position. A 12-token match can supply up to six rows. A six-token match can extend a short neural draft when the earlier passage agrees with the retained predictions, including at least the first one. Otherwise an uncertain first proposal triggers ordinary decode.
+
+In stderr, `dflash_round` reports emitted tokens and `lookup=1` marks a history match. Zero draft rows mean the round skipped the draft network and still ran the target. `dflash_unavailable` reports a fallback if the head could not stay resident. Deploy `qx-run` and `libqx_rpc_skel.so` from the same build. The wider target reply changes the wire layout.
 
 ```sh
 adb -t "$ANDROID_TRANSPORT_ID" shell 'cd /data/local/tmp/hexpiston-v81 &&
@@ -197,7 +199,7 @@ The runtime maps the non-routed weights into the cDSP in windows of at most 64 M
 
 ### Integer decode path
 
-The integer decode kernels share one weight pass across up to six finite activation rows for supported quantized weights, including the Q5_K vocabulary head, tiled Q8_0 and IQ4_XS matrices and tiled Q2_K, Q3_K and Q4_K projections. F32 and BF16 kernels accumulate in float32. Wider prefill batches use the HMX path, which streams the supported tiles directly. The integer and HMX paths can differ numerically. Use the same target path when checking draft acceptance.
+The integer decode kernels process groups of up to six finite activation rows for supported quantized weights, including the Q5_K vocabulary head, tiled Q8_0 and IQ4_XS matrices and tiled Q2_K, Q3_K and Q4_K projections. Verification and replay can reuse a weight panel for up to four groups. F32 and BF16 kernels accumulate in float32. Prefill batches wider than six rows keep the HMX path for supported tiles. The integer and HMX paths can differ numerically. Use the same target path when checking draft acceptance.
 
 `tests/model/q5-head-int.sh`, `tests/model/dense-int.sh`, `tests/model/k-int.sh`, `tests/model/k-tile.sh`, `tests/model/iq2-int.sh`, and `tests/model/float-dot.sh` check the kernels in the v81 simulator. They need `QX_TOOLS_ROOT` and Docker.
 
