@@ -114,12 +114,13 @@ enum { QG_REPLY_READY=QG_TOP, QG_REPLY_STAGE_REFUSED=1u<<14, QG_REPLY_STAGE_HELD
 enum { QG_PUBLISH_INLINE=0, QG_PUBLISH_SHARED=2 };
 /* An expert wait carries optional read-ahead IDs, one byte each after
    value[QG_REPLY_PREDICT]. An ordinary decode predicts the next layer.
-   Verify and replay use the nine words between the count and the same-layer
-   tag for up to 36 missing IDs in execution order. Slabs use just four
+   A wide verifier announces up to 104 missing IDs in execution order.
+   The resume still carries at most 44 live references. Slabs use four
    words for two future groups and keep QG_SLAB_CAN_REF independent.
    Verify result counters in the last words are only present on QG_DONE. */
-enum { QG_REPLY_WORDS=QG_VERIFY_CAPABILITIES+1, QG_REPLY_PREDICT=QG_REPLY_READY+1, QG_REPLY_SAME_LAYER=19,
-       QG_PREDICT_MAX=4*(QG_REPLY_SAME_LAYER-QG_REPLY_PREDICT-1), QG_PREDICT_TOP=12 };
+enum { QG_REPLY_WORDS=QG_VERIFY_CAPABILITIES+1, QG_REPLY_PREDICT=QG_REPLY_READY+1, QG_PREDICT_MAX=36,
+       QG_PREDICT_TOP=12, QG_REPLY_SAME_LAYER=QG_REPLY_WORDS-1,
+       QG_VERIFY_AHEAD=4*(QG_REPLY_SAME_LAYER-QG_REPLY_PREDICT-1) };
 /* A decode, verify, replay or negotiated slab resume of an expert wait
    carries one qg_expert_ref for each key of the wait, in order.
    Verify and replay may append a contiguous prefix of the advertised same-layer

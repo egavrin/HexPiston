@@ -329,7 +329,7 @@ static int finish_reads(qx_model *m,routed_pool *pool,routed_reader workers[ROUT
 /* Nonzero only for exact, ordered hints. Never extend next-layer guesses. */
 static unsigned exact_suffix(const qg_reply *reply) {
     unsigned n=reply->value[QG_REPLY_PREDICT];
-    return reply->value[QG_REPLY_SAME_LAYER]==1 && n<=QG_PREDICT_MAX ? n : 0;
+    return reply->value[QG_REPLY_SAME_LAYER]==1 && n<=QG_VERIFY_AHEAD ? n : 0;
 }
 static void queue_ahead(qx_model *m,const qg_reply *reply);
 /* Under the pool lock. Never expose a partially filled or failed slot. */
@@ -348,13 +348,13 @@ enum { ROUTED_NO_SLOT=-3 };
 static int read_layer(qx_model *m,const qg_reply *reply,routed_read jobs[QG_TOP],int run_ready,routed_io *usage) {
     ++m->cache.batch;
     /* Reserve current hits before the first miss can evict one of them.
-       Include future hits only when the arena can hold the whole window. */
+       Protect the nearest future hits that fit alongside every demand. */
     unsigned n=exact_suffix(reply);
     if (n && m->layer<40 && m->cache.record_bytes[m->layer]) {
         const uint8_t *ids=(const uint8_t *)(reply->value+QG_REPLY_PREDICT+1);
         size_t stride; unsigned slots;
         routed_cache_layer(&m->cache,m->layer,m->cache.record_bytes[m->layer],&stride,&slots);
-        if (slots<reply->count+n) n=0;
+        if (slots<reply->count+n) n=slots>reply->count?slots-reply->count:0;
         for (unsigned i=0;i<reply->count+n;++i) {
             unsigned e=i<reply->count?jobs[i].expert:ids[i-reply->count];
             routed_slot *slot=routed_cache_find(&m->cache,m->layer,e);
@@ -512,7 +512,7 @@ static int pin_references(qx_model *m,const qg_reply *reply,routed_read jobs[QG_
         if (pin_record(m,out+i*sizeof(qg_expert_ref),jobs[i].cache_slot,&jobs[i].record)) goto fail;
     unsigned extra=prefix?0:exact_suffix(reply);
     const uint8_t *ids=(const uint8_t *)(reply->value+QG_REPLY_PREDICT+1);
-    for (unsigned i=0;i<extra;++i) {
+    for (unsigned i=0;i<extra && m->pin_count<QG_RESUME_REFS;++i) {
         routed_slot *slot=routed_cache_find(&m->cache,m->layer,ids[i]);
         if (!slot || slot->valid==ROUTED_PREFETCHING) break;
         expert_record record;
@@ -658,7 +658,7 @@ static void queue_ahead(qx_model *m,const qg_reply *reply) {
     routed_pool *pool=m->readers;
     unsigned n=reply->value[QG_REPLY_PREDICT],same=reply->value[QG_REPLY_SAME_LAYER];
     unsigned layer=m->layer+!same;
-    if (!pool || !n || n>QG_PREDICT_MAX || same>1 || layer>=40) return;
+    if (!pool || !n || n>(same?QG_VERIFY_AHEAD:QG_PREDICT_MAX) || same>1 || layer>=40) return;
     const uint8_t *ids=(const uint8_t *)(reply->value+QG_REPLY_PREDICT+1);
     /* Demand workers may still be setting valid in finish_job. Protect
        both the initial hit scan and the subsequent reservations. */
